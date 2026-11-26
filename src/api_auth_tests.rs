@@ -232,20 +232,20 @@ async fn live_publication_advances_once_and_only_with_the_same_cookie() {
     let other = test_rolling_cookie("other", now + WallDuration::hours(3));
     let wire = Wire::new(vec![
         rolling_reply(&old, ROLLING_SUMMARY),
-        rolling_reply(&newer, RESULTS),
-        rolling_reply(&other, RESULTS),
-        rolling_reply(&old, RESULTS),
-        rolling_reply(&newer, RESULTS),
+        rolling_reply(&newer, ALBUM_TRACKS),
+        rolling_reply(&other, ALBUM_TRACKS),
+        rolling_reply(&old, ALBUM_TRACKS),
+        rolling_reply(&newer, ALBUM_TRACKS),
         reply(401, &[], "expired"),
     ]);
     let api = wire.api();
     let session = api.login_remembered("listener", "password").await.unwrap();
     let before = session.lifetime().deadline;
-    api.search(&session, "track").await.unwrap();
+    browse(&api, &session).await.unwrap();
     let after = session.lifetime().deadline;
     assert!(after.server_expires > before.server_expires && after.instant > before.instant);
     for _ in 0..3 {
-        api.search(&session, "track").await.unwrap();
+        browse(&api, &session).await.unwrap();
         assert_eq!(session.lifetime().deadline.instant, after.instant);
     }
     assert_eq!(
@@ -253,7 +253,7 @@ async fn live_publication_advances_once_and_only_with_the_same_cookie() {
         STALE_DENIAL
     );
     assert!(session.can_access_local());
-    assert_eq!(failure(api.search(&session, "track").await), EXPIRED);
+    assert_eq!(failure(browse(&api, &session).await), EXPIRED);
     assert!(session.was_server_revoked());
     assert!(!session.can_access_local());
 }

@@ -562,7 +562,7 @@ pub(super) fn derived_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-const CATALOG_BODY: usize = 2 * 1024 * 1024;
+pub(super) const CATALOG_BODY: usize = 2 * 1024 * 1024;
 
 impl Api {
     async fn catalog_get<T: DeserializeOwned>(

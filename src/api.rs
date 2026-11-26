@@ -33,8 +33,6 @@ pub(crate) mod preferences;
 mod reconnect;
 
 pub const PAGE_SIZE: u32 = 20;
-#[cfg(test)]
-const MAX_BODY: usize = 256 * 1024;
 const LOGIN_BODY: usize = 8 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const BODY_STALL: Duration = Duration::from_secs(5);
@@ -420,15 +418,6 @@ impl NetworkFence {
     }
 }
 
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Page {
-    pub items: Vec<Item>,
-    pub total: u32,
-    pub offset: u32,
-    pub limit: u32,
-}
-
 /// Presentation metadata only. Private library paths and other server internals are discarded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
@@ -579,65 +568,6 @@ impl Api {
                 }),
             }),
         }
-    }
-
-    #[cfg(test)]
-    /// Bounded, explicit track search only. Empty input never contacts the server.
-    pub async fn search(&self, session: &Session, query: &str) -> Result<Page, ApiError> {
-        if query.len() > 1000 || query.chars().count() > 200 || query.chars().any(char::is_control)
-        {
-            return Err(INVALID_INPUT);
-        }
-        let query = query.trim();
-        if query.is_empty() {
-            return Ok(Page {
-                items: Vec::new(),
-                total: 0,
-                offset: 0,
-                limit: PAGE_SIZE,
-            });
-        }
-        self.with_authenticated_network(session, async {
-            let mut url = self.origin.endpoint("/api/library");
-            url.query_pairs_mut()
-                .append_pair("kind", "tracks")
-                .append_pair("scope", "all")
-                .append_pair("availability", "in-library")
-                .append_pair("q", query)
-                .append_pair("limit", &PAGE_SIZE.to_string())
-                .append_pair("offset", "0");
-            let request = self
-                .request(url)?
-                .header(header::COOKIE, session.cookie()?.clone());
-            let response = self.send(request, Some(session), false).await?;
-            if response.status() != 200 {
-                return Err(INVALID_RESPONSE);
-            }
-            let wire: WirePage = decode(response, MAX_BODY).await?;
-            self.check_session(session)?;
-            if wire.limit != PAGE_SIZE
-                || wire.offset != 0
-                || wire.items.len() > PAGE_SIZE as usize
-                || wire.items.len() as u32 > wire.total
-            {
-                return Err(INVALID_RESPONSE);
-            }
-            let mut seen = HashSet::new();
-            let mut items = Vec::with_capacity(wire.items.len());
-            for item in wire.items {
-                if !seen.insert(item.id.clone()) {
-                    return Err(INVALID_RESPONSE);
-                }
-                items.push(item.into_item("track")?);
-            }
-            Ok(Page {
-                items,
-                total: wire.total,
-                offset: wire.offset,
-                limit: wire.limit,
-            })
-        })
-        .await
     }
 
     /// Opens the configured origin's account socket. The framing worker must
@@ -1479,102 +1409,6 @@ fn extend_bounded(bytes: &mut Vec<u8>, chunk: &[u8], bound: usize) {
     bytes.extend_from_slice(chunk);
 }
 
-#[cfg(test)]
-#[derive(Deserialize)]
-struct WirePage {
-    items: Vec<WireItem>,
-    total: u32,
-    offset: u32,
-    limit: u32,
-}
-
-#[cfg(test)]
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WireItem {
-    id: String,
-    name: String,
-    kind: String,
-    #[serde(default)]
-    artists: Vec<Artist>,
-    #[serde(default)]
-    album_name: String,
-    #[serde(default)]
-    duration_ms: u64,
-    #[serde(default)]
-    has_audio: Option<bool>,
-    #[serde(default)]
-    library_path: Option<String>,
-    #[serde(default)]
-    coverage: Coverage,
-    #[serde(default)]
-    track_number: u32,
-    #[serde(default)]
-    disc_number: u32,
-}
-
-#[cfg(test)]
-#[derive(Deserialize)]
-struct Artist {
-    id: String,
-    name: String,
-}
-#[cfg(test)]
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Coverage {
-    #[serde(default)]
-    in_library: u32,
-}
-
-#[cfg(test)]
-impl WireItem {
-    fn into_item(self, kind: &str) -> Result<Item, ApiError> {
-        if self.kind != kind
-            || !valid_id(&self.id)
-            || !valid_text(&self.name, 1024)
-            || self.artists.len() > 32
-            || self
-                .artists
-                .iter()
-                .any(|a| (!a.id.is_empty() && !valid_id(&a.id)) || !valid_text(&a.name, 1024))
-            || (!self.album_name.is_empty() && !valid_text(&self.album_name, 1024))
-            || self.duration_ms > 7 * 24 * 60 * 60 * 1000
-            || self.track_number > 100_000
-            || self.disc_number > 100_000
-            || self.library_path.as_ref().is_some_and(|p| p.len() > 4096)
-        {
-            return Err(INVALID_RESPONSE);
-        }
-        let artists = self
-            .artists
-            .iter()
-            .map(|a| a.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        if artists.len() > 4096 {
-            return Err(INVALID_RESPONSE);
-        }
-        let has_audio = if kind == "track" {
-            self.has_audio
-                .unwrap_or_else(|| self.library_path.as_ref().is_some_and(|p| !p.is_empty()))
-        } else {
-            self.coverage.in_library > 0
-        };
-        Ok(Item {
-            id: self.id,
-            name: self.name,
-            kind: self.kind,
-            artists,
-            album_name: self.album_name,
-            duration_ms: self.duration_ms,
-            has_audio,
-            track_number: self.track_number,
-            disc_number: self.disc_number,
-        })
-    }
-}
-
 fn valid_text(text: &str, bound: usize) -> bool {
     !text.trim().is_empty() && text.len() <= bound && !text.chars().any(char::is_control)
 }
@@ -1592,7 +1426,7 @@ fn valid_lower_hex_32(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{catalog::*, *};
     use std::{
         collections::VecDeque,
         io::{Read, Write},
@@ -1601,20 +1435,6 @@ mod tests {
         thread::{self, JoinHandle},
     };
 
-    #[test]
-    fn real_manual_track_projection_allows_name_only_artists() {
-        let wire: WireItem = serde_json::from_value(serde_json::json!({
-            "kind":"track", "id":"manual-track", "name":"Blue Hour",
-            "artists":[{"id":"", "name":"Juniper Radio"}], "albumName":"Night Window",
-            "durationMs":24000, "hasAudio":true,
-            "coverage":{"tracks":1,"inLibrary":1,"albums":0}
-        }))
-        .unwrap();
-        let item = wire.into_item("track").unwrap();
-        assert_eq!(item.artists, "Juniper Radio");
-        assert!(item.has_audio);
-    }
-
     mod auth {
         include!("api_auth_tests.rs");
     }
@@ -1622,7 +1442,13 @@ mod tests {
     const SUMMARY: &str = r#"{"accountId":"a1","username":"listener","role":"user","csrfToken":"csrf-secret","futureField":true}"#;
     const VALID_COOKIE: &str =
         "spofify_session=cookie-secret; Path=/; HttpOnly; Max-Age=3600; SameSite=Lax";
-    const RESULTS: &str = r#"{"items":[{"id":"track/1% ?#","name":"First track","kind":"track","artists":[{"id":"ar1","name":"Artist One"},{"id":"ar2","name":"Artist Two"}],"albumName":"Album One","libraryPath":"/private/synthetic/never-expose.flac","durationMs":123000,"trackNumber":2,"coverage":{"inLibrary":1}}],"total":1,"offset":0,"limit":20,"revision":42}"#;
+    const ALBUM_ID: &str = "A & B/é%";
+    const ALBUM_TRACKS: &str = r#"{"items":[{"id":"track/1% ?#","name":"First track","kind":"track","artists":[{"id":"ar1","name":"Artist One"},{"id":"","name":"Guest Artist"}],"albumId":"A & B/é%","albumName":"Album One","hasAudio":true,"libraryPath":"/private/synthetic/never-expose.flac","durationMs":123000,"trackNumber":2,"coverage":{"tracks":1,"inLibrary":1,"albums":0}}],"total":1,"offset":0,"limit":20,"revision":42}"#;
+
+    async fn browse(api: &Api, session: &Session) -> Result<CatalogPage, ApiError> {
+        api.album_tracks(session, ALBUM_ID, PageRequest::default())
+            .await
+    }
 
     #[derive(Clone, Debug)]
     struct Recorded {
@@ -1731,7 +1557,7 @@ mod tests {
                         let response = if response == b"STALL" {
                             thread::sleep(Duration::from_secs(1));
                             // Without the client deadline this request would succeed, not hit EOF.
-                            json(RESULTS)
+                            json(ALBUM_TRACKS)
                         } else {
                             response
                         };
@@ -1975,7 +1801,7 @@ mod tests {
             api.authenticated_account(&clone).unwrap(),
             (wire.origin.as_str(), "synthetic")
         );
-        assert_eq!(failure(api.search(&session, "track").await), OFFLINE);
+        assert_eq!(failure(browse(&api, &session).await), OFFLINE);
         assert_eq!(failure(api.media(&session, "track").await), OFFLINE);
         assert_eq!(failure(api.account_upgrade(&session).await), OFFLINE);
         assert_eq!(failure(api.logout(&clone).await), OFFLINE);
@@ -2008,7 +1834,7 @@ mod tests {
         assert!(session.is_expired());
         assert!(!session.can_access_local());
         assert_eq!(failure(api.authenticated_account(&session)), EXPIRED);
-        assert_eq!(failure(api.search(&session, "track").await), EXPIRED);
+        assert_eq!(failure(browse(&api, &session).await), EXPIRED);
         assert_eq!(failure(api.account_upgrade(&session).await), EXPIRED);
 
         session.set_offline(true);
@@ -2026,7 +1852,7 @@ mod tests {
         let session = api.test_session();
         let clone = session.clone();
         assert!(clone.can_access_local());
-        assert_eq!(failure(api.search(&session, "track").await), EXPIRED);
+        assert_eq!(failure(browse(&api, &session).await), EXPIRED);
         clone.set_offline(true);
         assert!(session.is_expired());
         assert!(!session.can_access_local());
@@ -2617,22 +2443,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn login_search_and_logout_match_wire_contract_without_leaking_private_paths() {
-        let wire = Wire::new(vec![login_reply(), json(RESULTS), reply(204, &[], "")]);
+    async fn login_browse_and_logout_match_wire_contract_without_leaking_private_paths() {
+        let wire = Wire::new(vec![login_reply(), json(ALBUM_TRACKS), reply(204, &[], "")]);
         let api = wire.api();
         let session = api.login("listener", "synthetic-password").await.unwrap();
         assert_eq!(session.username, "listener");
-        let page = api.search(&session, "  A & B/é%  ").await.unwrap();
+        let page = browse(&api, &session).await.unwrap();
         assert_eq!(page.limit, 20);
         assert_eq!(page.items.len(), 1);
         let track = &page.items[0];
-        assert_eq!(track.artists, "Artist One, Artist Two");
+        assert_eq!(track.album_id, ALBUM_ID);
+        assert_eq!(track.artists[0].name, "Artist One");
+        assert_eq!(track.artists[1].name, "Guest Artist");
+        assert!(track.artists[1].id.is_empty());
         assert!(track.has_audio);
         assert_eq!(track.duration_ms, 123000);
         assert!(!format!("{page:?}").contains("/private/"));
         let clone = session.clone();
         api.logout(&session).await.unwrap();
-        assert!(failure(api.search(&clone, "more").await).expired);
+        assert!(failure(browse(&api, &clone).await).expired);
         let requests = wire.recorded();
         assert_eq!(requests.len(), 3);
         let login = &requests[0];
@@ -2647,9 +2476,10 @@ mod tests {
             body,
             serde_json::json!({"username":"listener","password":"synthetic-password"})
         );
-        let search = &requests[1];
-        let target = search.first_line.split_whitespace().nth(1).unwrap();
+        let browse = &requests[1];
+        let target = browse.first_line.split_whitespace().nth(1).unwrap();
         let url = Url::parse(&format!("{}{target}", wire.origin.as_str())).unwrap();
+        assert_eq!(url.path(), "/api/library");
         let query: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(
             query,
@@ -2657,7 +2487,7 @@ mod tests {
                 ("kind", "tracks"),
                 ("scope", "all"),
                 ("availability", "in-library"),
-                ("q", "A & B/é%"),
+                ("albumId", ALBUM_ID),
                 ("limit", "20"),
                 ("offset", "0")
             ]
@@ -2666,32 +2496,41 @@ mod tests {
             .collect()
         );
         assert_eq!(
-            search.header("cookie"),
+            browse.header("cookie"),
             Some("spofify_session=cookie-secret")
         );
-        assert_eq!(search.header("x-csrf-token"), None);
+        assert_eq!(browse.header("x-csrf-token"), None);
         let logout = &requests[2];
         assert_eq!(logout.first_line, "POST /api/auth/logout HTTP/1.1");
         assert_eq!(logout.header("x-csrf-token"), Some("csrf-secret"));
-        assert_eq!(logout.header("cookie"), search.header("cookie"));
+        assert_eq!(logout.header("cookie"), browse.header("cookie"));
         assert_eq!(logout.header("origin"), Some(wire.origin.as_str()));
         assert_eq!(logout.body, b"{}");
     }
 
     #[tokio::test]
     async fn empty_or_invalid_search_and_cross_client_session_never_contact_server() {
-        let wire = Wire::new(vec![login_reply()]);
+        let wire = Wire::new(vec![]);
         let api = wire.api();
-        let session = api.login("listener", "password").await.unwrap();
+        let session = api.test_session();
         for query in ["", "   "] {
-            assert!(api.search(&session, query).await.unwrap().items.is_empty());
+            assert!(
+                api.unified_search(&session, query, None, PAGE_SIZE)
+                    .await
+                    .unwrap()
+                    .items
+                    .is_empty()
+            );
         }
         for query in ["a\nb".to_owned(), "x".repeat(201), "é".repeat(201)] {
-            assert_eq!(failure(api.search(&session, &query).await), INVALID_INPUT);
+            assert_eq!(
+                failure(api.unified_search(&session, &query, None, PAGE_SIZE).await),
+                INVALID_INPUT
+            );
         }
-        assert!(wire.api().search(&session, "track").await.is_err());
+        assert!(browse(&wire.api(), &session).await.is_err());
         assert!(api.login("listener", &"x".repeat(2049)).await.is_err());
-        assert_eq!(wire.recorded().len(), 1);
+        assert!(wire.recorded().is_empty());
     }
 
     #[tokio::test]
@@ -2708,8 +2547,8 @@ mod tests {
         assert_eq!(error.message, "Invalid username or password.");
         let session = api.login("listener", "password").await.unwrap();
         let clone = session.clone();
-        assert!(failure(api.search(&session, "track").await).expired);
-        let error = failure(api.search(&clone, "track").await);
+        assert!(failure(browse(&api, &session).await).expired);
+        let error = failure(browse(&api, &clone).await);
         assert!(error.expired);
         assert!(!format!("{error:?} {error}").contains("secret"));
         assert_eq!(wire.recorded().len(), 3);
@@ -2725,7 +2564,7 @@ mod tests {
         let session = api.login("listener", "password").await.unwrap();
         let clone = session.clone();
         assert!(api.logout(&session).await.is_err());
-        assert!(failure(api.search(&clone, "track").await).expired);
+        assert!(failure(browse(&api, &clone).await).expired);
         assert_eq!(wire.recorded().len(), 2);
 
         let wire = Wire::new(vec![login_reply(), Vec::new()]);
@@ -2738,7 +2577,7 @@ mod tests {
             _ = &mut logout => {},
             _ = tokio::time::sleep(Duration::from_millis(1)) => {},
         }
-        assert!(failure(api.search(&session, "track").await).expired);
+        assert!(failure(browse(&api, &session).await).expired);
     }
 
     #[tokio::test]
@@ -2753,7 +2592,7 @@ mod tests {
         ]);
         let api = wire.api();
         let session = api.login("listener", "password").await.unwrap();
-        assert!(!failure(api.search(&session, "track").await).expired);
+        assert!(!failure(browse(&api, &session).await).expired);
         assert_eq!(destination.recorded().len(), 0);
         assert!(api.login("listener", "password").await.is_err());
         assert_eq!(wire.recorded().len(), 3);
@@ -2765,14 +2604,14 @@ mod tests {
     async fn malformed_or_oversized_json_pages_are_rejected() {
         let mut bad = vec![
             json("not JSON secret"),
-            reply(200, &[("Content-Type", "text/html")], RESULTS),
-            json(&RESULTS.replace("\"limit\":20", "\"limit\":100")),
-            json(&RESULTS.replace("\"offset\":0", "\"offset\":1")),
-            json(&RESULTS.replace("\"total\":1", "\"total\":0")),
-            json(&RESULTS.replace("\"kind\":\"track\"", "\"kind\":\"album\"")),
-            json(&RESULTS.replace("\"durationMs\":123000", "\"durationMs\":-1")),
-            json(&RESULTS.replace("First track", &"x".repeat(1025))),
-            json(&" ".repeat(MAX_BODY + 1)),
+            reply(200, &[("Content-Type", "text/html")], ALBUM_TRACKS),
+            json(&ALBUM_TRACKS.replace("\"limit\":20", "\"limit\":100")),
+            json(&ALBUM_TRACKS.replace("\"offset\":0", "\"offset\":1")),
+            json(&ALBUM_TRACKS.replace("\"total\":1", "\"total\":0")),
+            json(&ALBUM_TRACKS.replace("\"kind\":\"track\"", "\"kind\":\"album\"")),
+            json(&ALBUM_TRACKS.replace("\"durationMs\":123000", "\"durationMs\":-1")),
+            json(&ALBUM_TRACKS.replace("First track", &"x".repeat(1025))),
+            json(&" ".repeat(catalog::CATALOG_BODY + 1)),
             json(r#"{"items":null,"total":0,"offset":0,"limit":20}"#),
         ];
         let count = bad.len();
@@ -2781,10 +2620,7 @@ mod tests {
         let api = wire.api();
         let session = api.login("listener", "password").await.unwrap();
         for _ in 0..count {
-            assert_eq!(
-                failure(api.search(&session, "track").await),
-                INVALID_RESPONSE
-            );
+            assert_eq!(failure(browse(&api, &session).await), INVALID_RESPONSE);
         }
         assert_eq!(wire.recorded().len(), count + 1);
     }
@@ -2981,15 +2817,13 @@ mod tests {
 
     #[tokio::test]
     async fn chunked_json_bound_and_request_deadline_are_enforced() {
-        let body = " ".repeat(MAX_BODY + 1);
+        // Valid JSON padded past the bound; a JSON parse error alone must not satisfy the test.
+        let body = format!("{ALBUM_TRACKS}{}", " ".repeat(catalog::CATALOG_BODY));
         let chunked = format!("HTTP/1.1 200 Test\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n", body.len(), body).into_bytes();
         let wire = Wire::new(vec![login_reply(), chunked, b"STALL".to_vec()]);
         let mut api = wire.api();
         let session = api.login("listener", "password").await.unwrap();
-        assert_eq!(
-            failure(api.search(&session, "track").await),
-            INVALID_RESPONSE
-        );
+        assert_eq!(failure(browse(&api, &session).await), INVALID_RESPONSE);
         // Shorten the production deadline for this test, but leave time for
         // the request to reach the peer before its deliberately delayed reply.
         api.client = Some(
@@ -3001,12 +2835,12 @@ mod tests {
                 .build()
                 .unwrap(),
         );
-        assert_eq!(failure(api.search(&session, "track").await), NETWORK);
+        assert_eq!(failure(browse(&api, &session).await), NETWORK);
         assert_eq!(wire.recorded().len(), 3);
     }
 
     #[tokio::test]
-    async fn expired_cookie_is_not_sent_and_unsolicited_search_cookie_is_ignored() {
+    async fn expired_cookie_is_not_sent_and_unsolicited_browse_cookie_is_ignored() {
         let wire = Wire::new(vec![
             login_reply(),
             reply(
@@ -3018,20 +2852,20 @@ mod tests {
                         "spofify_session=forged; Path=/; HttpOnly; Max-Age=3600",
                     ),
                 ],
-                RESULTS,
+                ALBUM_TRACKS,
             ),
-            json(RESULTS),
+            json(ALBUM_TRACKS),
         ]);
         let api = wire.api();
         let session = api.login("listener", "password").await.unwrap();
-        api.search(&session, "one").await.unwrap();
-        api.search(&session, "two").await.unwrap();
+        browse(&api, &session).await.unwrap();
+        browse(&api, &session).await.unwrap();
         assert_eq!(
             wire.recorded()[2].header("cookie"),
             Some("spofify_session=cookie-secret")
         );
         session.lifetime().deadline.instant = Instant::now() - Duration::from_secs(1);
-        assert!(failure(api.search(&session, "expired").await).expired);
+        assert!(failure(browse(&api, &session).await).expired);
         assert_eq!(wire.recorded().len(), 3);
     }
 }

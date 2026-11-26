@@ -292,23 +292,22 @@ def api_checks(ready):
     other = Api(ready, ready["otherAccount"])
     targets = ready["targets"]
 
-    search = api.json("/api/library?" + urlencode({"kind": "tracks", "scope": "all", "q": "Synthetic Tone", "limit": 10}))
-    check(search["total"] == 47 and len(search["items"]) == 10 and
-          all(t["name"].startswith("Synthetic Tone ") for t in search["items"]), "catalog search page")
-    check(api.json("/api/library?kind=tracks&scope=all&q=nomatchzzzz")["total"] == 0, "catalog search no-match")
     album = next(target for target in targets if target["kind"] == "album")
     album_path = "/api/library/albums/" + quote(album["id"], safe="")
     check(api.json(album_path)["item"]["name"] == album["name"], "encoded album detail")
     tracks = api.json("/api/library?" + urlencode({"kind": "tracks", "scope": "all", "albumId": album["id"], "limit": 10}))
-    check(tracks["total"] == 47 and len(tracks["items"]) == 10, "encoded album membership")
-    unified_status, _, unified_body = api.request("/search?query=Synthetic+Tone", status=(200, 503))
+    check(tracks["total"] == 47 and len(tracks["items"]) == 10 and
+          all(t["name"].startswith("Synthetic Tone ") for t in tracks["items"]), "encoded album membership")
+    unified_status, _, unified_body = api.request("/search?query=Synthetic+Tone&kind=track&limit=50", status=(200, 503))
     unified = json.loads(unified_body)
     if unified_status == 200:
         check(any(item["id"] == ready["duplicateTrackId"] for item in unified["items"]), "unified search lost fixture track")
+        no_match = api.json("/search?query=nomatchzzzz&kind=track")
+        check(no_match["resultCount"] == 0 and no_match["items"] == [], "unified search no-match")
     else:
         check(unified["code"] == "SEARCH_UNAVAILABLE", "unconfigured unified search error")
-    print("PASS real catalog search and album browsing; unified search " +
-          ("returned synthetic tracks" if unified_status == 200 else "honestly unavailable (no Typesense)"), flush=True)
+    print("PASS real album browsing; unified search " +
+          ("returned synthetic tracks and no-match results" if unified_status == 200 else "honestly unavailable (no Typesense)"), flush=True)
 
     for target in targets:
         path = target["manifestUrl"]
