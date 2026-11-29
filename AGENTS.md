@@ -5,8 +5,6 @@ Do not use hmem. Use the current task brief and repository source, tests, and te
 ## Repository change policy
 
 - Data (client-owned local): breakable.
-- Data (server SQL): migratable for server-owned persisted data, except library data.
-- Data (server library): frozen. Treat existing library data as-is. Change it only through jobs exposed in the admin dashboard.
 - Contracts (REST, WebSocket): breakable with a coordinated cutover.
 - Behaviour: breakable.
 
