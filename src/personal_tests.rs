@@ -742,8 +742,8 @@ fn invalid_recipe_is_not_a_missing_or_playable_playlist() {
     send(&mut r, json!({"snapshot":{"playlists":[ready],"recent":[]}}));
     watch(&mut r, "d");
     send(&mut r, json!({"part":{"summary":ready,"definition":raw_definition(),
-        "token":"old","offset":0,"rows":[raw_entry("occurrence", 0)],"more":false}}));
-    assert_eq!(row_ids(&r), ["occurrence"]);
+        "token":"old","offset":0,"rows":[raw_entry("o1_occurrence", 0)],"more":false}}));
+    assert_eq!(row_ids(&r), ["o1_occurrence"]);
 
     let mut invalid = ready;
     invalid["evaluationState"] = json!("error");
