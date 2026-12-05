@@ -116,7 +116,16 @@ pub(crate) async fn restore_with<F>(
 where
     F: Future<Output = ()>,
 {
-    restore_with_mode(store, epoch, current, None, online_preference_known, prefill, lookup).await
+    restore_with_mode(
+        store,
+        epoch,
+        current,
+        None,
+        online_preference_known,
+        prefill,
+        lookup,
+    )
+    .await
 }
 
 async fn restore_with_mode<F>(
@@ -128,7 +137,8 @@ async fn restore_with_mode<F>(
     prefill: impl FnOnce(String, String) -> F,
     lookup: impl AsyncFn(&LoginStore, &LoginProfile) -> Result<Option<RememberedLogin>, StoreError>,
 ) -> Outcome
-where F: Future<Output = ()>,
+where
+    F: Future<Output = ()>,
 {
     let unreadable = |_| Fallback {
         notice: PREFILL,
@@ -160,8 +170,12 @@ where F: Future<Output = ()>,
     let (api, session, manual_offline) =
         with_restore_backoff(epoch, current, &RESTORE_BACKOFF, || {
             restore_once_with_mode(
-                lookup(&store, &profile), &profile, epoch, current,
-                manual_offline, &online_preference_known,
+                lookup(&store, &profile),
+                &profile,
+                epoch,
+                current,
+                manual_offline,
+                &online_preference_known,
             )
         })
         .await?;
@@ -187,7 +201,15 @@ async fn restore_once(
     current: &AtomicU64,
     online_preference_known: &impl Fn(),
 ) -> Result<(Arc<Api>, Session, bool), RestoreFailure> {
-    restore_once_with_mode(lookup, profile, epoch, current, None, online_preference_known).await
+    restore_once_with_mode(
+        lookup,
+        profile,
+        epoch,
+        current,
+        None,
+        online_preference_known,
+    )
+    .await
 }
 
 async fn restore_once_with_mode(

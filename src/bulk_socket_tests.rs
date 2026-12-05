@@ -203,17 +203,34 @@ async fn bulk_checkpoint_stops_when_full_account_snapshot_omits_target() {
             initial(&mut peer, vec![summary(TARGET, 1)]).await;
             assert_eq!(next_frame(&mut peer).await, json!({"type":"sync"}));
             send_player(&mut peer).await;
-            initial(&mut peer, (0..100).map(|i| summary(&format!("other-{i}"), 2)).collect()).await;
+            initial(
+                &mut peer,
+                (0..100)
+                    .map(|i| summary(&format!("other-{i}"), 2))
+                    .collect(),
+            )
+            .await;
             // The client stops rather than asking for a part or sending another edit.
             assert!(matches!(peer.next().await, None | Some(Err(_))));
         };
         let run = async {
-            let mut link = BulkLink::finish_open(client, snapshot, &session, 0, DEVICE).await.unwrap();
-            assert_eq!(link.checkpoint(TARGET).await, Err(SocketError::PlaylistMissing));
-            assert_eq!(link.add(&add("not sent"), |_| panic!("missing target" )).await, Err(SocketError::NotConnected));
+            let mut link = BulkLink::finish_open(client, snapshot, &session, 0, DEVICE)
+                .await
+                .unwrap();
+            assert_eq!(
+                link.checkpoint(TARGET).await,
+                Err(SocketError::PlaylistMissing)
+            );
+            assert_eq!(
+                link.add(&add("not sent"), |_| panic!("missing target"))
+                    .await,
+                Err(SocketError::NotConnected)
+            );
         };
         tokio::join!(run, script);
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

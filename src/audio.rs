@@ -98,7 +98,9 @@ impl Run {
         self.pcm.fenced_out.load(Ordering::Acquire)
     }
     fn ended(&self) -> bool {
-        self.sink.empty() && self.pcm.exhausted.load(Ordering::Acquire) && self.pcm.failure().is_none()
+        self.sink.empty()
+            && self.pcm.exhausted.load(Ordering::Acquire)
+            && self.pcm.failure().is_none()
     }
     fn can_continue(&self) -> bool {
         self.authority.is_valid()
@@ -1251,10 +1253,15 @@ mod tests {
         let frames = RATE * 3;
         let prefix = RATE;
         file.write_all(&wav_header(frames)).unwrap();
-        file.write_all(&8192i16.to_le_bytes().repeat(prefix as usize)).unwrap();
-        let source = AudioInput::failed_stream(file, 44 + u64::from(frames) * 2, 44 + u64::from(prefix) * 2);
+        file.write_all(&8192i16.to_le_bytes().repeat(prefix as usize))
+            .unwrap();
+        let source =
+            AudioInput::failed_stream(file, 44 + u64::from(frames) * 2, 44 + u64::from(prefix) * 2);
         let (mut audio, mut output) = async_output(1);
-        assert_eq!(audio.play("fenced".into(), source, 0.0, 3.0, Authority::offline()), Status::Ok);
+        assert_eq!(
+            audio.play("fenced".into(), source, 0.0, 3.0, Authority::offline()),
+            Status::Ok
+        );
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut audible = false;
         while audio.failure().is_none() && Instant::now() < deadline {

@@ -88,7 +88,9 @@ fn same_event(left: &HistoryEntry, right: &HistoryEntry) -> bool {
     }
     left.id == right.id
         && (left.origin == right.origin
-            || left.id.starts_with("v3:") && online(left.origin.as_deref()) && online(right.origin.as_deref()))
+            || left.id.starts_with("v3:")
+                && online(left.origin.as_deref())
+                && online(right.origin.as_deref()))
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -141,7 +143,10 @@ impl Cache {
                     .and_then(|s| s.playlists.iter().find(|p| p.id == *id));
                 if let Some(detail) = self.details.get(id) {
                     let p = &detail.playlist;
-                    Some(pages::retained_personal_playlist(summary.unwrap_or(&p.summary), p))
+                    Some(pages::retained_personal_playlist(
+                        summary.unwrap_or(&p.summary),
+                        p,
+                    ))
                 } else {
                     Some(pages::unsaved_playlist(summary?))
                 }
@@ -190,7 +195,13 @@ impl Cache {
                 } else if let Some(prior) = self.details.get_mut(&summary.id) {
                     prior.playlist.stale = true;
                 } else if let Some(stored) = stored {
-                    self.details.insert(summary.id.clone(), Detail { playlist: stored.clone(), refreshed_at: 0 });
+                    self.details.insert(
+                        summary.id.clone(),
+                        Detail {
+                            playlist: stored.clone(),
+                            refreshed_at: 0,
+                        },
+                    );
                 }
             }
             AcceptedPlaylist::DetailInvalidated(id) => {
@@ -271,11 +282,7 @@ impl Cache {
         let mut entries: Vec<_> = self
             .local_recent
             .iter()
-            .filter(|local| {
-                !online
-                    .iter()
-                    .any(|entry| same_event(entry, local))
-            })
+            .filter(|local| !online.iter().any(|entry| same_event(entry, local)))
             .chain(online)
             .collect();
         let timestamp =
@@ -504,7 +511,10 @@ mod tests {
         assert!(cache.record(distinct.clone()));
         cache.sync_recent(std::slice::from_ref(&server));
         assert!(!cache.record(server.clone()));
-        assert_eq!(cache.recent(std::slice::from_ref(&server)), vec![distinct.clone(), server]);
+        assert_eq!(
+            cache.recent(std::slice::from_ref(&server)),
+            vec![distinct.clone(), server]
+        );
         cache.sync_recent(&[]);
         assert_eq!(cache.recent(&[]), vec![distinct]);
 

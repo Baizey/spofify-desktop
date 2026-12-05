@@ -947,7 +947,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> BulkLink<S> {
     /// Return the target revision from the complete account snapshot after
     /// this link's FIFO barrier, or stop the bulk operation if it was deleted.
     pub(crate) async fn checkpoint(&mut self, target: &str) -> Result<u64, SocketError> {
-        if !crate::personal::id_ok(target) || self.target.as_deref().is_some_and(|id| id != target) {
+        if !crate::personal::id_ok(target) || self.target.as_deref().is_some_and(|id| id != target)
+        {
             return Err(SocketError::Invalid);
         }
         let sync = encode(&Outgoing::<()>::Sync)?;
@@ -1002,7 +1003,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> BulkLink<S> {
                         return Err(End::Protocol);
                     }
                     Incoming::Personal { update }
-                        if update.get("snapshot").is_some() || update.get("part").is_some() || update.get("missing").is_some() =>
+                        if update.get("snapshot").is_some()
+                            || update.get("part").is_some()
+                            || update.get("missing").is_some() =>
                     {
                         // No request is outstanding. Never silently leave an
                         // unsolicited private reply to a future checkpoint.
@@ -1271,14 +1274,19 @@ async fn send_playlist_read<S: AsyncRead + AsyncWrite + Unpin>(
     let started = {
         let _publication = PUBLICATION_GATE.lock().expect("account publication gate");
         bulk_current(session, mode_stamp)?;
-        read.personal
-            .start_playlist_sync_after(read.epoch, generation, &read.command, after, || {
+        read.personal.start_playlist_sync_after(
+            read.epoch,
+            generation,
+            &read.command,
+            after,
+            || {
                 if !read.account_current() || session.is_expired() {
                     return false;
                 }
                 result = Pin::new(&mut *ws).start_send(Message::Text(raw.into()));
                 result.is_ok()
-            })
+            },
+        )
     };
     result.map_err(|_| End::Transport)?;
     if started {

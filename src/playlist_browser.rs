@@ -54,10 +54,12 @@ pub(crate) fn target(route: &Route, page: &Page, row: Option<&Row>) -> Option<Ta
 
 fn pin_rows(records: Vec<Record>) -> impl Iterator<Item = Row> {
     records.into_iter().filter(|r| r.wanted).map(|r| {
-        let (title, status) = r.committed.as_ref().map_or(
-            (r.target.title.as_str(), "Pending"),
-            |m| (m.title.as_str(), "Saved"),
-        );
+        let (title, status) = r
+            .committed
+            .as_ref()
+            .map_or((r.target.title.as_str(), "Pending"), |m| {
+                (m.title.as_str(), "Saved")
+            });
         collections::saved_playlist_row(&r.key, title, r.target.kind, status.into())
     })
 }
@@ -161,8 +163,7 @@ async fn disk<T: Send + 'static>(
 mod tests {
     use super::*;
     use crate::{
-        api::library::PlaylistCapabilities, pages::PlaylistMetadata,
-        playlist_pin_store::Membership,
+        api::library::PlaylistCapabilities, pages::PlaylistMetadata, playlist_pin_store::Membership,
     };
 
     #[test]
@@ -173,26 +174,33 @@ mod tests {
                 occurrence_ids: ["last", "missing", "first"].map(str::to_owned).into(),
             };
             let mut page = Page {
-                rows: [0, 2].map(|position| Row {
-                    id: "same-track".into(),
-                    key: RowKey::Track("same-track".into()),
-                    position: Some(position),
-                    ..Row::default()
-                }).into(),
+                rows: [0, 2]
+                    .map(|position| Row {
+                        id: "same-track".into(),
+                        key: RowKey::Track("same-track".into()),
+                        position: Some(position),
+                        ..Row::default()
+                    })
+                    .into(),
                 ..Page::default()
             };
             apply_saved_provenance(&mut page, "playlist", kind, &source);
             assert_eq!(page.playlist_membership_revision, Some(7));
             for (row, occurrence) in page.rows.iter().zip(["last", "first"]) {
                 assert_eq!(row.id, "same-track");
-                assert_eq!(row.key, match kind {
-                    PlaylistKind::Manual => RowKey::ManualEntry {
-                        playlist_id: "playlist".into(), entry_id: occurrence.into(),
-                    },
-                    PlaylistKind::Derived => RowKey::DerivedOccurrence {
-                        playlist_id: "playlist".into(), occurrence_id: occurrence.into(),
-                    },
-                });
+                assert_eq!(
+                    row.key,
+                    match kind {
+                        PlaylistKind::Manual => RowKey::ManualEntry {
+                            playlist_id: "playlist".into(),
+                            entry_id: occurrence.into(),
+                        },
+                        PlaylistKind::Derived => RowKey::DerivedOccurrence {
+                            playlist_id: "playlist".into(),
+                            occurrence_id: occurrence.into(),
+                        },
+                    }
+                );
             }
         }
     }
@@ -212,8 +220,13 @@ mod tests {
                     track_count: Some(1_000_000),
                     available_count: None,
                     capabilities: PlaylistCapabilities {
-                        edit_metadata: false, edit_entries: false, edit_definition: false,
-                        play: false, copy_to_manual: false, delete: false, add_tracks: false,
+                        edit_metadata: false,
+                        edit_entries: false,
+                        edit_definition: false,
+                        play: false,
+                        copy_to_manual: false,
+                        delete: false,
+                        add_tracks: false,
                     },
                 }),
                 ..Row::default()
@@ -231,15 +244,35 @@ mod tests {
     #[test]
     fn saved_list_distinguishes_pending_complete_and_unpinned_playlists() {
         let pin = |key: &str, wanted, committed| Record {
-            target: Target { id: key.into(), title: "Pin intent".into(), kind: PlaylistKind::Manual },
-            key: key.into(), token: "test".into(), wanted, committed,
+            target: Target {
+                id: key.into(),
+                title: "Pin intent".into(),
+                kind: PlaylistKind::Manual,
+            },
+            key: key.into(),
+            token: "test".into(),
+            wanted,
+            committed,
         };
         let committed = Membership {
-            title: "Last complete membership".into(), tracks: vec!["track".into()], provenance: None,
+            title: "Last complete membership".into(),
+            tracks: vec!["track".into()],
+            provenance: None,
         };
-        let rows: Vec<_> = pin_rows(vec![pin("pending", true, None), pin("saved", true, Some(committed)), pin("retired", false, None)]).collect();
+        let rows: Vec<_> = pin_rows(vec![
+            pin("pending", true, None),
+            pin("saved", true, Some(committed)),
+            pin("retired", false, None),
+        ])
+        .collect();
         assert_eq!(rows.len(), 2);
-        assert_eq!((&*rows[0].title, &*rows[0].detail), ("Pin intent", "Pending"));
-        assert_eq!((&*rows[1].title, &*rows[1].detail), ("Last complete membership", "Saved"));
+        assert_eq!(
+            (&*rows[0].title, &*rows[0].detail),
+            ("Pin intent", "Pending")
+        );
+        assert_eq!(
+            (&*rows[1].title, &*rows[1].detail),
+            ("Last complete membership", "Saved")
+        );
     }
 }

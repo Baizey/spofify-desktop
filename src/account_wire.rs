@@ -120,7 +120,10 @@ impl Context {
 
 #[test]
 fn context_wire_rejects_retired_kind() {
-    assert!(serde_json::from_str::<Context>(r#"{"kind":"likes","id":"liked-songs","name":"Old"}"#).is_err());
+    assert!(
+        serde_json::from_str::<Context>(r#"{"kind":"likes","id":"liked-songs","name":"Old"}"#)
+            .is_err()
+    );
     for kind in ["album", "artist", "playlist", "derived"] {
         let wire = serde_json::json!({"kind":kind,"id":"id","name":"Source"});
         assert!(serde_json::from_value::<Context>(wire).unwrap().valid());

@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::api::{
     catalog::ArtistCredit,
     library::{
-        CountState, HistoryEntry, ManualEntry, PlaylistKind, PlaylistSummary, RuleDefinition, WireHistory,
-        WireManualEntry,
+        CountState, HistoryEntry, ManualEntry, PlaylistKind, PlaylistSummary, RuleDefinition,
+        WireHistory, WireManualEntry,
     },
 };
 
@@ -350,7 +350,13 @@ impl<'de> Deserialize<'de> for Update {
         let invalid = |_| serde::de::Error::custom("invalid personal projection");
         let summary = |p: PlaylistSummary| p.checked(None, None, None).map_err(invalid);
         let wire = WireUpdate::deserialize(de)?;
-        match (wire.snapshot, wire.part, wire.change, wire.missing, wire.unavailable) {
+        match (
+            wire.snapshot,
+            wire.part,
+            wire.change,
+            wire.missing,
+            wire.unavailable,
+        ) {
             (Some(s), None, None, None, None) => Ok(Self::Snapshot(Snapshot {
                 playlists: s
                     .playlists
@@ -417,10 +423,18 @@ impl<'de> Deserialize<'de> for Update {
                     rows_invalid: d.rows_invalid,
                 }))
             }
-            (None, None, None, Some(m), None) if id_ok(&m.playlist_id) => {
-                Ok(Self::Missing { playlist_id: m.playlist_id })
-            }
-            (None, None, None, None, Some(WireUnavailable { code: UnavailableCode::PersonalUnavailable })) => Ok(Self::Unavailable),
+            (None, None, None, Some(m), None) if id_ok(&m.playlist_id) => Ok(Self::Missing {
+                playlist_id: m.playlist_id,
+            }),
+            (
+                None,
+                None,
+                None,
+                None,
+                Some(WireUnavailable {
+                    code: UnavailableCode::PersonalUnavailable,
+                }),
+            ) => Ok(Self::Unavailable),
             _ => Err(serde::de::Error::custom(
                 "expected exactly one personal update",
             )),
@@ -537,13 +551,25 @@ impl Replica {
     /// Recheck a queued sync at the transport boundary: navigation, repair,
     /// or a newer continuation may already have superseded it.
     pub fn accepts_sync(&self, command: &Command) -> bool {
-        let Command::SyncPlaylist { playlist_id, .. } = command else { return false; };
+        let Command::SyncPlaylist { playlist_id, .. } = command else {
+            return false;
+        };
         let expected = if self.desired.as_deref() == Some(playlist_id) {
             self.expected_sync.as_ref()
         } else {
-            self.background.get(playlist_id).and_then(|p| p.expected_sync.as_ref())
+            self.background
+                .get(playlist_id)
+                .and_then(|p| p.expected_sync.as_ref())
         };
-        let Some(expected @ Command::SyncPlaylist { local_request: pending, .. }) = expected else { return false; };
+        let Some(
+            expected @ Command::SyncPlaylist {
+                local_request: pending,
+                ..
+            },
+        ) = expected
+        else {
+            return false;
+        };
         self.ready
             && expected == command
             && matches!(command, Command::SyncPlaylist { local_request, .. } if Arc::ptr_eq(pending, local_request))
@@ -553,7 +579,9 @@ impl Replica {
     /// same admission guard. A queued or superseded request cannot admit a miss.
     pub(crate) fn started_sync(&mut self, command: &Command, after: u64) {
         debug_assert!(self.accepts_sync(command));
-        let Command::SyncPlaylist { playlist_id, .. } = command else { return; };
+        let Command::SyncPlaylist { playlist_id, .. } = command else {
+            return;
+        };
         if self.desired.as_ref() == Some(playlist_id) {
             self.sync_started_after = Some(after);
         } else if let Some(read) = self.background.get_mut(playlist_id) {
@@ -579,19 +607,29 @@ impl Replica {
     }
 
     pub fn command(&self, command: Command) -> Option<Command> {
-        if !self.ready || !command.valid() { return None; }
+        if !self.ready || !command.valid() {
+            return None;
+        }
         let snapshot = self.snapshot.as_ref()?;
         let listed = |id: &str| snapshot.playlists.iter().find(|p| p.id == id);
         let allowed = match &command {
             Command::SyncPlaylist { .. } => false,
             Command::CreatePlaylist { .. } | Command::ClearHistory => true,
-            Command::RenamePlaylist { playlist_id, .. } => listed(playlist_id).is_some_and(|p| p.capabilities.edit_metadata),
-            Command::DeletePlaylist { playlist_id } => listed(playlist_id).is_some_and(|p| p.capabilities.delete),
+            Command::RenamePlaylist { playlist_id, .. } => {
+                listed(playlist_id).is_some_and(|p| p.capabilities.edit_metadata)
+            }
+            Command::DeletePlaylist { playlist_id } => {
+                listed(playlist_id).is_some_and(|p| p.capabilities.delete)
+            }
             Command::CopyPlaylist { playlist_id, .. } => listed(playlist_id).is_some_and(|p| {
                 p.capabilities.copy_to_manual && self.can_play_shared_playlist(playlist_id)
             }),
-            Command::SetPlaylistRules { playlist_id, .. } => self.editable_rules(playlist_id).is_some(),
-            Command::AddEntry { playlist_id, .. } => listed(playlist_id).is_some_and(|p| p.capabilities.add_tracks),
+            Command::SetPlaylistRules { playlist_id, .. } => {
+                self.editable_rules(playlist_id).is_some()
+            }
+            Command::AddEntry { playlist_id, .. } => {
+                listed(playlist_id).is_some_and(|p| p.capabilities.add_tracks)
+            }
             Command::RemoveEntry { playlist_id, .. } | Command::MoveEntry { playlist_id, .. } => {
                 listed(playlist_id).is_some_and(|p| p.capabilities.edit_entries)
             }
@@ -606,24 +644,29 @@ impl Replica {
     pub(crate) fn editable_rules(&self, id: &str) -> Option<&RulesBasis> {
         let summary = self.live_summary(id)?;
         let basis = self.rules.get(id)?;
-        (summary.kind == PlaylistKind::Derived && summary.capabilities.edit_definition
-            && summary.revision == basis.revision).then_some(basis)
+        (summary.kind == PlaylistKind::Derived
+            && summary.capabilities.edit_definition
+            && summary.revision == basis.revision)
+            .then_some(basis)
     }
 
     pub(crate) fn needs_rules_basis(&self, id: &str) -> bool {
-        self.live_summary(id).is_some_and(|p| p.kind == PlaylistKind::Derived && p.capabilities.edit_definition)
+        self.live_summary(id)
+            .is_some_and(|p| p.kind == PlaylistKind::Derived && p.capabilities.edit_definition)
             && self.editable_rules(id).is_none()
     }
 
     pub(crate) fn current_detail(&self, id: &str) -> Option<&Playlist> {
         let summary = self.live_summary(id)?;
         let detail = &self.cached(id)?.playlist;
-        (summary.evaluation_ready() && !detail.stale && detail.summary == *summary).then_some(detail)
+        (summary.evaluation_ready() && !detail.stale && detail.summary == *summary)
+            .then_some(detail)
     }
 
     pub(crate) fn can_play_shared_playlist(&self, id: &str) -> bool {
         self.live_summary(id).is_some_and(|summary| {
-            summary.capabilities.play && (summary.kind == PlaylistKind::Manual || self.current_detail(id).is_some())
+            summary.capabilities.play
+                && (summary.kind == PlaylistKind::Manual || self.current_detail(id).is_some())
         })
     }
 
@@ -732,7 +775,9 @@ impl Replica {
     // advanced by an explicit, complete response.
     pub(crate) fn read_full_detail(&mut self) -> Option<Command> {
         let id = self.desired.clone()?;
-        if !self.ready || self.unavailable { return None; }
+        if !self.ready || self.unavailable {
+            return None;
+        }
         self.reset_pull();
         Some(self.sync(id, None, 0))
     }
@@ -769,11 +814,14 @@ impl Replica {
 
     pub(crate) fn watch_shared(&mut self, id: Option<String>) -> Option<Command> {
         let id = id.filter(|id| id_ok(id));
-        if self.desired == id { return None; }
+        if self.desired == id {
+            return None;
+        }
         let parked = id.as_ref().and_then(|id| self.background.remove(id));
         // Bound abandoned reads even if the peer never finishes them. This
         // does not limit the number of durably saved detail projections.
-        if self.pull == Pull::Required && self.background.len() < MAX_DETAILS
+        if self.pull == Pull::Required
+            && self.background.len() < MAX_DETAILS
             && let Some(previous) = self.desired.clone()
         {
             let read = self.take_read();
@@ -839,11 +887,17 @@ impl Replica {
             let started = if self.desired.as_ref() == Some(playlist_id) {
                 self.sync_started_after
             } else {
-                self.background.get(playlist_id).and_then(|read| read.sync_started_after)
+                self.background
+                    .get(playlist_id)
+                    .and_then(|read| read.sync_started_after)
             };
             // An already queued frame from a retired request cannot settle a
             // newer local request even when both requests used the same ID.
-            if self.ready && started.zip(ingress).is_some_and(|(after, stamp)| stamp > after) {
+            if self.ready
+                && started
+                    .zip(ingress)
+                    .is_some_and(|(after, stamp)| stamp > after)
+            {
                 self.delete_playlist(playlist_id);
                 accept(AcceptedPlaylist::Deleted(playlist_id));
             }
@@ -867,7 +921,9 @@ impl Replica {
                 _ => Ok(None),
             };
             let updated = self.take_read();
-            if result.is_ok() && updated.expected_sync.is_some() { self.background.insert(id, updated); }
+            if result.is_ok() && updated.expected_sync.is_some() {
+                self.background.insert(id, updated);
+            }
             self.desired = visible;
             self.restore_read(visible_read);
             return result;
@@ -899,7 +955,8 @@ impl Replica {
             self.unavailable = true;
             return None;
         }
-        let known = self.cached(&id)
+        let known = self
+            .cached(&id)
             .filter(|d| !d.playlist.stale && !d.playlist.token.is_empty())
             .map(|d| d.playlist.token.clone());
         Some(self.sync(id, known, 0))
@@ -972,24 +1029,36 @@ impl Replica {
             || s.recent.len() > MAX_RECENT
             || !unique_ids(s.playlists.iter().map(|p| p.id.as_str()))
             || !unique_recent(&s.recent)
-            || self.ready && s.playlists.iter().any(|p| self.summary(&p.id).is_some_and(|old| old.revision > p.revision))
+            || self.ready
+                && s.playlists.iter().any(|p| {
+                    self.summary(&p.id)
+                        .is_some_and(|old| old.revision > p.revision)
+                })
         {
             return Err(PersonalError);
         }
         let previous = self.snapshot.as_ref();
-        let compatible = |id: &str, staged: Option<&Retained>, observed: Option<&PlaylistSummary>| {
-            let before = previous.and_then(|s| s.playlists.iter().find(|p| p.id == id)).or(observed);
-            match s.playlists.iter().find(|p| p.id == id) {
-                Some(current) => staged.map_or_else(
-                    || before.is_none_or(|p| p == current),
-                    |part| part.playlist.summary == *current,
-                ),
-                None => false,
-            }
-        };
-        self.background.retain(|id, read| compatible(id, read.staged.as_ref(), read.observed.as_ref()));
-        let keep_visible_pull = self.ready && self.expected_sync.is_some()
-            && self.desired.as_deref().is_some_and(|id| compatible(id, self.staged.as_ref(), self.observed.as_ref()));
+        let compatible =
+            |id: &str, staged: Option<&Retained>, observed: Option<&PlaylistSummary>| {
+                let before = previous
+                    .and_then(|s| s.playlists.iter().find(|p| p.id == id))
+                    .or(observed);
+                match s.playlists.iter().find(|p| p.id == id) {
+                    Some(current) => staged.map_or_else(
+                        || before.is_none_or(|p| p == current),
+                        |part| part.playlist.summary == *current,
+                    ),
+                    None => false,
+                }
+            };
+        self.background
+            .retain(|id, read| compatible(id, read.staged.as_ref(), read.observed.as_ref()));
+        let keep_visible_pull = self.ready
+            && self.expected_sync.is_some()
+            && self
+                .desired
+                .as_deref()
+                .is_some_and(|id| compatible(id, self.staged.as_ref(), self.observed.as_ref()));
         if let Some(id) = self.desired.as_deref() {
             let listed = s.playlists.iter().any(|p| p.id == id);
             self.unavailable = !listed;
@@ -1014,14 +1083,22 @@ impl Replica {
             }
             true
         });
-        self.rules.retain(|id, basis| s.playlists.iter().any(|p| {
-            p.id == *id && p.kind == PlaylistKind::Derived && p.revision == basis.revision
-                && p.capabilities.edit_definition
-        }));
+        self.rules.retain(|id, basis| {
+            s.playlists.iter().any(|p| {
+                p.id == *id
+                    && p.kind == PlaylistKind::Derived
+                    && p.revision == basis.revision
+                    && p.capabilities.edit_definition
+            })
+        });
         sort_summaries(&mut s.playlists);
         self.snapshot = Some(s);
         self.ready = true;
-        Ok(if keep_visible_pull { None } else { self.start_watch() })
+        Ok(if keep_visible_pull {
+            None
+        } else {
+            self.start_watch()
+        })
     }
 
     fn receive_part(
@@ -1047,7 +1124,8 @@ impl Replica {
         if !token_ok(&p.token)
             || p.rows.is_empty() && p.more
             || current.is_some_and(|old| p.summary.kind != old.kind)
-            || (p.summary.kind == PlaylistKind::Derived && !p.summary.invalid_recipe()) != p.definition.is_some()
+            || (p.summary.kind == PlaylistKind::Derived && !p.summary.invalid_recipe())
+                != p.definition.is_some()
             || p.summary.invalid_recipe() && (p.offset != 0 || !p.rows.is_empty() || p.more)
         {
             return Err(PersonalError);
@@ -1136,8 +1214,19 @@ impl Replica {
         stage.staged_entries = HashSet::new();
         self.reset_pull();
         let summary = stage.playlist.summary.clone();
-        if let Some(definition) = stage.playlist.definition.as_ref().filter(|_| summary.capabilities.edit_definition) {
-            self.rules.insert(id.clone(), RulesBasis { revision: summary.revision, definition: definition.clone() });
+        if let Some(definition) = stage
+            .playlist
+            .definition
+            .as_ref()
+            .filter(|_| summary.capabilities.edit_definition)
+        {
+            self.rules.insert(
+                id.clone(),
+                RulesBasis {
+                    revision: summary.revision,
+                    definition: definition.clone(),
+                },
+            );
         } else {
             self.rules.remove(&id);
         }
@@ -1146,7 +1235,10 @@ impl Replica {
         replace_summary(&mut snapshot.playlists, summary.clone());
         if summary.invalid_recipe() {
             self.details.retain(|d| d.playlist.summary.id != id);
-            accept(AcceptedPlaylist::NotReady { summary: &summary, stored: None });
+            accept(AcceptedPlaylist::NotReady {
+                summary: &summary,
+                stored: None,
+            });
             return Ok(None);
         }
         if !summary.evaluation_ready() {
@@ -1157,7 +1249,10 @@ impl Replica {
             stage.playlist.stale = true;
             stage.playlist.token.clear();
             let stored = (summary.count_state == CountState::Stale).then_some(stage);
-            accept(AcceptedPlaylist::NotReady { summary: &summary, stored: stored.as_ref().map(|d| &d.playlist) });
+            accept(AcceptedPlaylist::NotReady {
+                summary: &summary,
+                stored: stored.as_ref().map(|d| &d.playlist),
+            });
             if let Some(stored) = stored.filter(|_| self.cached(&id).is_none()) {
                 self.details.push_back(stored);
                 self.evict_details();
@@ -1193,7 +1288,11 @@ impl Replica {
     }
 
     fn delete_playlist(&mut self, id: &str) {
-        self.snapshot.as_mut().expect("ready snapshot").playlists.retain(|p| p.id != id);
+        self.snapshot
+            .as_mut()
+            .expect("ready snapshot")
+            .playlists
+            .retain(|p| p.id != id);
         self.details.retain(|d| d.playlist.summary.id != id);
         self.rules.remove(id);
         self.background.remove(id);
@@ -1218,7 +1317,10 @@ impl Replica {
                     || (d.entries.is_some() && p.kind != PlaylistKind::Manual)
                     || (snapshot.playlists.len() == MAX_PLAYLISTS
                         && !snapshot.playlists.iter().any(|old| old.id == p.id)
-                        && !d.deleted.as_ref().is_some_and(|id| snapshot.playlists.iter().any(|old| &old.id == id)))
+                        && !d
+                            .deleted
+                            .as_ref()
+                            .is_some_and(|id| snapshot.playlists.iter().any(|old| &old.id == id)))
                     || self
                         .summary(&p.id)
                         .is_some_and(|before| p.kind != before.kind || p.revision < before.revision)
@@ -1250,7 +1352,11 @@ impl Replica {
             p.clone(),
         );
         let id = p.id.clone();
-        if self.rules.get(&id).is_some_and(|basis| basis.revision != p.revision || !p.capabilities.edit_definition) {
+        if self
+            .rules
+            .get(&id)
+            .is_some_and(|basis| basis.revision != p.revision || !p.capabilities.edit_definition)
+        {
             self.rules.remove(&id);
         }
         let observes_rows = d.entries.is_some();
@@ -1258,10 +1364,14 @@ impl Replica {
         if let Some(i) = self.cache_index(&id) {
             let previous = &mut self.details[i];
             if p.kind == PlaylistKind::Derived {
-                repair = d.rows_invalid || previous.playlist.stale
-                    || !p.evaluation_ready() || previous.playlist.summary != p;
+                repair = d.rows_invalid
+                    || previous.playlist.stale
+                    || !p.evaluation_ready()
+                    || previous.playlist.summary != p;
             } else {
-                repair = d.rows_invalid || previous.playlist.stale || !apply_entries(previous, &p, d.entries);
+                repair = d.rows_invalid
+                    || previous.playlist.stale
+                    || !apply_entries(previous, &p, d.entries);
                 previous.playlist.summary = p.clone();
             }
             previous.playlist.token.clear();

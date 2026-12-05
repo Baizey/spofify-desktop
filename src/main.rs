@@ -364,7 +364,9 @@ fn bind_auth(ui: &AppWindow, tx: &mpsc::UnboundedSender<AuthCommand>, epoch: &Ar
     {
         let (w, tx, epoch) = (ui.as_weak(), tx.clone(), epoch.clone());
         ui.on_signed_out_go_online(move || {
-            if w.upgrade().is_some_and(|ui| !ui.get_busy() && !ui.get_signed_in() && ui.get_manual_offline()) {
+            if w.upgrade()
+                .is_some_and(|ui| !ui.get_busy() && !ui.get_signed_in() && ui.get_manual_offline())
+            {
                 let _ = tx.send(AuthCommand::GoOnline(epoch.load(Ordering::SeqCst)));
             }
         });

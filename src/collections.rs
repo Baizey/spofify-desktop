@@ -2471,7 +2471,10 @@ mod tests {
             .find(|e| e.key == key)
             .unwrap();
         assert_eq!(entry.title, "Saved artist");
-        assert_eq!(entry.tracks.iter().map(String::as_str).collect::<Vec<_>>(), ids);
+        assert_eq!(
+            entry.tracks.iter().map(String::as_str).collect::<Vec<_>>(),
+            ids
+        );
         assert_eq!(stdfs::read(path.join(INDEX)).unwrap(), untouched);
         let saved = serde_json::from_value::<WireTrack>(track("saved"))
             .unwrap()

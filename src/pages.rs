@@ -689,7 +689,10 @@ pub fn personal_projection(route: &Route, replica: &personal::Replica) -> Option
         Route::Playlist(id) => {
             let summary = replica.live_summary(id);
             if let Some(detail) = replica.playlist().filter(|p| &p.summary.id == id) {
-                Some(retained_personal_playlist(summary.unwrap_or(&detail.summary), detail))
+                Some(retained_personal_playlist(
+                    summary.unwrap_or(&detail.summary),
+                    detail,
+                ))
             } else {
                 summary.map(unsaved_playlist)
             }
@@ -763,7 +766,10 @@ pub(crate) fn unsaved_playlist(summary: &PlaylistSummary) -> Page {
     page
 }
 
-pub(crate) fn retained_personal_playlist(summary: &PlaylistSummary, detail: &personal::Playlist) -> Page {
+pub(crate) fn retained_personal_playlist(
+    summary: &PlaylistSummary,
+    detail: &personal::Playlist,
+) -> Page {
     if summary.invalid_recipe() {
         return personal_playlist(summary, None, &[]);
     }
@@ -819,12 +825,19 @@ pub fn personal_playlist(
     if !ready {
         page.playlist_evaluation_failed = summary.evaluation_state == Some(EvaluationState::Error);
         page.status = match (summary.evaluation_state, entries.is_empty()) {
-            (Some(EvaluationState::Error), _) if summary.invalid_recipe() => "This playlist’s rules are no longer valid.",
-            (Some(EvaluationState::Error), false) => "This playlist couldn't update. Showing the last saved songs.",
-            (Some(EvaluationState::Error), true) => "Songs aren't available for this playlist right now.",
+            (Some(EvaluationState::Error), _) if summary.invalid_recipe() => {
+                "This playlist’s rules are no longer valid."
+            }
+            (Some(EvaluationState::Error), false) => {
+                "This playlist couldn't update. Showing the last saved songs."
+            }
+            (Some(EvaluationState::Error), true) => {
+                "Songs aren't available for this playlist right now."
+            }
             (_, false) => "Showing the last saved songs while this playlist updates.",
             _ => "This playlist is still updating.",
-        }.into();
+        }
+        .into();
         withhold_shared_playlist_actions(&mut page);
     } else if summary.available_count.is_some_and(|count| count > 0) && !allow_play {
         page.status = "Playback isn’t available for this playlist.".into();
@@ -865,7 +878,10 @@ fn collection(context: &Arc<PlaybackContext>) -> PlaybackSelection {
     }
 }
 
-pub(crate) fn track_selection(id: &str, context: Option<&Arc<PlaybackContext>>) -> PlaybackSelection {
+pub(crate) fn track_selection(
+    id: &str,
+    context: Option<&Arc<PlaybackContext>>,
+) -> PlaybackSelection {
     PlaybackSelection::Track {
         track: TrackSelection {
             id: id.into(),
