@@ -1,5 +1,6 @@
 //! Authenticated native transport: bounded metadata and streamed audio.
-//! No arbitrary request URLs, cookie jar, persistence, redirects, proxies or retries.
+//! No arbitrary request URLs, cookie jar, persistence, redirects or proxies.
+//! Only authenticated reads can retry server backpressure. Mutations never replay here.
 
 use std::{
     collections::HashSet,
@@ -1160,10 +1161,68 @@ impl Api {
         upgrading: bool,
         transport_error: fn(reqwest::Error) -> ApiError,
     ) -> Result<Response, ApiError> {
+        let (client, request) = request.build_split();
+        let mut request = request.map_err(transport_error)?;
+        let mut fence = match session {
+            Some(session) if !login && !upgrading && request.method() == reqwest::Method::GET => {
+                Some(NetworkFence::new(session)?)
+            }
+            _ => None,
+        };
+        let mut attempt = 0;
+        let mut remaining = crate::api_transport::BUSY_WAIT_BUDGET;
+        loop {
+            let next = fence.as_ref().and_then(|_| request.try_clone());
+            let response = self
+                .send_once(
+                    async { client.execute(request).await },
+                    session,
+                    fence.as_ref().map(|fence| fence.generation),
+                    transport_error,
+                )
+                .await?;
+            let status = response.status();
+            if status.is_success()
+                || upgrading
+                    && session.is_some()
+                    && status == reqwest::StatusCode::SWITCHING_PROTOCOLS
+            {
+                return Ok(response);
+            }
+            if status.as_u16() == 429
+                && let (Some(next), Some(fence)) = (next, fence.as_mut())
+                && let Some(delay) =
+                    crate::api_transport::busy_retry_delay(response.headers(), attempt, remaining)
+            {
+                // Do not drain an untrusted error body, or hold the response across the wait.
+                drop(response);
+                tokio::select! {
+                    biased;
+                    _ = fence.changes.changed() => return Err(OFFLINE),
+                    _ = tokio::time::sleep(delay) => (),
+                }
+                request = next;
+                remaining -= delay;
+                attempt += 1;
+                continue;
+            }
+            return Err(Self::response_error(status.as_u16(), login));
+        }
+    }
+
+    async fn send_once(
+        &self,
+        request: impl Future<Output = Result<Response, reqwest::Error>>,
+        session: Option<&Session>,
+        expected_generation: Option<u64>,
+        transport_error: fn(reqwest::Error) -> ApiError,
+    ) -> Result<Response, ApiError> {
         let request_scope = if let Some(session) = session {
             self.check_session_owner(session)?;
             let generation = session.secrets.network.borrow();
-            if *generation & 1 != 0 {
+            if *generation & 1 != 0
+                || expected_generation.is_some_and(|expected| expected != *generation)
+            {
                 return Err(OFFLINE);
             }
             let lifetime = session.lifetime();
@@ -1172,7 +1231,7 @@ impl Api {
         } else {
             None
         };
-        let response = request.send().await.map_err(transport_error)?;
+        let response = request.await.map_err(transport_error)?;
         let status = response.status();
         if let Some((session, generation, used)) = request_scope {
             let _publication = (status == 401)
@@ -1201,15 +1260,8 @@ impl Api {
             {
                 lifetime.extend(next);
             }
-            if upgrading && status == reqwest::StatusCode::SWITCHING_PROTOCOLS {
-                return Ok(response); // validated by the account-upgrade caller
-            }
         }
-        if status.is_success() {
-            return Ok(response);
-        }
-        // Do not read or retain error bodies (which can contain credentials, URLs or paths).
-        Err(Self::response_error(status.as_u16(), login))
+        Ok(response)
     }
 
     fn response_error(status: u16, login: bool) -> ApiError {
@@ -1219,7 +1271,8 @@ impl Api {
             403 => error("The server refused this request. Check your account permissions."),
             404 => error("This item is no longer available."),
             409 => error("The item changed on the server. Refresh and try again."),
-            429 => error("Too many requests. Please try again later."),
+            429 if login => error("Sign-in is temporarily unavailable."),
+            429 => error("The server is temporarily busy."),
             300..=399 => {
                 error("The server redirected the request. Enter its direct origin instead.")
             }
@@ -2048,6 +2101,93 @@ mod tests {
             bytes.extend_from_slice(&chunk);
         }
         bytes
+    }
+
+    #[tokio::test]
+    async fn offline_media_busy_retries_identical_requests_before_opening_the_body() {
+        let version = format!("sha256:{}", "0".repeat(64));
+        let etag = format!("\"{version}\"");
+        let busy = reply(429, &[("Retry-After", "1")], "private busy details");
+        let wire = Wire::new(vec![
+            busy.clone(),
+            json(r#"{"version":1}"#),
+            busy,
+            reply(
+                200,
+                &[("Content-Type", "audio/flac"), ("ETag", &etag)],
+                "beep",
+            ),
+        ]);
+        let api = wire.api();
+        let session = api.test_session();
+        let started = Instant::now();
+        assert_eq!(
+            api.offline_manifest(&session, "track").await.unwrap(),
+            br#"{"version":1}"#
+        );
+        let body = api
+            .offline_audio(&session, "track", &version, "audio/flac", 4)
+            .await
+            .unwrap();
+        assert_eq!(fixture_audio(body).await, b"beep");
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        let requests = wire.recorded();
+        assert_eq!(requests.len(), 4);
+        for pair in requests.chunks_exact(2) {
+            assert_eq!(pair[0].first_line, pair[1].first_line);
+            assert_eq!(pair[0].header("cookie"), pair[1].header("cookie"));
+            assert_eq!(pair[0].header("accept"), pair[1].header("accept"));
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_retry_stops_on_a_mode_change_and_does_not_resume_after_reconnect() {
+        let wire = Wire::new(vec![
+            reply(429, &[("Retry-After", "2")], "busy"),
+            json("{}"),
+        ]);
+        let api = wire.api();
+        let session = api.test_session();
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(api.offline_manifest(&session, "track"), async {
+                while wire.recorded().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                session.set_offline(true);
+                session.set_offline(false);
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(failure(result), OFFLINE);
+        assert_eq!(wire.recorded().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn busy_does_not_replay_mutations_or_retry_an_excessive_server_delay() {
+        let wire = Wire::new(vec![
+            reply(429, &[("Retry-After", "0")], "private login details"),
+            reply(429, &[("Retry-After", "0")], "private ticket details"),
+            reply(429, &[("Retry-After", "60")], "private media details"),
+        ]);
+        let api = wire.api();
+        let session = api.test_session();
+        assert_eq!(
+            failure(api.login("listener", "password").await).message,
+            "Sign-in is temporarily unavailable."
+        );
+        assert_eq!(failure(api.account_upgrade(&session).await).status, 429);
+        let busy = failure(api.offline_manifest(&session, "track").await);
+        assert_eq!(busy.status, 429);
+        assert_eq!(busy.message, "The server is temporarily busy.");
+        let requests = wire.recorded();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests[1]
+                .first_line
+                .starts_with("POST /api/me/player/connect ")
+        );
+        assert!(requests[2].first_line.starts_with("GET /api/me/offline/"));
     }
 
     #[tokio::test]

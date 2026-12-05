@@ -177,12 +177,12 @@ fn timeline_peaks(bins: &[u8]) -> Vec<f32> {
 }
 
 fn retry_artwork_or_waveform(error: ApiError) -> bool {
-    matches!(error.status, 0 | 408 | 429) || error.status >= 500
+    matches!(error.status, 0 | 408) || error.status >= 500
 }
 
 fn retry_lyrics_read(error: ApiError) -> bool {
     // Status zero also covers permanent local failures and invalid responses.
-    // Don't guess at a server's rate-limit cooldown (429).
+    // HTTP 429 already had its own retry budget in the authenticated transport.
     error == TIMEOUT
         || error.is_retryable_lyric_transport_failure()
         || crate::api_transport::is_transient_status(error.status)

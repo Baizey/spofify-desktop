@@ -143,10 +143,14 @@ impl Status {
     }
 }
 
-// ApiError retains only static local messages, never URLs, response bodies
-// or transport errors. Authentication results belong to the session UI.
-fn retry_hint(error: ApiError) -> Option<&'static str> {
-    (!error.expired && !matches!(error.status, 401 | 403)).then_some(error.message)
+// A durable save stays pending under first-party backpressure. Its existing
+// reconciliation schedule can try again without putting a rate error in the UI.
+fn retry_feedback(error: ApiError) -> (Phase, Option<&'static str>) {
+    if error.status == 429 {
+        return (Phase::Pending, None);
+    }
+    let hint = (!error.expired && !matches!(error.status, 401 | 403)).then_some(error.message);
+    (Phase::Retry, hint)
 }
 
 #[derive(Clone)]
@@ -931,8 +935,7 @@ async fn run(
                             load = true;
                         }
                         AttemptResult::Retry { error, reload } => {
-                            entry.status.phase = Phase::Retry;
-                            entry.status.hint = retry_hint(error);
+                            (entry.status.phase, entry.status.hint) = retry_feedback(error);
                             entry.backoff.fail(now);
                             load |= reload;
                         }
@@ -984,6 +987,12 @@ mod tests {
             wanted: true,
             committed: None,
         }
+    }
+
+    #[test]
+    fn busy_pins_are_pending_without_an_error_hint() {
+        let busy = ApiError { status: 429, ..error("The server is temporarily busy.") };
+        assert_eq!(retry_feedback(busy), (Phase::Pending, None));
     }
 
     #[test]
@@ -1073,8 +1082,7 @@ mod tests {
         rows.project(Some(3), &tx);
         assert_eq!(view.borrow().revision, revision);
         let a = rows.entries.get_mut("a").unwrap();
-        a.status.phase = Phase::Retry;
-        a.status.hint = retry_hint(error("A track is not saved on this device."));
+        (a.status.phase, a.status.hint) = retry_feedback(error("A track is not saved on this device."));
         rows.project(Some(3), &tx);
         assert_eq!(
             view.borrow().records["a"].label(),

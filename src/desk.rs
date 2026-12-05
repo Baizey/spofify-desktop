@@ -1211,7 +1211,7 @@ fn read_backoff(attempt: u32) -> Duration {
 }
 fn recoverable(e: &ApiError) -> bool {
     !e.expired
-        && (matches!(e.status, 408 | 429 | 500..=599)
+        && (matches!(e.status, 408 | 500..=599)
             || e.status == 0
                 && (e.message.contains("reach")
                     || e.message.contains("connection")
@@ -3859,7 +3859,7 @@ mod tests {
                 status,
                 expired: status == 401,
             });
-            assert_eq!(read_retry(0, &reply), matches!(status, 408 | 429 | 503));
+            assert_eq!(read_retry(0, &reply), matches!(status, 408 | 503));
             assert!(!read_retry(READ_RETRIES, &reply));
         }
         assert_eq!(

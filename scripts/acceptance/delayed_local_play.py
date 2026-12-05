@@ -55,7 +55,7 @@ LOGIN_STATUS = frozenset((
     "The server refused this request. Check your account permissions.",
     "This item is no longer available.",
     "The server redirected the request. Enter its direct origin instead.",
-    "Too many requests. Please try again later.",
+    "Sign-in is temporarily unavailable.",
     "The server is temporarily unavailable.",
     "The server could not complete the request.",
     "Sign-in is unavailable. Reopen the desktop and try again.",
