@@ -59,7 +59,6 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 const SOCKET_IDLE: Duration = Duration::from_secs(15);
-const ONLINE_ATTEMPTS: u8 = 4;
 const CLOCK_INTERVAL: Duration = Duration::from_secs(2);
 const CLOCK_JUMP_MS: u128 = 100;
 const CLOCK_SAMPLES: usize = 8;
@@ -86,8 +85,10 @@ pub(crate) enum Link {
     Connecting,
     Connected(Generation),
     Disconnected,
-    /// Four failed admissions. Wait for explicit network mode change, not a retry timer.
+    /// Admission failed; the engine owns offline recovery and its pacing.
     Exhausted,
+    /// A definitive non-authentication failure: do not retry automatically.
+    Unavailable,
     /// A different binding with this installation's device ID replaced this socket.
     Superseded,
     Expired,
@@ -810,7 +811,10 @@ fn owner_generation(owner: &Owner, device: &str) -> Option<u64> {
 impl Drop for Signals {
     fn drop(&mut self) {
         let link = *self.link.borrow();
-        if !matches!(link, Link::Expired | Link::Superseded | Link::Exhausted) {
+        if !matches!(
+            link,
+            Link::Expired | Link::Superseded | Link::Exhausted | Link::Unavailable
+        ) {
             self.retire(Link::Closed);
         }
     }
@@ -1151,13 +1155,18 @@ async fn admit(
     mode_stamp: u64,
 ) -> Result<(AccountWs, Incoming), End> {
     bulk_current(session, mode_stamp)?;
-    let AccountUpgrade { upgraded, ticket } = api.account_upgrade(session).await.map_err(|e| {
-        if e.expired {
-            End::Expired
-        } else {
-            End::Transport
+    let AccountUpgrade { upgraded, ticket } = match api.account_upgrade(session).await {
+        Ok(upgrade) => upgrade,
+        Err(error) if error.expired => return Err(End::Expired),
+        Err(error) => {
+            bulk_current(session, mode_stamp)?;
+            return Err(if error.can_retry_account_upgrade() {
+                End::Transport
+            } else {
+                End::Protocol
+            });
         }
-    })?;
+    };
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_INBOUND))
         .max_frame_size(Some(MAX_INBOUND))
@@ -1659,21 +1668,16 @@ async fn run_links<S, F>(
     F: Future<Output = Result<(WebSocketStream<S>, Incoming), End>>,
 {
     let mut mode = session.network_changes();
-    let mut previous_stamp = None;
-    let mut failures = 0;
+    let mut failed_stamp = None;
     let expiry = local_expiry(&session);
     tokio::pin!(expiry);
     loop {
         let stamp = *mode.borrow_and_update();
-        if previous_stamp != Some(stamp) {
-            failures = 0;
-            previous_stamp = Some(stamp);
-        }
         if session.is_expired() {
             signals.retire(Link::Expired);
             return;
         }
-        if stamp & 1 != 0 || failures == ONLINE_ATTEMPTS {
+        if stamp & 1 != 0 || failed_stamp == Some(stamp) {
             signals.retire(if stamp & 1 != 0 {
                 Link::Disconnected
             } else {
@@ -1716,16 +1720,20 @@ async fn run_links<S, F>(
             End::Expired => Link::Expired,
             End::Superseded => Link::Superseded,
             End::Closed => Link::Closed,
+            End::Protocol => Link::Unavailable,
             _ => Link::Disconnected,
         });
         while input.try_recv().is_ok() {}
-        if matches!(ended, End::Expired | End::Closed | End::Superseded) {
+        if matches!(
+            ended,
+            End::Expired | End::Closed | End::Superseded | End::Protocol
+        ) {
             return;
         }
-        if established {
-            failures = 0;
-        } else if ended != End::NetworkChanged {
-            failures += 1;
+        // A live socket may reattach immediately after a loss. If that first
+        // admission fails, wait for the engine to pace the next attempt.
+        if !established && ended != End::NetworkChanged {
+            failed_stamp = Some(stamp);
         }
     }
 }

@@ -311,6 +311,24 @@ def controls(view):
     print("PASS synthetic Settings callbacks for density, Crossfade, downloads, offline and sign-out", flush=True)
 
 
+def recovery(view, *, unavailable=False):
+    resize(view.window, TYPICAL)
+    status = "Offline" if unavailable else "Reconnecting…"
+    view.locate(status, "Text")
+    view.locate("Downloaded music only", "Text")
+    check(not view.find("Go online"), "automatic offline shows a manual-only action")
+    view.geometry(compact=False)
+    name = "10-typical-offline-unavailable" if unavailable else "09-typical-reconnecting"
+    view.window.pixels(name, TYPICAL[0])
+    if not unavailable:
+        view.click("Work offline")
+        view.locate("Offline", "Text")
+        view.click("Go online")
+        view.locate("Reconnecting…", "Text")
+        check(not view.find("Go online"), "leaving manual offline exposed a retry action")
+    print(f"PASS automatic offline shows {status} and no retry action", flush=True)
+
+
 def errors(view):
     resize(view.window, MINIMUM)
     view.state("Large", checked=True)
@@ -337,20 +355,23 @@ def main():
     print(f"Settings evidence: {output}", flush=True)
     failures = []
     try:
-        for error_mode in (False, True):
+        for scenario in ("default", "errors", "reconnecting", "unavailable"):
             with TemporaryDirectory(prefix="spofify-settings-", dir=args.scratch_dir) as name:
                 root = Path(name)
                 env = private_env(root)
                 env.update(DBUS_SESSION_BUS_ADDRESS=f"unix:path={root}/no-session-bus",
                            DBUS_SYSTEM_BUS_ADDRESS=f"unix:path={root}/no-system-bus")
-                if error_mode:
-                    env["SETTINGS_FIXTURE_ERRORS"] = "1"
+                if scenario != "default":
+                    env[f"SETTINGS_FIXTURE_{scenario.upper()}"] = "1"
                 with desktop(binary, root, env, output, multisize=True) as window:
                     view = View(window, magick)
                     window.section("Settings")
-                    if error_mode:
+                    if scenario == "errors":
                         with verify(failures, "error state"):
                             errors(view)
+                    elif scenario in ("reconnecting", "unavailable"):
+                        with verify(failures, scenario):
+                            recovery(view, unavailable=scenario == "unavailable")
                     else:
                         layouts(view)
                         with verify(failures, "keyboard"):

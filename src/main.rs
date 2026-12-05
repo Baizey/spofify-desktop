@@ -282,7 +282,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let (w, tx, epoch) = (ui.as_weak(), tx.clone(), epoch.clone());
         ui.on_device_action(move |op, id, name| {
             let Some(ui) = w.upgrade() else { return };
-            if !ui.get_signed_in() || ui.get_manual_offline() || ui.get_reconnecting() {
+            if !ui.get_signed_in() || ui.get_local_mode() {
                 return;
             }
             use player::Action as A;

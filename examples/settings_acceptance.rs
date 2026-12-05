@@ -5,6 +5,8 @@ slint::include_modules!();
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
     ui.set_signed_in(true);
+    ui.set_reconnecting(std::env::var_os("SETTINGS_FIXTURE_RECONNECTING").is_some());
+    ui.set_connection_unavailable(std::env::var_os("SETTINGS_FIXTURE_UNAVAILABLE").is_some());
     ui.set_page_kind("settings".into());
     ui.set_account_label("SyntheticSettingsUserWithLongUnbrokenName".into());
     ui.set_music_storage("12 downloads · 164.7 MB on this device".into());

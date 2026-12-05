@@ -94,10 +94,14 @@ component SettingsRow inherits Rectangle {
             alignment: start;
             spacing: 6px;
             Rectangle {
-                width: 7px; height: 7px;
-                border-radius: self.width / 2;
-                background: root.status-color;
+                width: 7px; min-height: 7px;
                 accessible-role: none;
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: parent.width; height: 7px;
+                    border-radius: self.width / 2;
+                    background: root.status-color;
+                }
             }
             SettingsValue {
                 text: root.status;
@@ -137,6 +141,7 @@ component SettingsNotice inherits Rectangle {
 export component Settings inherits Rectangle {
     in property <string> account;
     in property <bool> offline;
+    in property <bool> manual-offline;
     in property <bool> reconnecting;
     in property <string> music-storage;
     in property <bool> crossfade-enabled;
@@ -178,8 +183,8 @@ export component Settings inherits Rectangle {
                     status-color: root.reconnecting ? Theme.tertiary : root.offline ? Theme.subtle : Theme.primary;
                     detail: root.offline ? "Downloaded music only" : "";
                     SettingsAction {
-                        text: root.offline ? "Go online" : "Work offline";
-                        primary: root.offline;
+                        text: root.manual-offline ? "Go online" : "Work offline";
+                        primary: root.manual-offline;
                         focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
                         clicked => { root.toggle-offline(); }
                     }

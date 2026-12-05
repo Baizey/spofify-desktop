@@ -75,6 +75,10 @@ impl ApiError {
     pub(crate) fn is_retryable_lyric_transport_failure(self) -> bool {
         self == LYRIC_TRANSPORT_INTERRUPTED
     }
+
+    pub(crate) fn can_retry_account_upgrade(self) -> bool {
+        self.can_retry_restore() || self == STALE_DENIAL
+    }
 }
 
 const INVALID_ORIGIN: ApiError =
@@ -518,6 +522,7 @@ impl Api {
                 .retry(reqwest::retry::never())
                 .no_proxy()
                 .http1_only()
+                .dns_resolver(Arc::new(crate::api_transport::SystemResolver))
                 .connect_timeout(Duration::from_secs(5))
                 // Disable reuse too: hyper can otherwise replay a request rejected by a
                 // stale pooled HTTP/1 connection below reqwest's retry-policy layer.
@@ -590,7 +595,15 @@ impl Api {
                 .header("X-CSRF-Token", session.csrf()?.clone())
                 .header(header::CONTENT_TYPE, "application/json")
                 .body("{}");
-            let response = self.send(request, Some(session), false).await?;
+            let response = self
+                .send_inner(
+                    request,
+                    Some(session),
+                    false,
+                    false,
+                    api_auth::auth_probe_transport,
+                )
+                .await?;
             if response.status() != 200 {
                 return Err(INVALID_RESPONSE);
             }
@@ -598,7 +611,8 @@ impl Api {
             struct Ticket {
                 ticket: String,
             }
-            let Ticket { ticket } = decode(response, TICKET_BODY).await?;
+            let Ticket { ticket } =
+                decode_with(response, TICKET_BODY, api_auth::auth_probe_transport).await?;
             if !valid_lower_hex_32(&ticket) {
                 return Err(INVALID_RESPONSE);
             }
@@ -622,7 +636,13 @@ impl Api {
                 .header(header::SEC_WEBSOCKET_VERSION, "13")
                 .header(header::SEC_WEBSOCKET_KEY, key);
             let response = self
-                .send_inner(request, Some(session), false, true, network_error)
+                .send_inner(
+                    request,
+                    Some(session),
+                    false,
+                    true,
+                    api_auth::auth_probe_transport,
+                )
                 .await?;
             if response.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS {
                 return Err(INVALID_RESPONSE);
@@ -630,8 +650,8 @@ impl Api {
             validate_websocket_upgrade(&response, &expected_accept)?;
             let upgraded = tokio::time::timeout(SOCKET_TIMEOUT, response.upgrade())
                 .await
-                .map_err(|_| NETWORK)?
-                .map_err(|_| INVALID_RESPONSE)?;
+                .map_err(|_| api_auth::TRANSIENT_NETWORK)?
+                .map_err(api_auth::auth_probe_transport)?;
             Ok(crate::socket::AccountUpgrade { upgraded, ticket })
         })
         .await

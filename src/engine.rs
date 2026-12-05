@@ -111,7 +111,6 @@ impl Command {
 
 const TICK: Duration = Duration::from_millis(25);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const AUTH_ATTEMPTS: u8 = 4;
 const LYRIC_SEEK_LEAD_MS: i32 = 250;
 
 fn lyric_seek_before_ms(duration: f64) -> i32 {
@@ -141,6 +140,31 @@ enum Rejoined {
 struct Reconnect {
     serial: u64,
     task: JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct Recovery {
+    next: Option<Instant>,
+    gaps: u8,
+    stopped: bool,
+}
+impl Recovery {
+    fn schedule(&mut self, now: Instant) {
+        // Four short gaps, then 4, 8, 16, 32, 64, 128, 128, …
+        let seconds = 2 << self.gaps.saturating_sub(3);
+        self.gaps = (self.gaps + 1).min(9);
+        self.next = Some(now + Duration::from_secs(seconds));
+    }
+
+    fn connectivity_returned(&mut self, now: Instant) {
+        if self.stopped {
+            return;
+        }
+        self.gaps = 0;
+        if self.next.is_some() {
+            self.next = Some(now);
+        }
+    }
 }
 enum Reply {
     Prefill(u64, String, String),
@@ -178,7 +202,7 @@ struct Engine {
     login_store: Result<Arc<LoginStore>, StoreError>,
     retained: Option<Retention>,
     reconnect: Option<Reconnect>,
-    recover_at: Option<Instant>,
+    recovery: Recovery,
     listening: Listening,
     saved_skip: usize,
     logouts: Vec<JoinHandle<()>>,
@@ -420,7 +444,7 @@ impl Engine {
     }
     fn reset(&mut self, epoch: u64) {
         self.cancel_reconnect();
-        self.recover_at = None;
+        self.recovery = Recovery::default();
         self.cancel_login();
         self.clear_output();
         if let Some(retained) = self.retained.take() {
@@ -508,13 +532,15 @@ impl Engine {
     fn apply_mode(&mut self) {
         let mode = self.mode.clone();
         mode.apply(self.epoch, |desired, serial| {
+            if !desired && self.offline && !self.save_mode(false) {
+                return;
+            }
             self.cancel_reconnect();
-            self.recover_at = None;
+            self.recovery = Recovery::default();
             if desired {
                 self.set_offline(true);
                 self.save_mode(true);
             } else {
-                if self.offline && !self.save_mode(false) { return; }
                 self.offline = false;
                 self.online.superseded = false;
                 if self.account.as_ref().is_some_and(|a| a.session.is_offline()) {
@@ -524,10 +550,16 @@ impl Engine {
                 }
             }
         });
-        if !self.offline && self.reconnect.is_none() && self.recover_at.is_none()
-            && self.account.as_ref().is_some_and(|a| a.session.is_offline() && !a.session.is_local_only())
+        if !self.offline
+            && !self.recovery.stopped
+            && self.reconnect.is_none()
+            && self.recovery.next.is_none()
+            && self
+                .account
+                .as_ref()
+                .is_some_and(|a| a.session.is_offline() && !a.session.is_local_only())
         {
-            self.automatic_fallback();
+            self.automatic_fallback(true);
         }
     }
     fn cancel_reconnect(&mut self) {
@@ -566,20 +598,18 @@ impl Engine {
                     done = prior_writes => if done.is_err() { return },
                 }
             }
+            if current.load(Ordering::SeqCst) != epoch || !mode.can_probe(epoch, serial) {
+                return;
+            }
             let result = if cold {
                 let (Some(profile), Ok(store)) = (profile, store) else {
                     return;
                 };
-                let result = reconnect_attempts(
-                    &mode,
-                    serial,
-                    || current.load(Ordering::SeqCst) == epoch,
-                    || {
-                        auth::reconnect_local(&store, &profile, &api, &session, || {
-                            current.load(Ordering::SeqCst) == epoch && mode.can_probe(epoch, serial)
-                        })
-                    },
-                )
+                let result = reconnect_attempt(&mode, serial, || {
+                    auth::reconnect_local(&store, &profile, &api, &session, || {
+                        current.load(Ordering::SeqCst) == epoch && mode.can_probe(epoch, serial)
+                    })
+                })
                 .await;
                 if result
                     .as_ref()
@@ -597,13 +627,8 @@ impl Engine {
                     r.map(|(api, session)| Rejoined::Cold(Account { api, session }, profile))
                 })
             } else {
-                let result = reconnect_attempts(
-                    &mode,
-                    serial,
-                    || current.load(Ordering::SeqCst) == epoch,
-                    || api.validate_reconnect(&session),
-                )
-                .await;
+                let result =
+                    reconnect_attempt(&mode, serial, || api.validate_reconnect(&session)).await;
                 // The probe itself fences an authoritative revocation. A local
                 // deadline, failed request or malformed response is not a denial.
                 if result.as_ref().is_some_and(Result::is_err)
@@ -650,7 +675,6 @@ impl Engine {
                     if !self.current() {
                         return;
                     }
-                    self.recover_at = None;
                     if let Rejoined::Cold(account, profile) = rejoined {
                         let profile = self.retained.as_ref().and_then(Retention::profile).unwrap_or(profile);
                         if !self.slot_active(&profile) {
@@ -676,10 +700,10 @@ impl Engine {
             {
                 self.expire();
             }
-            Err(_) => self.automatic_fallback(),
+            Err(error) => self.automatic_fallback(error.can_retry_restore()),
         }
     }
-    fn automatic_fallback(&mut self) {
+    fn automatic_fallback(&mut self, retry: bool) {
         if self.offline || self.account.is_none() {
             return;
         }
@@ -689,7 +713,12 @@ impl Engine {
         self.cancel_login();
         self.leave_link();
         self.socket = None;
-        self.recover_at = Some(Instant::now() + Duration::from_secs(15));
+        if retry {
+            self.recovery.schedule(Instant::now());
+        } else {
+            self.recovery.next = None;
+            self.recovery.stopped = true;
+        }
         self.publish_access();
     }
     fn set_offline(&mut self, offline: bool) {
@@ -750,7 +779,11 @@ impl Engine {
             self.expire();
             return;
         }
-        if self.offline || self.reconnect.is_some() {
+        if self.offline
+            || self.recovery.stopped
+            || self.reconnect.is_some()
+            || self.recovery.next.is_some()
+        {
             return;
         }
         // A local cookie deadline is not a server denial. Keep the local grant
@@ -833,7 +866,13 @@ impl Engine {
         match command {
             AuthCommand::Shutdown => return false,
             AuthCommand::Accept(epoch) => self.accept_login(epoch),
-            AuthCommand::GoOnline(epoch) if epoch == self.epoch && self.current() && self.account.is_none() && self.login.is_none() => {
+            AuthCommand::GoOnline(epoch)
+                if epoch == self.epoch
+                    && self.current()
+                    && self.offline
+                    && self.account.is_none()
+                    && self.login.is_none() =>
+            {
                 if self.save_mode(false) {
                     self.offline = false;
                     self.mode.allow_updates(epoch, &self.shared_epoch);
@@ -1623,6 +1662,12 @@ impl Engine {
     fn tick(&mut self) {
         self.tick_with_event(None);
     }
+    fn connectivity_returned(&mut self) {
+        if !self.offline {
+            self.recovery.connectivity_returned(Instant::now());
+            self.tick();
+        }
+    }
     fn explicit_offline(&self) -> bool {
         self.offline
     }
@@ -1648,13 +1693,13 @@ impl Engine {
                 return;
             }
         }
-        if !self.offline && self.reconnect.is_none()
-            && self.recover_at.is_some_and(|at| Instant::now() >= at)
+        if !self.offline
+            && self.reconnect.is_none()
+            && self.recovery.next.is_some_and(|at| Instant::now() >= at)
+            && let Some(serial) = self.mode.begin_automatic(self.epoch)
         {
-            self.recover_at = None;
-            if let Some(serial) = self.mode.begin_automatic(self.epoch) {
-                self.start_reconnect(serial);
-            }
+            self.recovery.next = None;
+            self.start_reconnect(serial);
         }
         self.record_local_listening();
         self.tick_online(event);
@@ -1663,11 +1708,12 @@ impl Engine {
         let mut p = PlayerView {
             offline: self.offline,
             local_playback: self.local_transport(),
-            reconnecting: self.reconnect.is_some()
-                || (!self.offline
-                    && !self.online.superseded
-                    && self.account.is_some()
-                    && self.online_generation().is_none()),
+            connection_unavailable: self.recovery.stopped,
+            reconnecting: !self.offline
+                && !self.recovery.stopped
+                && !self.online.superseded
+                && self.account.is_some()
+                && self.online_generation().is_none(),
             saved_queue_enabled: self.can_queue_saved(),
             status: self.action_status,
             room_token: self.room_token().unwrap_or_default(),
@@ -1909,6 +1955,7 @@ struct PlayerView {
     offline: bool,
     local_playback: bool,
     reconnecting: bool,
+    connection_unavailable: bool,
     saved_queue_enabled: bool,
     shuffle: bool,
     repeat: &'static str,
@@ -1951,6 +1998,7 @@ impl PlayerView {
             ui.set_manual_offline(self.offline);
             ui.set_local_playback(self.local_playback);
             ui.set_reconnecting(self.reconnecting);
+            ui.set_connection_unavailable(self.connection_unavailable);
             ui.set_saved_queue_enabled(self.saved_queue_enabled);
             ui.set_room_token(self.room_token.into());
             ui.set_queue_room_key(self.queue_room_key.into());
@@ -2056,40 +2104,53 @@ fn read_saved(
     }
 }
 
-async fn reconnect_attempts<T, F, Fut>(
+async fn reconnect_attempt<T, F, Fut>(
     mode: &ModeControl,
     serial: u64,
-    current_epoch: impl Fn() -> bool,
-    mut probe: F,
+    probe: F,
 ) -> Option<Result<T, ApiError>>
 where
-    F: FnMut() -> Fut,
+    F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<T, ApiError>>,
 {
-    let cancelled = mode.cancelled(serial);
-    tokio::pin!(cancelled);
-    for attempt in 1..=AUTH_ATTEMPTS {
-        if !current_epoch() {
-            return None;
-        }
-        let result = tokio::select! {
-            biased;
-            _ = &mut cancelled => return None,
-            result = tokio::time::timeout(PROBE_TIMEOUT, async { probe().await }) => result.unwrap_or(Err(ApiError {
-                message: "Connection is unavailable.", status: 408, expired: false,
-            })),
-        };
-        if attempt == AUTH_ATTEMPTS || !result.as_ref().is_err_and(|e| e.can_retry_restore()) {
-            return Some(result);
-        }
-        tokio::select! {
-            biased;
-            _ = &mut cancelled => return None,
-            _ = tokio::time::sleep(Duration::from_millis(250 << (attempt - 1))) => {},
+    tokio::select! {
+        biased;
+        _ = mode.cancelled(serial) => None,
+        result = tokio::time::timeout(PROBE_TIMEOUT, async { probe().await }) => Some(result.unwrap_or(Err(ApiError {
+            message: "Connection is unavailable.", status: 408, expired: false,
+        }))),
+    }
+}
+#[cfg(target_os = "linux")]
+async fn watch_connectivity(ready: mpsc::Sender<()>) {
+    use futures_util::StreamExt;
+
+    // Best-effort wakeup only. Without NetworkManager the same backoff
+    // continues, and system connectivity never overrides manual offline.
+    let Ok(bus) = zbus::Connection::system().await else {
+        return;
+    };
+    let Ok(manager) = zbus::Proxy::new(
+        &bus,
+        "org.freedesktop.NetworkManager",
+        "/org/freedesktop/NetworkManager",
+        "org.freedesktop.NetworkManager",
+    )
+    .await
+    else {
+        return;
+    };
+    let Ok(mut changes) = manager.receive_signal("StateChanged").await else {
+        return;
+    };
+    while let Some(signal) = changes.next().await {
+        // Connected (site or global). The server still needs its own probe.
+        if matches!(signal.body().deserialize::<u32>(), Ok(60 | 70)) {
+            let _ = ready.try_send(());
         }
     }
-    unreachable!("authentication attempts must be positive")
 }
+
 async fn socket_signal(socket: Option<&mut socket::Socket>) -> Option<socket::Event> {
     if let Some(socket) = socket {
         tokio::select! {
@@ -2201,7 +2262,7 @@ pub fn start(
                 login_store,
                 retained: None,
                 reconnect: None,
-                recover_at: None,
+                recovery: Recovery::default(),
                 listening: Listening::default(),
                 saved_skip: 0,
                 logouts: vec![],
@@ -2228,6 +2289,11 @@ pub fn start(
                 installation: None,
             };
             e.start_restore();
+            let (connectivity, mut connectivity_events) = mpsc::channel(1);
+            #[cfg(target_os = "linux")]
+            tokio::spawn(watch_connectivity(connectivity));
+            #[cfg(not(target_os = "linux"))]
+            drop(connectivity);
             let mut cadence = tokio::time::interval(TICK);
             cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut refresh = 0;
@@ -2243,6 +2309,7 @@ pub fn start(
                         e.publish();
                     }
                     Some(reply) = replies.recv() => { e.reply(reply); e.publish(); },
+                    Some(()) = connectivity_events.recv() => { e.connectivity_returned(); e.publish(); },
                     event = socket_signal(e.socket.as_mut()) => { e.tick_with_event(event); e.publish(); },
                     _ = cadence.tick() => {
                         e.tick();
@@ -2420,7 +2487,7 @@ mod tests {
             login_store: Err(StoreError::Config),
             retained: None,
             reconnect: None,
-            recover_at: None,
+            recovery: Recovery::default(),
             listening: Listening::default(),
             saved_skip: 0,
             logouts: vec![],
@@ -3058,6 +3125,8 @@ mod tests {
         let token = e.room_token();
         let access = e.access.borrow().as_ref().unwrap().clone();
         for (status, expired) in [(403, false), (0, false), (0, true)] {
+            e.mode.request(&access, true);
+            e.tick();
             e.mode.request(&access, false);
             e.tick();
             let serial = e.reconnect.as_ref().unwrap().serial;
@@ -3074,12 +3143,19 @@ mod tests {
             assert_eq!(e.room_token(), token);
             assert_eq!(e.local.current().unwrap().track.id, "saved");
             assert!(session.is_offline() && session.can_access_local() && e.socket.is_none());
-            assert!(!e.offline && e.recover_at.is_some());
+            assert!(e.local_transport() && e.online_generation().is_none());
+            assert!(!e.offline && e.recovery.stopped && e.recovery.next.is_none());
             assert!(e.retained.as_ref().unwrap().profile().is_some());
             assert!(e.access.borrow().as_ref().unwrap().offline);
         }
+        // A stopped recovery does not restart on ticks or connectivity hints.
+        e.connectivity_returned();
+        assert!(e.reconnect.is_none() && e.recovery.stopped);
+        // Turning Work offline on and then off permits a new recovery.
         // The synthetic capability has no real keyring slot to stage.
         e.retained = None;
+        e.mode.request(&access, true);
+        e.tick();
         e.mode.request(&access, false);
         e.tick();
         let serial = e.reconnect.as_ref().unwrap().serial;
@@ -3095,27 +3171,80 @@ mod tests {
             "local remains visible until a playback snapshot"
         );
     }
+    #[test]
+    fn recovery_schedule_has_four_short_gaps_and_saturates() {
+        let mut recovery = Recovery::default();
+        let now = tokio::time::Instant::now();
+        for seconds in [2, 2, 2, 2, 4, 8, 16, 32, 64, 128, 128, 128] {
+            recovery.schedule(now);
+            assert_eq!(recovery.next.unwrap() - now, Duration::from_secs(seconds));
+        }
+    }
+
     #[tokio::test]
-    async fn auth_recheck_has_four_bounded_attempts() {
-        let mode = ModeControl::default();
-        let serial = mode.begin_automatic(7).unwrap();
-        let mut count = 0;
-        let result = reconnect_attempts(
-            &mode,
+    async fn transient_recovery_keeps_retrying_at_the_cap_until_manual_offline() {
+        let mut e = engine();
+        let api = Arc::new(connection("http://127.0.0.1:1").unwrap());
+        let session = api.test_session();
+        e.account = Some(Account {
+            api,
+            session: session.clone(),
+        });
+        let (socket, peer) = socket::Socket::test_peer(session.clone(), 1);
+        e.socket = Some(socket);
+        peer.link.send_replace(Link::Exhausted);
+        e.tick();
+        for _ in 0..15 {
+            let now = tokio::time::Instant::now();
+            assert!(e.recovery.next.is_some_and(|at| at > now));
+            assert!(e.reconnect.is_none() && e.socket.is_none() && session.is_offline());
+            e.tick();
+            assert!(e.reconnect.is_none(), "started before the backoff elapsed");
+            // Make the next attempt due without waiting for wall time.
+            e.recovery.next = Some(now);
+            e.tick();
+            let serial = e.reconnect.as_ref().unwrap().serial;
+            e.reply(Reply::Reconnect {
+                epoch: 7,
+                serial,
+                result: Err(ApiError { message: "Temporary", expired: false, status: 503 }),
+            });
+        }
+        // A successful HTTP probe isn't recovery if the socket still fails.
+        e.recovery.next = Some(tokio::time::Instant::now());
+        e.tick();
+        let serial = e.reconnect.as_ref().unwrap().serial;
+        let capped = e.recovery.gaps;
+        e.reply(Reply::Reconnect { epoch: 7, serial, result: Ok(Rejoined::Existing) });
+        let (socket, peer) = socket::Socket::test_peer(session.clone(), 2);
+        e.socket = Some(socket);
+        peer.link.send_replace(Link::Exhausted);
+        e.tick();
+        assert!(session.is_offline() && e.recovery.next.is_some());
+        assert_eq!(e.recovery.gaps, capped);
+
+        e.connectivity_returned();
+        assert_eq!(e.recovery.gaps, 0);
+        assert!(e.recovery.next.is_none());
+        let serial = e.reconnect.as_ref().unwrap().serial;
+        e.connectivity_returned();
+        assert_eq!(e.reconnect.as_ref().unwrap().serial, serial);
+        e.reply(Reply::Reconnect {
+            epoch: 7,
             serial,
-            || true,
-            || {
-                count += 1;
-                std::future::ready(Err::<(), _>(ApiError {
-                    message: "Temporary",
-                    expired: false,
-                    status: 503,
-                }))
-            },
-        )
-        .await;
-        assert!(result.unwrap().is_err());
-        assert_eq!(count, AUTH_ATTEMPTS);
+            result: Err(ApiError { message: "Temporary", expired: false, status: 503 }),
+        });
+        assert_eq!(e.recovery.gaps, 1);
+        let access = e.access.borrow().as_ref().unwrap().clone();
+        e.mode.request(&access, true);
+        e.tick();
+        e.connectivity_returned();
+        assert!(e.offline && session.is_offline());
+        assert!(e.recovery.next.is_none() && e.reconnect.is_none() && e.socket.is_none());
+        e.mode.request(&access, false);
+        e.tick();
+        assert!(!e.offline && e.reconnect.is_some());
+        e.cancel_reconnect();
     }
     #[tokio::test]
     async fn stay_offline_cancels_inflight_auth_probe() {
@@ -3133,20 +3262,10 @@ mod tests {
         let mut serial = None;
         mode.apply(7, |_, id| serial = Some(id));
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let mut tx = Some(tx);
-        let probe = reconnect_attempts(
-            &mode,
-            serial.unwrap(),
-            || true,
-            || {
-                if let Some(tx) = tx.take() {
-                    let _ = tx.send(());
-                } else {
-                    panic!("cancelled probe retried");
-                }
-                std::future::pending::<Result<(), ApiError>>()
-            },
-        );
+        let probe = reconnect_attempt(&mode, serial.unwrap(), || {
+            let _ = tx.send(());
+            std::future::pending::<Result<(), ApiError>>()
+        });
         let work_offline = async {
             rx.await.unwrap();
             mode.request(&access, true);

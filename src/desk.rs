@@ -498,7 +498,11 @@ impl Desk {
         ui.on_page_action(move|op,value|{let Some(ui)=w.upgrade()else{return};let op=op.to_string();let mut val=value.to_string();
             if op=="offline" {
                 // Fence new requests immediately, before the engine drops its active transports.
-                let offline = val == "on";
+                let offline = match val.as_str() {
+                    "on" if !ui.get_manual_offline() => true,
+                    "off" if ui.get_manual_offline() => false,
+                    _ => return,
+                };
                 if mode.request_current(&access, d.stamp.epoch.load(Ordering::SeqCst), offline) && offline {
                     ui.set_manual_offline(true);
                 }

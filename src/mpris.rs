@@ -430,8 +430,8 @@ pub fn attach(
             let track_token = ui.get_media_track_token();
             let room_token = ui.get_room_token();
             let duration_us = micros(ui.get_duration());
-            let available = !room_token.is_empty()
-                && (!(ui.get_manual_offline() || ui.get_reconnecting()) || ui.get_local_playback());
+            let available =
+                !room_token.is_empty() && (!ui.get_local_mode() || ui.get_local_playback());
             (
                 View {
                     epoch: owner,

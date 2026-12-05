@@ -405,6 +405,8 @@ impl Engine {
                     self.online.detached_owner = false;
                 }
                 if fresh {
+                    // A valid auth probe alone does not establish account connectivity.
+                    self.recovery = Default::default();
                     self.disconnect_personal();
                     self.online.transport = Some(generation);
                     self.online
@@ -671,9 +673,8 @@ impl Engine {
                     return;
                 }
             }
-            Link::Exhausted => {
-                self.automatic_fallback();
-            }
+            Link::Exhausted => self.automatic_fallback(true),
+            Link::Unavailable => self.automatic_fallback(false),
             Link::Superseded => {
                 self.online.superseded = true;
                 self.socket = None;

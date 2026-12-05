@@ -807,7 +807,7 @@ fn clock_uses_monotonic_midpoint_discards_unmatched_pongs_and_resamples_after_ju
 }
 
 #[tokio::test]
-async fn exhausted_startup_waits_for_explicit_new_batch_and_auth_stops_early() {
+async fn failed_startup_admission_waits_for_a_new_network_generation() {
     let (mut socket, signals, input) = fixture();
     let attempts = Arc::new(AtomicUsize::new(0));
     let n = attempts.clone();
@@ -820,7 +820,7 @@ async fn exhausted_startup_waits_for_explicit_new_batch_and_auth_stops_early() {
         move |_| {
             let attempt = n.fetch_add(1, Ordering::SeqCst);
             async move {
-                Err(if attempt < ONLINE_ATTEMPTS as usize {
+                Err(if attempt == 0 {
                     End::Transport
                 } else {
                     End::Expired
@@ -835,9 +835,9 @@ async fn exhausted_startup_waits_for_explicit_new_batch_and_auth_stops_early() {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
     tokio::task::yield_now().await;
-    assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
     session.set_offline(true);
     time::timeout(
         Duration::from_secs(1),
@@ -849,11 +849,34 @@ async fn exhausted_startup_waits_for_explicit_new_batch_and_auth_stops_early() {
     session.set_offline(false);
     task.await.unwrap();
     assert_eq!(*socket.link.borrow(), Link::Expired);
-    assert_eq!(attempts.load(Ordering::SeqCst), 5);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
-async fn established_loss_keeps_undrained_demotion_and_exhaustion_is_sticky() {
+async fn incompatible_admission_stops_without_a_recovery_batch() {
+    let (socket, signals, input) = fixture();
+    let mut attempts = 0;
+    time::timeout(
+        Duration::from_secs(1),
+        run_links::<DuplexStream, _>(
+            socket.session.clone(),
+            DEVICE.into(),
+            input,
+            signals,
+            |_| {
+                attempts += 1;
+                async { Err(End::Protocol) }
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(attempts, 1);
+    assert_eq!(*socket.link.borrow(), Link::Unavailable);
+}
+
+#[tokio::test]
+async fn established_loss_keeps_undrained_demotion_and_only_tries_once() {
     let (mut socket, signals, input) = fixture();
     let (client, mut server) = peers().await;
     let mut first = Some(client);
@@ -867,7 +890,7 @@ async fn established_loss_keeps_undrained_demotion_and_exhaustion_is_sticky() {
         move |_| {
             let attempt = n.fetch_add(1, Ordering::SeqCst);
             let admitted =
-                (attempt == 3).then(|| (first.take().unwrap(), initial(OLD, Some(DEVICE))));
+                (attempt == 0).then(|| (first.take().unwrap(), initial(OLD, Some(DEVICE))));
             async move { admitted.ok_or(End::Transport) }
         },
     ));
@@ -875,7 +898,7 @@ async fn established_loss_keeps_undrained_demotion_and_exhaustion_is_sticky() {
         let event = socket.events.recv().await.unwrap();
         assert!(matches!(event.kind, EventKind::Snapshot(_)));
         assert_eq!(*socket.link.borrow(), Link::Connected(event.generation));
-        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert_eq!(socket.last_owner(event.generation), Some(true));
         assert_eq!(read_raw_json(&mut server).await["type"], "ping");
         let mut demotion = snapshot(OLD, Some("other"));
@@ -888,7 +911,7 @@ async fn established_loss_keeps_undrained_demotion_and_exhaustion_is_sticky() {
             .wait_for(|link| *link == Link::Exhausted)
             .await
             .unwrap();
-        assert_eq!(attempts.load(Ordering::SeqCst), 8);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert_eq!(socket.last_owner(event.generation), Some(false));
         assert_eq!(socket.last_owner(0), None);
         assert!(matches!(

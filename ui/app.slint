@@ -232,6 +232,7 @@ export component AppWindow inherits Window {
     in property <string> account-label;
     in property <bool> manual-offline;
     in property <bool> reconnecting;
+    in property <bool> connection-unavailable;
     in property <bool> account-actions-available: true;
     in property <bool> saved-queue-enabled: true;
     in property <bool> local-playback;
@@ -286,7 +287,7 @@ export component AppWindow inherits Window {
     property <bool> is-settings: page-kind == "appearance" || page-kind == "settings" || page-kind == "account";
     property <bool> is-now: page-kind == "now";
     property <bool> saved-view: page-kind == "offline" || page-kind == "saved-collection";
-    property <bool> local-mode: manual-offline || reconnecting;
+    out property <bool> local-mode: manual-offline || reconnecting || connection-unavailable;
     out property <bool> can-seek-lyrics: signed-in && can-seek && !local-mode
         && !editor-open && !compact-queue-open && is-now && lyric-seek-before-ms > 0;
     property <bool> queue-controls: local-playback ? queue-rows.length > 0 : !local-mode && remote-controls;
@@ -944,7 +945,9 @@ export component AppWindow inherits Window {
                             if !root.playlist-detail && root.page-status != "": Notice { text: root.page-status; error: root.page-error; }
                             if !root.playlist-detail && root.page-busy && root.page-status == "": Caption { text: "Loading…"; }
                             if root.is-settings: Settings {
-                                account: root.account-label; offline: root.manual-offline; reconnecting: root.reconnecting;
+                                account: root.account-label;
+                                offline: root.local-mode; manual-offline: root.manual-offline;
+                                reconnecting: root.reconnecting && !root.manual-offline;
                                 crossfade-enabled: root.crossfade-enabled; crossfade-status: root.crossfade-status;
                                 music-storage: root.music-storage;
                                 open-downloads => { shell.route("offline"); }
@@ -1550,7 +1553,7 @@ export component AppWindow inherits Window {
             locked: root.editor-open;
             track: root.now-title; track-id: root.now-track-id; subtitle: root.now-detail; output: root.output-name;
             devices: root.device-rows;
-            device-status: root.reconnecting ? "Connecting…" : root.device-status;
+            device-status: root.connection-unavailable ? "Offline" : root.reconnecting ? "Connecting…" : root.device-status;
             device-picker-context: root.page-kind + "|" + root.page-key + "|" + root.account-label;
             device-action(op, id, name) => { root.device-action(op, id, name); }
             credits: root.now-credits;

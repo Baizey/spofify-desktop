@@ -381,7 +381,7 @@ const EXPIRED: ApiError = ApiError {
     status: 401,
 };
 const OFFLINE: ApiError = ApiError {
-    message: "Go online to load this collection.",
+    message: "This collection isn’t available offline.",
     expired: false,
     status: 0,
 };

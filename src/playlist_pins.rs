@@ -28,7 +28,7 @@ use crate::{
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 const STALE: ApiError = error("The account or connection changed. Try again.");
-const OFFLINE: ApiError = error("Go online to save this playlist.");
+const OFFLINE: ApiError = error("Saving this playlist requires a connection.");
 const DETAIL_CHANGED: ApiError = error("This playlist is still updating.");
 const UNAVAILABLE: ApiError = error("Saved playlists are unavailable. Try again.");
 

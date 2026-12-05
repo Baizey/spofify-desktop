@@ -14,7 +14,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const NOT_FENCED: ApiError = error("Reconnect validation requires an offline session.");
 
 impl Api {
-    /// Validate the existing credential once, only for an explicit Go online intent.
+    /// Validate the existing credential once during offline recovery.
     /// The caller owns the intent token, cancellation, retries and any mode change.
     /// Success may install a newer rolling deadline, but does not open networking.
     pub(crate) async fn validate_reconnect(&self, session: &Session) -> Result<(), ApiError> {
@@ -43,8 +43,8 @@ impl Api {
                     return Err(OFFLINE);
                 }
                 session.lifetime().check_revocation()?;
-                // Go authenticates this GET by cookie alone. An explicitly requested
-                // rolling probe can recover a deadline that had advanced at the server.
+                // Go authenticates this GET by cookie alone. A rolling probe
+                // can recover a deadline that had advanced at the server.
                 let response = self
                     .request_with_method(Method::GET, self.origin.endpoint("/api/auth/session"))?
                     .header(header::CACHE_CONTROL, "no-cache, no-store")

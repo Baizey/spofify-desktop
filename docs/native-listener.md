@@ -20,7 +20,9 @@ Online catalog views are capped at 500 rows. Saved views show all local rows; th
 
 A typed remembered login admits the same account locally before checking the network. The private Secret Service record binds the previously authenticated origin and account to the startup preference; disk prefill and the Downloads index are never authority. A legacy online-only credential must validate with its original server once before it can be migrated. A definitive rejection retires the remembered capability. Password sign-in and remote sign-out are not automatically repeated.
 
-Startup and connectivity recovery use bounded retries with backoff and never change the manual offline preference. Manual offline blocks application network work, including credential validation and the account socket. **Go online** permits recovery but does not assert that the server is reachable. A single process per private config root owns remembered auth.
+For an admitted account, Desktop keeps recovering from transient connectivity failures in the background. A failed socket admission hands off to the same recovery scheduler; a dropped live socket can try one immediate reattachment. Offline probes wait 2 seconds for the first four gaps, then double the delay up to 128 seconds and continue at that cap. An accepted account socket snapshot resets the delay; a positive NetworkManager connectivity signal, when available, also resets the delay and wakes a pending attempt. Permanent failures stop automatic recovery. Legacy startup validation and other operations still use their own bounded retry budgets.
+
+Recovery never changes the manual offline preference. Manual offline blocks application network work, including credential validation and the account socket. **Go online** only leaves manual offline mode; it does not assert that the server is reachable. A single process per private config root owns remembered auth.
 
 ## Manual saved music
 
@@ -30,7 +32,7 @@ Local playback prefers a verified download, including online. Online streams use
 
 Desktop stores Offline v2 data in `spofify-personal-v2`, `spofify-downloads-v2`, `spofify-collections-v2` and `spofify-playlist-pins-v2`; it does not read or import v1 offline state. Album and artist saves use the catalog collection index, not the playlist pin store. When network access returns for the same account, pin workers verify and reuse existing downloads. For rule playlists, a non-ready evaluation retains the last ready rows and does not refresh their timestamp. A complete ready evaluation restores shared playback, copying, and download admission. Unpinning works offline and does not delete audio.
 
-Downloads persist across restarts. This is **not** disk encryption or protection from someone who controls the system user account and its keyring. An installed Work offline grant can outlast its server cookie. While disconnected, Desktop cannot learn about remote revocations; a definitive rejection on Go online retires the grant, and local sign-out revokes local access. No passwords, cookies, CSRF tokens, command receipts or socket tickets are written to the offline index.
+Downloads persist across restarts. This is **not** disk encryption or protection from someone who controls the system user account and its keyring. An installed Work offline grant can outlast its server cookie. While disconnected, Desktop cannot learn about remote revocations; a definitive rejection during recovery retires the grant, and local sign-out revokes local access. No passwords, cookies, CSRF tokens, command receipts or socket tickets are written to the offline index.
 
 ## Verification environment
 
