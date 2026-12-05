@@ -245,6 +245,7 @@ pub enum Update {
     Part(Part),
     Change(Change),
     Missing { playlist_id: String },
+    Unavailable,
 }
 
 pub use Command as PersonalCommand;
@@ -274,6 +275,19 @@ struct WireUpdate {
     part: Option<WirePart>,
     change: Option<WireChange>,
     missing: Option<WireMissing>,
+    unavailable: Option<WireUnavailable>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireUnavailable {
+    code: UnavailableCode,
+}
+
+#[derive(Deserialize)]
+enum UnavailableCode {
+    #[serde(rename = "PERSONAL_UNAVAILABLE")]
+    PersonalUnavailable,
 }
 
 #[derive(Deserialize)]
@@ -336,8 +350,8 @@ impl<'de> Deserialize<'de> for Update {
         let invalid = |_| serde::de::Error::custom("invalid personal projection");
         let summary = |p: PlaylistSummary| p.checked(None, None, None).map_err(invalid);
         let wire = WireUpdate::deserialize(de)?;
-        match (wire.snapshot, wire.part, wire.change, wire.missing) {
-            (Some(s), None, None, None) => Ok(Self::Snapshot(Snapshot {
+        match (wire.snapshot, wire.part, wire.change, wire.missing, wire.unavailable) {
+            (Some(s), None, None, None, None) => Ok(Self::Snapshot(Snapshot {
                 playlists: s
                     .playlists
                     .into_iter()
@@ -349,7 +363,7 @@ impl<'de> Deserialize<'de> for Update {
                     .map(|r| r.project().map_err(invalid))
                     .collect::<Result<_, _>>()?,
             })),
-            (None, Some(p), None, None) => {
+            (None, Some(p), None, None, None) => {
                 let summary = summary(p.summary)?;
                 let rows = p
                     .rows
@@ -365,7 +379,7 @@ impl<'de> Deserialize<'de> for Update {
                     more: p.more,
                 }))
             }
-            (None, None, Some(d), None) => {
+            (None, None, Some(d), None, None) => {
                 let entries = d
                     .entries
                     .map(|e| -> Result<_, D::Error> {
@@ -403,9 +417,10 @@ impl<'de> Deserialize<'de> for Update {
                     rows_invalid: d.rows_invalid,
                 }))
             }
-            (None, None, None, Some(m)) if id_ok(&m.playlist_id) => {
+            (None, None, None, Some(m), None) if id_ok(&m.playlist_id) => {
                 Ok(Self::Missing { playlist_id: m.playlist_id })
             }
+            (None, None, None, None, Some(WireUnavailable { code: UnavailableCode::PersonalUnavailable })) => Ok(Self::Unavailable),
             _ => Err(serde::de::Error::custom(
                 "expected exactly one personal update",
             )),

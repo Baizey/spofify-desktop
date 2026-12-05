@@ -82,6 +82,7 @@ pub(crate) enum Link {
     Waiting,
     Ready,
     Gap,
+    Unavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1083,7 +1084,22 @@ impl PersonalHub {
         {
             return Ok(None);
         }
+        if update == PersonalUpdate::Unavailable {
+            if state.status.link != Link::Unavailable {
+                state.status.link = Link::Unavailable;
+                state.status.interruption = state.status.interruption.wrapping_add(1);
+                state.interrupt();
+                state.observations.clear();
+                state.detail_attempts.clear();
+                state.account_attempt = None;
+                self.0.signal();
+            }
+            return Ok(None);
+        }
         let snapshot = matches!(&update, PersonalUpdate::Snapshot(_));
+        if !snapshot && state.status.link == Link::Unavailable {
+            return Ok(None); // A delta cannot restore personal authority.
+        }
         let part = matches!(&update, PersonalUpdate::Part(_));
         let background = match &update {
             PersonalUpdate::Part(p) => state.replica.watched_playlist() != Some(&p.summary.id),
@@ -1589,6 +1605,42 @@ mod tests {
         assert_eq!(durable.projection(&Route::Playlists).unwrap().rows.len(), 100);
         assert!(durable.projection(&route).is_none());
         assert!(!durable.details.contains_key(&known.id));
+    }
+
+    #[test]
+    fn unavailable_is_not_a_gap_or_authoritative_empty_account() {
+        let hub = PersonalHub::default();
+        let access = hub.access();
+        hub.begin(4, 7);
+        let playlist: PlaylistSummary = serde_json::from_value(json!({
+            "id":"mix","name":"Mix","description":"","kind":"manual","countState":"exact",
+            "trackCount":0,"availableCount":0,"revision":1,"createdAt":"2026-08-03T00:00:00Z",
+            "updatedAt":"2026-08-03T00:00:00Z","capabilities":{"editMetadata":true,"editEntries":true,
+                "editDefinition":false,"play":true,"copyToManual":false,"delete":true,"addTracks":true}
+        })).unwrap();
+        let snapshot = PersonalUpdate::Snapshot(crate::personal::Snapshot {
+            playlists: vec![playlist], recent: vec![],
+        });
+        let unavailable = json!({"unavailable":{"code":"PERSONAL_UNAVAILABLE"}});
+        assert!(serde_json::from_value::<PersonalUpdate>(json!({"unavailable":{"code":"unrecognized"}})).is_err());
+        assert!(serde_json::from_value::<PersonalUpdate>(json!({"snapshot":{"playlists":[],"recent":[]},
+            "unavailable":{"code":"PERSONAL_UNAVAILABLE"}})).is_err());
+        let update = serde_json::from_value::<PersonalUpdate>(unavailable).unwrap();
+        hub.receive(4, 7, snapshot.clone()).unwrap();
+        assert!(access.can_play_shared_playlist(4, "mix"));
+        assert_eq!(hub.receive(4, 7, update.clone()).unwrap(), None);
+        assert!(!access.can_play_shared_playlist(4, "mix"));
+        access.read(|status, replica| {
+            assert_eq!(status.link, Link::Unavailable);
+            assert_eq!(replica.snapshot().unwrap().playlists.len(), 1);
+        });
+        assert_eq!(hub.receive(4, 7, PersonalUpdate::Change(Default::default())).unwrap(), None);
+        assert!(!hub.authorizes(4, 7, &PersonalCommand::ClearHistory));
+        hub.receive(4, 7, snapshot).unwrap();
+        assert!(access.can_play_shared_playlist(4, "mix"));
+        hub.disconnect(4, 7);
+        hub.receive(4, 7, update).unwrap();
+        assert_eq!(access.read(|status, _| status.link), Link::Disconnected);
     }
 
     #[test]

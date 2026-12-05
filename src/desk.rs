@@ -2219,7 +2219,9 @@ impl Browser {
         }
         self.busy = self.personal_due.is_some() && self.page.rows.is_empty();
         if !(visiting && self.error) {
-            let (message, error) = if unavailable {
+            let (message, error) = if status.link == Link::Unavailable {
+                ("Account library unavailable.", true)
+            } else if unavailable {
                 (
                     "This playlist could not be opened. It may have been removed.",
                     true,
