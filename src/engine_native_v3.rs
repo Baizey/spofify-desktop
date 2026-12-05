@@ -421,10 +421,20 @@ impl NativeV3 {
             if self.stream_handoff && request.portable_only && !request.preview {
                 self.stream_handoff = false;
                 if let Some(input) = source.as_ref().and_then(AudioInput::isolated)
-                    && let Some(active) = self.active.as_mut().filter(|a| a.track_id.as_deref() == Some(request.id.as_str()) && a.cursor.desired_playing)
+                    && let Some(active) = self.active.as_mut().filter(|a| {
+                        a.track_id.as_deref() == Some(request.id.as_str())
+                            && a.cursor.desired_playing
+                    })
                 {
                     let facts = audio.facts();
-                    if audio.play(request.id.clone(), input, facts.elapsed, facts.duration, Authority::offline()) == crate::player::Status::Ok {
+                    if audio.play(
+                        request.id.clone(),
+                        input,
+                        facts.elapsed,
+                        facts.duration,
+                        Authority::offline(),
+                    ) == crate::player::Status::Ok
+                    {
                         active.phase = Phase::Running;
                         active.run = audio.run_identity();
                     }
@@ -484,7 +494,15 @@ impl NativeV3 {
         }
         let before = self.active.as_ref().unwrap().cursor.clone();
         self.natural(cx, audio, &mut work);
-        if matches!(action, Action::Next | Action::Previous | Action::Jump { .. } | Action::Pause | Action::Seek { .. } | Action::Resume) {
+        if matches!(
+            action,
+            Action::Next
+                | Action::Previous
+                | Action::Jump { .. }
+                | Action::Pause
+                | Action::Seek { .. }
+                | Action::Resume
+        ) {
             self.skip_remaining = 0;
             self.stream_handoff = false;
         }
@@ -793,11 +811,16 @@ impl NativeV3 {
                     if let (Some(state), Some(active)) = (&mut self.confirmed, &self.active) {
                         state.cursor = active.cursor.clone();
                     }
-                    self.stream_handoff = self.active.as_ref()
+                    self.stream_handoff = self
+                        .active
+                        .as_ref()
                         .filter(|a| a.phase == Phase::Running && a.run == audio.run_identity())
                         .and_then(|a| a.track_id.as_deref())
                         .and_then(|id| audio.cached(id))
-                        .is_some_and(|s| { s.stop_transfer(); s.is_stream() });
+                        .is_some_and(|s| {
+                            s.stop_transfer();
+                            s.is_stream()
+                        });
                     audio.cancel_crossfade();
                     self.fade = None;
                     for slot in &mut self.media {
@@ -805,7 +828,9 @@ impl NativeV3 {
                             s.stop_transfer();
                             // A preview opened under the old network mode is
                             // not a new offline playback admission.
-                            (!s.is_stream() && !s.is_saved()).then(|| s.isolated()).flatten()
+                            (!s.is_stream() && !s.is_saved())
+                                .then(|| s.isolated())
+                                .flatten()
                         });
                         if let Some(request) = slot.request.take() {
                             work.push(Work::Cancel(request));
@@ -842,10 +867,12 @@ impl NativeV3 {
         audio: &mut Audio,
         work: &mut Vec<Work>,
     ) {
-        if exhausted || self.active.as_ref().is_some_and(|a| {
-            !same_visit(&a.cursor, &cursor)
-                || a.track_id.as_deref() != row.map(|r| r.id.as_str())
-        }) {
+        if exhausted
+            || self.active.as_ref().is_some_and(|a| {
+                !same_visit(&a.cursor, &cursor)
+                    || a.track_id.as_deref() != row.map(|r| r.id.as_str())
+            })
+        {
             self.retire_primary(work);
             audio.discard_cache();
         }
@@ -1006,7 +1033,10 @@ impl NativeV3 {
                 slot.failed = Some(detached);
             }
             if (a.phase == Phase::Waiting && is_current || !is_current)
-                && slot.source.as_ref().is_some_and(|source| !source.may_start())
+                && slot
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| !source.may_start())
             {
                 slot.source = None;
             }
@@ -1014,16 +1044,21 @@ impl NativeV3 {
                 slot.failed = None;
             }
             if slot.source.is_none() && slot.request.is_none() && slot.failed.is_none() {
-                let available = audio.cached(id).filter(|s| !s.is_failed() && (a.phase == Phase::Running && is_current || s.may_start()));
+                let available = audio.cached(id).filter(|s| {
+                    !s.is_failed() && (a.phase == Phase::Running && is_current || s.may_start())
+                });
                 slot.source = if detached {
-                    available.filter(|s| !s.is_stream()).and_then(|s| s.isolated())
+                    available
+                        .filter(|s| !s.is_stream())
+                        .and_then(|s| s.isolated())
                 } else {
                     available
                 };
                 if slot.source.is_none() {
                     // Queued worker replies can outlive any reducer or room
                     // reset, even when the account epoch is unchanged.
-                    static REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    static REQUESTS: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
                     let request = MediaRequest {
                         token: REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                         id: id.clone(),
@@ -1066,7 +1101,8 @@ impl NativeV3 {
             audio.cancel_crossfade();
             self.fade = None;
         }
-        if detached && a.phase == Phase::Failed && a.cursor.desired_playing && !self.stream_handoff {
+        if detached && a.phase == Phase::Failed && a.cursor.desired_playing && !self.stream_handoff
+        {
             if self.skip_remaining > 0
                 && let Some(key) = successor(state, a.cursor.key, false).filter(|&key| key != 0)
                 && let Some(row) = row(state, key).cloned()
@@ -1432,29 +1468,57 @@ mod tests {
     #[tokio::test]
     async fn deleted_online_preview_cannot_start_after_manual_mode() {
         use std::os::unix::fs::DirBuilderExt;
-        let root = std::env::temp_dir().canonicalize().unwrap().join(uuid::Uuid::new_v4().to_string());
-        std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
         let store = crate::offline::OfflineStore::open(&root).unwrap();
         let api = crate::engine::connection("http://127.0.0.1:1").unwrap();
         let session = api.test_session();
         store.test_install(&api, &session, "b", &wav());
         let (mut native, shared, mut audio, mut output) = setup();
-        let opening = Context { snapshot: true, ..context() };
+        let opening = Context {
+            snapshot: true,
+            ..context()
+        };
         let request = preview(&native.reconcile(&shared, opening, &mut audio));
         let input = store.read(&api, &session, "b").unwrap();
         assert!(input.source.may_start());
-        native.complete(&shared, opening, &mut audio, &request, Some(input.source.clone()));
+        native.complete(
+            &shared,
+            opening,
+            &mut audio,
+            &request,
+            Some(input.source.clone()),
+        );
         assert!((0..40).any(|_| output.next().is_some_and(|sample| sample != 0.0)));
         assert!(store.remove(&api, &session, "b").unwrap());
-        assert!(!input.source.may_start(), "the pinned inode is no longer the named download");
+        assert!(
+            !input.source.may_start(),
+            "the pinned inode is no longer the named download"
+        );
         session.set_offline(true);
-        let offline = Context { mode: Mode::Detached, report: false, ..context() };
+        let offline = Context {
+            mode: Mode::Detached,
+            report: false,
+            ..context()
+        };
         let work = native.act_detached(Action::Next, &shared, offline, &mut audio);
-        let replacement = work.iter().find_map(|w| match w {
-            Work::Prepare(r) if !r.preview && r.id == "b" => Some(r.clone()),
-            _ => None,
-        }).expect("a fresh local admission, not the retired preview");
-        assert!(matches!(store.read(&api, &session, "b"), Err(crate::offline::Error::NotDownloaded)));
+        let replacement = work
+            .iter()
+            .find_map(|w| match w {
+                Work::Prepare(r) if !r.preview && r.id == "b" => Some(r.clone()),
+                _ => None,
+            })
+            .expect("a fresh local admission, not the retired preview");
+        assert!(matches!(
+            store.read(&api, &session, "b"),
+            Err(crate::offline::Error::NotDownloaded)
+        ));
         native.complete(&shared, offline, &mut audio, &replacement, None);
         assert_eq!(native.cursor().unwrap().key, 2);
         assert!(!native.cursor().unwrap().desired_playing);
@@ -1468,10 +1532,18 @@ mod tests {
         shared.repeat = Repeat::One;
         shared.queue.truncate(1);
         audio.discard_cache();
-        let opening = Context { snapshot: true, ..context() };
+        let opening = Context {
+            snapshot: true,
+            ..context()
+        };
         let request = primary(&native.reconcile(&shared, opening, &mut audio));
         let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
         std::fs::remove_file(path).unwrap();
         use std::os::unix::fs::FileExt;
         let bytes = wav();
@@ -1484,17 +1556,23 @@ mod tests {
     }
 
     fn primary(work: &[Work]) -> MediaRequest {
-        work.iter().find_map(|item| match item {
-            Work::Prepare(request) if !request.preview => Some(request.clone()),
-            _ => None,
-        }).expect("a fresh primary admission")
+        work.iter()
+            .find_map(|item| match item {
+                Work::Prepare(request) if !request.preview => Some(request.clone()),
+                _ => None,
+            })
+            .expect("a fresh primary admission")
     }
 
     #[test]
     fn detached_repeat_drains_only_the_current_completed_stream() {
         let (mut native, shared, mut audio, mut output, _) = streamed_visit();
         let run = audio.run_identity().unwrap();
-        let detached = Context { mode: Mode::Detached, report: false, ..context() };
+        let detached = Context {
+            mode: Mode::Detached,
+            report: false,
+            ..context()
+        };
         let handoff = primary(&native.tick(&shared, detached, &mut audio));
         assert!(handoff.portable_only);
         assert_eq!(audio.run_identity(), Some(run));
@@ -1505,22 +1583,40 @@ mod tests {
         let repeated = primary(&work);
         assert!(repeated.portable_only);
         assert_ne!(handoff.token, repeated.token);
-        assert!(work.iter().any(|w| matches!(w, Work::Cancel(r) if *r == handoff)));
-        assert_ne!(native.cursor().unwrap().occurrence, shared.cursor.occurrence);
+        assert!(
+            work.iter()
+                .any(|w| matches!(w, Work::Cancel(r) if *r == handoff))
+        );
+        assert_ne!(
+            native.cursor().unwrap().occurrence,
+            shared.cursor.occurrence
+        );
         native.complete(&shared, detached, &mut audio, &handoff, Some(wav().into()));
-        assert!(audio.run_identity().is_none(), "late handoff must not admit the repeat");
+        assert!(
+            audio.run_identity().is_none(),
+            "late handoff must not admit the repeat"
+        );
         native.complete(&shared, detached, &mut audio, &repeated, None);
         assert!(native.failed());
         assert!(!native.cursor().unwrap().desired_playing);
-        assert!(native.tick(&shared, detached, &mut audio).is_empty(), "no repeat loop");
+        assert!(
+            native.tick(&shared, detached, &mut audio).is_empty(),
+            "no repeat loop"
+        );
     }
 
     #[test]
     fn online_replay_of_the_same_recording_readmits_a_new_download() {
         use std::os::unix::fs::DirBuilderExt;
         let (mut native, mut shared, mut audio, _, _) = streamed_visit();
-        let root = std::env::temp_dir().canonicalize().unwrap().join(uuid::Uuid::new_v4().to_string());
-        std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
         let store = crate::offline::OfflineStore::open(&root).unwrap();
         let api = crate::engine::connection("http://127.0.0.1:1").unwrap();
         let session = api.test_session();
@@ -1528,7 +1624,10 @@ mod tests {
 
         // A new shared occurrence of the same queue row still needs source admission.
         shared.cursor = new_visit(1);
-        let next = Context { revision: 11, ..context() };
+        let next = Context {
+            revision: 11,
+            ..context()
+        };
         let readmit = primary(&native.reconcile(&shared, next, &mut audio));
         assert_eq!(readmit.id, "a");
         assert!(!readmit.portable_only);
@@ -1543,8 +1642,19 @@ mod tests {
     fn detached_natural_advance_skips_missing_but_direct_selection_stops_there() {
         let (mut native, mut shared, mut audio, mut output) = setup();
         shared.repeat = Repeat::All;
-        native.reconcile(&shared, Context { snapshot: true, ..context() }, &mut audio);
-        let offline = Context { mode: Mode::Detached, report: false, ..context() };
+        native.reconcile(
+            &shared,
+            Context {
+                snapshot: true,
+                ..context()
+            },
+            &mut audio,
+        );
+        let offline = Context {
+            mode: Mode::Detached,
+            report: false,
+            ..context()
+        };
         let work = native.tick(&shared, offline, &mut audio);
         let missing = preview(&work);
         assert_eq!(missing.id, "b");
@@ -1556,10 +1666,13 @@ mod tests {
         assert!(native.cursor().unwrap().desired_playing);
 
         let work = native.act_detached(Action::Jump { key: 2 }, &shared, offline, &mut audio);
-        let primary = work.iter().find_map(|w| match w {
-            Work::Prepare(r) if !r.preview => Some(r.clone()),
-            _ => None,
-        }).unwrap();
+        let primary = work
+            .iter()
+            .find_map(|w| match w {
+                Work::Prepare(r) if !r.preview => Some(r.clone()),
+                _ => None,
+            })
+            .unwrap();
         native.complete(&shared, offline, &mut audio, &primary, None);
         assert_eq!(native.cursor().unwrap().key, 2);
         assert!(!native.cursor().unwrap().desired_playing);
@@ -1947,7 +2060,13 @@ mod tests {
             ..context()
         };
         native.reconcile(&state, confirmed, &mut audio);
-        native.complete(&state, confirmed, &mut audio, &primary(&work), Some(wav().into()));
+        native.complete(
+            &state,
+            confirmed,
+            &mut audio,
+            &primary(&work),
+            Some(wav().into()),
+        );
         assert!(output.nth(159).unwrap() > 0.0);
         let run = audio.run_identity();
         let work = native.execute(
@@ -2697,7 +2816,10 @@ mod tests {
                 );
             }
             consume_eof(&mut output, &audio);
-            let detached = Context { mode: Mode::Detached, ..context() };
+            let detached = Context {
+                mode: Mode::Detached,
+                ..context()
+            };
             let work = native.act_detached(
                 Action::Seek { position_ms: 60 },
                 &state,
@@ -2710,7 +2832,13 @@ mod tests {
             assert_ne!(actual.occurrence, state.cursor.occurrence);
             assert_eq!(actual.position_ms, 0);
             if repeat == Repeat::One {
-                native.complete(&state, detached, &mut audio, &primary(&work), Some(wav().into()));
+                native.complete(
+                    &state,
+                    detached,
+                    &mut audio,
+                    &primary(&work),
+                    Some(wav().into()),
+                );
             }
             assert!(output.nth(159).unwrap() > 0.0);
             assert_eq!(position_ms(audio.facts()), 20);

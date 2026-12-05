@@ -724,7 +724,10 @@ mod tests {
         stdfs::remove_file(&path).unwrap();
         let record = store.set(&access, pin.target, true, || Ok(())).unwrap();
         let first = membership(&["same", "same"]);
-        store.publish(&access, &record, None, first.clone(), || Ok(())).unwrap().unwrap();
+        store
+            .publish(&access, &record, None, first.clone(), || Ok(()))
+            .unwrap()
+            .unwrap();
         let record = store.get(&access, &pin.key).unwrap().unwrap();
         let basis = Some(fingerprint(&first));
         let refreshed = Membership {

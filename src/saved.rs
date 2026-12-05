@@ -111,7 +111,12 @@ fn storage_label(count: usize, bytes: u64) -> String {
 
 pub async fn page(access: &Access) -> Result<Page, ApiError> {
     let mut items: Vec<_> = inventory(access).await?.into_values().collect();
-    items.sort_unstable_by(|a, b| a.item.name.cmp(&b.item.name).then_with(|| a.item.id.cmp(&b.item.id)));
+    items.sort_unstable_by(|a, b| {
+        a.item
+            .name
+            .cmp(&b.item.name)
+            .then_with(|| a.item.id.cmp(&b.item.id))
+    });
     let rows = items
         .into_iter()
         .map(|download| {
@@ -141,8 +146,18 @@ pub async fn page(access: &Access) -> Result<Page, ApiError> {
 
 pub async fn save(access: &Access, row: &Row) -> Result<(), ApiError> {
     let check_playlist = || match &row.key {
-        crate::pages::RowKey::DerivedOccurrence { playlist_id, occurrence_id }
-            if !access.personal.can_download_playlist_row(access.epoch, playlist_id, occurrence_id, &row.id) => Err(offline::Error::RecordingChanged),
+        crate::pages::RowKey::DerivedOccurrence {
+            playlist_id,
+            occurrence_id,
+        } if !access.personal.can_download_playlist_row(
+            access.epoch,
+            playlist_id,
+            occurrence_id,
+            &row.id,
+        ) =>
+        {
+            Err(offline::Error::RecordingChanged)
+        }
         _ => Ok(()),
     };
     check_playlist().map_err(error)?;

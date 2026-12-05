@@ -224,7 +224,8 @@ impl PlaylistSummary {
 
     pub(crate) fn evaluation_ready(&self) -> bool {
         self.count_state == CountState::Exact
-            && (self.kind == PlaylistKind::Manual || self.evaluation_state == Some(EvaluationState::Ready))
+            && (self.kind == PlaylistKind::Manual
+                || self.evaluation_state == Some(EvaluationState::Ready))
     }
 
     pub(crate) fn checked(
@@ -242,10 +243,13 @@ impl PlaylistSummary {
             || !safe_timestamp(&self.created_at)
             || !safe_timestamp(&self.updated_at)
             || !valid_error_code(self.evaluation_error_code.as_deref())
-            || self.invalid_recipe() && (self.kind != PlaylistKind::Derived
-                || self.evaluation_state != Some(EvaluationState::Error)
-                || self.count_state != CountState::Pending || self.capabilities.play
-                || self.capabilities.copy_to_manual || self.capabilities.edit_definition)
+            || self.invalid_recipe()
+                && (self.kind != PlaylistKind::Derived
+                    || self.evaluation_state != Some(EvaluationState::Error)
+                    || self.count_state != CountState::Pending
+                    || self.capabilities.play
+                    || self.capabilities.copy_to_manual
+                    || self.capabilities.edit_definition)
             || match (self.count_state, self.track_count, self.available_count) {
                 (CountState::Pending, None, None) => false,
                 (CountState::Exact | CountState::Stale, Some(total), Some(available)) => {
@@ -254,9 +258,14 @@ impl PlaylistSummary {
                 _ => true,
             }
             || match self.kind {
-                PlaylistKind::Manual => self.count_state != CountState::Exact || self.evaluation_state.is_some(),
-                PlaylistKind::Derived => self.evaluation_state.is_none()
-                    || (self.evaluation_state == Some(EvaluationState::Ready)) != (self.count_state == CountState::Exact),
+                PlaylistKind::Manual => {
+                    self.count_state != CountState::Exact || self.evaluation_state.is_some()
+                }
+                PlaylistKind::Derived => {
+                    self.evaluation_state.is_none()
+                        || (self.evaluation_state == Some(EvaluationState::Ready))
+                            != (self.count_state == CountState::Exact)
+                }
             }
         {
             return Err(INVALID_RESPONSE);
@@ -452,9 +461,7 @@ impl RuleDefinition {
         let mut slots = HashSet::new();
         for source in &self.sources {
             let (slot, take, playlist) = match source {
-                RuleSource::AllSaved { slot_id, take } => {
-                    (slot_id, *take, None)
-                }
+                RuleSource::AllSaved { slot_id, take } => (slot_id, *take, None),
                 RuleSource::Playlist {
                     slot_id,
                     take,
@@ -617,7 +624,8 @@ mod tests {
         assert!(serde_json::from_value::<RuleDefinition>(misplaced).is_err());
 
         let mut retired_source = encoded.clone();
-        retired_source["sources"][0] = json!({"kind":"likes","slotId":"s_0123456789abcdef0123456789abcdef"});
+        retired_source["sources"][0] =
+            json!({"kind":"likes","slotId":"s_0123456789abcdef0123456789abcdef"});
         assert!(serde_json::from_value::<RuleDefinition>(retired_source).is_err());
         let mut retired_membership = encoded;
         retired_membership["exclude"]["source"] = json!({"kind":"likes"});

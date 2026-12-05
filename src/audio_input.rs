@@ -88,11 +88,21 @@ impl AudioInput {
     }
 
     /// Only for the exact Saved descriptor after its full payload is verified.
-    pub(crate) fn verified_saved(file: File, offset: u64, len: u64, proof: crate::offline::SavedProof) -> Self {
+    pub(crate) fn verified_saved(
+        file: File,
+        offset: u64,
+        len: u64,
+        proof: crate::offline::SavedProof,
+    ) -> Self {
         Self::file_input(file, offset, len, Some(Arc::new(proof)))
     }
 
-    fn file_input(file: File, offset: u64, len: u64, saved: Option<Arc<crate::offline::SavedProof>>) -> Self {
+    fn file_input(
+        file: File,
+        offset: u64,
+        len: u64,
+        saved: Option<Arc<crate::offline::SavedProof>>,
+    ) -> Self {
         Self {
             backing: Backing::File {
                 file: Arc::new(file),
@@ -190,15 +200,8 @@ impl AudioInput {
     /// transfer, retain the transfer task, or authorize playback. Keep only
     /// the current/next inputs, fenced by account and queue identity.
     pub(crate) fn isolated(&self) -> Option<Self> {
-        (self.cacheable()
-            || matches!(
-                &self.backing,
-                Backing::File {
-                    saved: Some(_),
-                    ..
-                }
-            ))
-        .then(|| self.decoder_input())
+        (self.cacheable() || matches!(&self.backing, Backing::File { saved: Some(_), .. }))
+            .then(|| self.decoder_input())
     }
 
     #[cfg(test)]
@@ -218,15 +221,20 @@ impl AudioInput {
     pub(crate) fn failed_stream(file: File, len: u64, written: u64) -> Self {
         Self {
             backing: Backing::Online(Arc::new(Progress {
-                file, written: AtomicU64::new(written), state: AtomicU8::new(FAILED),
+                file,
+                written: AtomicU64::new(written),
+                state: AtomicU8::new(FAILED),
             })),
-            _transfer: None, len,
+            _transfer: None,
+            len,
         }
     }
 
     pub(crate) fn may_start(&self) -> bool {
         match &self.backing {
-            Backing::File { saved: Some(proof), .. } => proof.current(),
+            Backing::File {
+                saved: Some(proof), ..
+            } => proof.current(),
             _ => true,
         }
     }

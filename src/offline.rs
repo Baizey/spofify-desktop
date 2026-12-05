@@ -303,9 +303,19 @@ impl VerifiedDownloads {
         Self::with_mode(api, session, mode, generation)
     }
 
-    fn with_mode(api: Arc<Api>, session: Session, mode: watch::Receiver<u64>, generation: u64) -> Result<Self, Error> {
+    fn with_mode(
+        api: Arc<Api>,
+        session: Session,
+        mode: watch::Receiver<u64>,
+        generation: u64,
+    ) -> Result<Self, Error> {
         api.authenticated_account(&session)?;
-        Ok(Self { api, session, mode, generation })
+        Ok(Self {
+            api,
+            session,
+            mode,
+            generation,
+        })
     }
 
     fn check_live(&self) -> Result<(), Error> {
@@ -426,15 +436,27 @@ impl OfflineStore {
     /// Manual operation only. No prefetch, eviction or coordinator state mutation.
     /// Only one download per store is admitted at a time, including its fetch.
     #[cfg(test)]
-    pub async fn download(&self, api: &Api, session: &Session, item: &Item) -> Result<Download, Error> {
+    pub async fn download(
+        &self,
+        api: &Api,
+        session: &Session,
+        item: &Item,
+    ) -> Result<Download, Error> {
         self.download_scoped(api, session, item, None).await
     }
 
-    pub async fn download_for_access(&self, access: &crate::desk::Access, item: &Item) -> Result<Download, Error> {
+    pub async fn download_for_access(
+        &self,
+        access: &crate::desk::Access,
+        item: &Item,
+    ) -> Result<Download, Error> {
         let epoch = access.personal.account_fence(access.epoch);
         #[cfg(not(test))]
-        if epoch.is_none() { return Err(Error::Cancelled); }
-        self.download_scoped(&access.api, &access.session, item, epoch).await
+        if epoch.is_none() {
+            return Err(Error::Cancelled);
+        }
+        self.download_scoped(&access.api, &access.session, item, epoch)
+            .await
     }
 
     async fn download_scoped(
@@ -456,7 +478,10 @@ impl OfflineStore {
         let mode_live = download_liveness(session.clone(), network.clone(), generation);
         let live = move || {
             mode_live()?;
-            if epoch.as_ref().is_some_and(|(current, admitted)| current.load(Ordering::SeqCst) != *admitted) {
+            if epoch
+                .as_ref()
+                .is_some_and(|(current, admitted)| current.load(Ordering::SeqCst) != *admitted)
+            {
                 return Err(Error::Cancelled);
             }
             Ok(())
@@ -698,15 +723,20 @@ impl OfflineStore {
             remaining -= chunk.len() as u64;
         }
         check()?;
-        if !matches!(file.read(&mut [0]), Ok(0))
-            || header.audio_hash != hex(hash.finish().as_ref())
+        if !matches!(file.read(&mut [0]), Ok(0)) || header.audio_hash != hex(hash.finish().as_ref())
         {
             self.retire_damaged(&name, &stat, check);
             return Err(Error::Damaged);
         }
         check()?;
-        let proof = SavedProof { root: self.root.clone(), name, stat };
-        if !proof.current() { return Err(Error::RecordingChanged); }
+        let proof = SavedProof {
+            root: self.root.clone(),
+            name,
+            stat,
+        };
+        if !proof.current() {
+            return Err(Error::RecordingChanged);
+        }
         Ok(PlaybackInput {
             item: header.track.item(),
             source: AudioInput::verified_saved(file, offset, header.bytes, proof),
@@ -724,10 +754,14 @@ impl OfflineStore {
                 live()?;
                 let same = fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)
                     .is_ok_and(|current| unchanged_entry(checked, &current));
-                if same { storage(fs::unlinkat(&dir, name, AtFlags::empty()))?; }
+                if same {
+                    storage(fs::unlinkat(&dir, name, AtFlags::empty()))?;
+                }
                 same
             };
-            if removed { storage(fs::fsync(&dir))?; }
+            if removed {
+                storage(fs::fsync(&dir))?;
+            }
             Ok::<_, Error>(())
         })();
         if let Err(error) = result {
@@ -1578,13 +1612,9 @@ mod tests {
         install(&store, &own, "saved", b"verified local bytes").unwrap();
         let read = |id: &'static str| {
             let store = store.clone();
-            online_media_with_store(
-                &api,
-                &session,
-                Arc::new(Semaphore::new(1)),
-                id,
-                move || Ok(Some(store)),
-            )
+            online_media_with_store(&api, &session, Arc::new(Semaphore::new(1)), id, move || {
+                Ok(Some(store))
+            })
         };
         let chosen = read("saved").await.unwrap();
         assert!(chosen.source.is_saved());
@@ -1600,7 +1630,10 @@ mod tests {
         actual.clear();
         isolated.reader().read_to_end(&mut actual).unwrap();
         assert_eq!(actual, b"verified local bytes");
-        assert!(read("saved").await.is_err(), "manual mode retires online admission");
+        assert!(
+            read("saved").await.is_err(),
+            "manual mode retires online admission"
+        );
     }
 
     #[test]
@@ -1805,7 +1838,10 @@ mod tests {
             store.read(&api, &session, "track"),
             Err(Error::Damaged)
         ));
-        assert!(!store.remove(&api, &session, "track").unwrap(), "damaged entry was already retired");
+        assert!(
+            !store.remove(&api, &session, "track").unwrap(),
+            "damaged entry was already retired"
+        );
     }
 
     // Simulate files left by a build without the old release's global quotas.
@@ -1889,8 +1925,10 @@ mod tests {
             .unwrap();
         assert!(!after_failure.contains_key("changed"));
         assert!(after_failure.contains_key("huge"));
-        assert!(!fixture.root().join(scope.name("changed").unwrap()).exists(),
-            "a new process must not depend on a memory-only list of corrupt files");
+        assert!(
+            !fixture.root().join(scope.name("changed").unwrap()).exists(),
+            "a new process must not depend on a memory-only list of corrupt files"
+        );
         install(&store, &scope, "changed", b"replacement").unwrap();
         let replacement = downloads
             .verified_records_with(None, move || Ok(Some(store)))
@@ -2306,14 +2344,17 @@ mod tests {
         ));
         let input = store.read(&api, &session, "large").unwrap();
         checks.set(0);
-        assert!(matches!(store.read_live(&api, &session, "large", || {
-            if bump() == 3 {
-                // Replacement during verification invalidates a new admission.
-                assert!(store.remove(&api, &session, "large").unwrap());
-                install(&store, &scope, "large", b"different recording").unwrap();
-            }
-            Ok(())
-        }), Err(Error::RecordingChanged)));
+        assert!(matches!(
+            store.read_live(&api, &session, "large", || {
+                if bump() == 3 {
+                    // Replacement during verification invalidates a new admission.
+                    assert!(store.remove(&api, &session, "large").unwrap());
+                    install(&store, &scope, "large", b"different recording").unwrap();
+                }
+                Ok(())
+            }),
+            Err(Error::RecordingChanged)
+        ));
         assert!(!input.source.may_start());
         // The descriptor remains readable for a run already admitted.
         assert_eq!(input.source.len(), len);

@@ -904,7 +904,11 @@ impl RowEditor {
         })
     }
     fn ready(&self, page: &Page, rows_ready: bool) -> bool {
-        if self.op == "rules" { page.live_rules } else { rows_ready }
+        if self.op == "rules" {
+            page.live_rules
+        } else {
+            rows_ready
+        }
     }
 
     fn matches(&self, route: &Route, page: &Page) -> bool {
@@ -2011,7 +2015,9 @@ impl Browser {
                         })
                     } else {
                         replica.playlist().is_some_and(|detail| {
-                            !detail.stale && detail.summary.id == basis.id && detail.summary.revision == basis.revision
+                            !detail.stale
+                                && detail.summary.id == basis.id
+                                && detail.summary.revision == basis.revision
                         })
                     }
                 });
@@ -2030,10 +2036,24 @@ impl Browser {
             return;
         }
         let command = if op == "rules" {
-            let Some((_, prior)) = self.edit_basis.as_ref().and_then(|basis| basis.rules.clone()) else { return; };
-            Command::EditPlaylistRules { observed: before, prior, command: mutation.command }
+            let Some((_, prior)) = self
+                .edit_basis
+                .as_ref()
+                .and_then(|basis| basis.rules.clone())
+            else {
+                return;
+            };
+            Command::EditPlaylistRules {
+                observed: before,
+                prior,
+                command: mutation.command,
+            }
         } else {
-            Command::Personal { epoch: access.epoch, generation: before.generation, command: mutation.command }
+            Command::Personal {
+                epoch: access.epoch,
+                generation: before.generation,
+                command: mutation.command,
+            }
         };
         if self.engine.try_send(command).is_err() {
             self.personal_write_error("The change was not sent. Please try again.".into());
@@ -2121,8 +2141,19 @@ impl Browser {
             return;
         }
         let route = self.route.clone();
-        let crate::personal_bridge::BrowseView { status, page, live, detail_live, detail_nonready, unavailable, confirmed } =
-            a.personal.browse_view(a.epoch, &route, self.pending.as_ref().map(|p| (p.before, &p.effect)));
+        let crate::personal_bridge::BrowseView {
+            status,
+            page,
+            live,
+            detail_live,
+            detail_nonready,
+            unavailable,
+            confirmed,
+        } = a.personal.browse_view(
+            a.epoch,
+            &route,
+            self.pending.as_ref().map(|p| (p.before, &p.effect)),
+        );
         let prior = self.personal_view.replace(status);
         let online = !a.offline && !a.session.is_offline();
         let prior_ready = self.personal_ready;
@@ -2182,7 +2213,9 @@ impl Browser {
                 self.writing = false;
                 self.busy = false;
                 self.edit_basis = None;
-                if !ordering { self.scoped_ui(clear_form_owned); }
+                if !ordering {
+                    self.scoped_ui(clear_form_owned);
+                }
                 if let Some(next) = observed {
                     self.trail.landed(&next);
                     self.visit(Navigation::Untracked(next));
@@ -2208,7 +2241,10 @@ impl Browser {
                 || old.generation != status.generation
                 || old.interruption != status.interruption
         }) || prior_ready;
-        let waiting_for_editor = self.row_editor.as_ref().is_some_and(|editor| !editor.ready(&self.page, self.personal_ready));
+        let waiting_for_editor = self
+            .row_editor
+            .as_ref()
+            .is_some_and(|editor| !editor.ready(&self.page, self.personal_ready));
         let waiting = online
             && matches!(status.link, Link::Waiting | Link::Ready)
             && !unavailable
@@ -2231,10 +2267,7 @@ impl Browser {
                     true,
                 )
             } else if refused && !self.personal_ready {
-                (
-                    "The playlist couldn't refresh.",
-                    true,
-                )
+                ("The playlist couldn't refresh.", true)
             } else if self.personal_ready || detail_nonready {
                 ("", false) // Allow the accepted evaluation status to describe the retained rows.
             } else if status.link == Link::Gap {
@@ -2243,17 +2276,11 @@ impl Browser {
                     true,
                 )
             } else if status.link == Link::Disconnected {
-                (
-                    "The account library is offline.",
-                    true,
-                )
+                ("The account library is offline.", true)
             } else if self.personal_due.is_some() {
                 ("Waiting for the account library…", false)
             } else {
-                (
-                    "The account library couldn't refresh.",
-                    true,
-                )
+                ("The account library couldn't refresh.", true)
             };
             self.message = message.into();
             self.error = error;
@@ -2596,11 +2623,18 @@ impl Browser {
         self.busy = true;
         self.silent_read = have;
         self.render(changed || !have || !Arc::ptr_eq(&prior_page, &self.page));
-        let known = if saved_route(&next) { self.cache.catalog_pages() } else { Vec::new() };
+        let known = if saved_route(&next) {
+            self.cache.catalog_pages()
+        } else {
+            Vec::new()
+        };
         let previous = self.page.clone();
         self.task = Some(tokio::spawn(async move {
             let history = saved_route(&next).then(|| retained_history(&a)).flatten();
-            let known: Vec<_> = known.iter().map(|(route, page)| (route, page.as_ref())).collect();
+            let known: Vec<_> = known
+                .iter()
+                .map(|(route, page)| (route, page.as_ref()))
+                .collect();
             if matches!(next, Route::Search(_)) {
                 tokio::time::sleep(SEARCH_DELAY).await;
             }
@@ -2613,10 +2647,12 @@ impl Browser {
                     Route::SavedCollection(id) => playlist_browser::detail(&a, id).await,
                     _ => pages::load(&a, &next).await,
                 }
-                .map(|page| if saved_route(&next) {
-                    project_local_page(&next, page, &known, history.as_ref(), Some(&previous))
-                } else {
-                    page
+                .map(|page| {
+                    if saved_route(&next) {
+                        project_local_page(&next, page, &known, history.as_ref(), Some(&previous))
+                    } else {
+                        page
+                    }
                 });
                 let retry = read_retry(attempt, &result);
                 if retry {
@@ -2657,10 +2693,16 @@ impl Browser {
         let retain_view = current
             && !self.page.kind.is_empty()
             && !matches!(&next, Route::Search(query) if query.trim().is_empty());
-        let personal = matches!(next, Route::Playlists | Route::Playlist(_) | Route::History | Route::Picker(_));
+        let personal = matches!(
+            next,
+            Route::Playlists | Route::Playlist(_) | Route::History | Route::Picker(_)
+        );
         let retire_admissions = retain_view && personal && !self.page.local_audio;
         if !retain_view {
-            let mut page = access.personal.cached_page(access.epoch, &next).unwrap_or_default();
+            let mut page = access
+                .personal
+                .cached_page(access.epoch, &next)
+                .unwrap_or_default();
             reset_local_admissions(&mut page);
             self.page = Arc::new(page);
         } else if retire_admissions {
@@ -2693,14 +2735,14 @@ impl Browser {
                 }
                 Route::Offline => downloads_page(&access).await,
                 Route::SavedCollection(id) => playlist_browser::detail(&access, id).await,
-                Route::Search(_) | Route::Album(_) | Route::Artist(_) => {
-                    saved::inventory(&access).await.map(|records| {
-                        catalog_page(&next, &records, &known, history.as_ref(), false)
-                    })
-                }
+                Route::Search(_) | Route::Album(_) | Route::Artist(_) => saved::inventory(&access)
+                    .await
+                    .map(|records| catalog_page(&next, &records, &known, history.as_ref(), false)),
                 _ => Ok(Page::default()),
             }
-            .map(|page| project_local_page(&next, page, &known, history.as_ref(), previous.as_deref()));
+            .map(|page| {
+                project_local_page(&next, page, &known, history.as_ref(), previous.as_deref())
+            });
             let _ = tx
                 .send(Delivery {
                     serial,
@@ -2711,7 +2753,10 @@ impl Browser {
     }
 
     fn finish_row_editor(&mut self) {
-        if self.row_editor.as_ref().is_some_and(|editor| editor.ready(&self.page, self.personal_ready))
+        if self
+            .row_editor
+            .as_ref()
+            .is_some_and(|editor| editor.ready(&self.page, self.personal_ready))
             && let Some(editor) = self.row_editor.take()
         {
             if editor.matches(&self.route, &self.page) {
@@ -2737,15 +2782,23 @@ impl Browser {
             return;
         };
         let rules = if op == "rules" {
-            if !self.page.live_rules { return; }
-            let Some(access) = self.access.as_ref().filter(|a| !a.local()) else { return; };
+            if !self.page.live_rules {
+                return;
+            }
+            let Some(access) = self.access.as_ref().filter(|a| !a.local()) else {
+                return;
+            };
             let Some(rules) = access.personal.read(|status, replica| {
                 let basis = replica.editable_rules(id)?;
-                (status.epoch == access.epoch && status.link == Link::Ready
+                (status.epoch == access.epoch
+                    && status.link == Link::Ready
                     && replica.watched_playlist() == Some(id)
-                    && basis.revision == playlist.revision && self.page.definition.as_ref() == Some(&basis.definition))
-                    .then(|| (status.generation, basis.clone()))
-            }) else { return; };
+                    && basis.revision == playlist.revision
+                    && self.page.definition.as_ref() == Some(&basis.definition))
+                .then(|| (status.generation, basis.clone()))
+            }) else {
+                return;
+            };
             Some(rules)
         } else {
             None
@@ -2757,7 +2810,12 @@ impl Browser {
         };
         match draft {
             Ok(draft) => {
-                self.edit_basis = Some(EditBasis { op: op.to_owned(), id: playlist.id.clone(), revision: playlist.revision, rules });
+                self.edit_basis = Some(EditBasis {
+                    op: op.to_owned(),
+                    id: playlist.id.clone(),
+                    revision: playlist.revision,
+                    rules,
+                });
                 let key = page_key(&self.route, Some(&self.page_keys));
                 let generation = self.generation.to_string();
                 let mode = op.to_owned();
@@ -2950,19 +3008,26 @@ impl Browser {
                     (Route::Playlists, Some(row)) if self.personal_ready => {
                         if let Some(editor) = RowEditor::select(row, mode) {
                             self.visit(Navigation::Follow(Route::Playlist(editor.id.clone())));
-                            if editor.op == "rules" && !editor.ready(&self.page, self.personal_ready)
+                            if editor.op == "rules"
+                                && !editor.ready(&self.page, self.personal_ready)
                                 && self.personal_due.is_none()
                             {
-                                self.personal_due = Some(tokio::time::Instant::now() + PERSONAL_READ_TIMEOUT);
+                                self.personal_due =
+                                    Some(tokio::time::Instant::now() + PERSONAL_READ_TIMEOUT);
                             }
-                            if editor.ready(&self.page, self.personal_ready) || self.personal_due.is_some() {
+                            if editor.ready(&self.page, self.personal_ready)
+                                || self.personal_due.is_some()
+                            {
                                 self.row_editor = Some(editor);
                                 self.finish_row_editor();
                             }
                         }
                     }
                     (Route::Playlist(_), None)
-                        if self.personal_ready || mode == "rules" && page.live_rules => self.open_playlist_editor(mode),
+                        if self.personal_ready || mode == "rules" && page.live_rules =>
+                    {
+                        self.open_playlist_editor(mode)
+                    }
                     _ => {}
                 }
             }
@@ -3030,7 +3095,8 @@ impl Browser {
             return; // The previous online projection may still be painted, but is inert.
         }
         let saved_action = saved_route(&route) && matches!(op.as_str(), "play" | "queue");
-        let local_action = offline && (saved_action || page.local_audio && matches!(op.as_str(), "play" | "queue"));
+        let local_action = offline
+            && (saved_action || page.local_audio && matches!(op.as_str(), "play" | "queue"));
         if route.personal()
             && !self.personal_ready
             && !(unpin
@@ -3087,7 +3153,12 @@ impl Browser {
             return;
         }
         if matches!(op.as_str(), "play" | "queue") && row.as_ref().is_some_and(|r| !r.playable) {
-            self.message = if offline { "This track isn't downloaded." } else { "This track cannot be played." }.into();
+            self.message = if offline {
+                "This track isn't downloaded."
+            } else {
+                "This track cannot be played."
+            }
+            .into();
             self.render(false);
             return;
         }
@@ -3096,7 +3167,9 @@ impl Browser {
                 return;
             }
             let selection = match row {
-                Some(r) => r.playback.or_else(|| (saved_action && r.kind == "track").then(|| pages::track_selection(&r.id, None))),
+                Some(r) => r.playback.or_else(|| {
+                    (saved_action && r.kind == "track").then(|| pages::track_selection(&r.id, None))
+                }),
                 None => page.playback.clone(),
             };
             if let Some(s) = selection {
@@ -3136,7 +3209,9 @@ impl Browser {
                 let result = Update::PinChanged(if saved {
                     pins.set(&a, target, wanted).await
                 } else {
-                    Err(unavailable("Playlist details could not be saved on this device."))
+                    Err(unavailable(
+                        "Playlist details could not be saved on this device.",
+                    ))
                 });
                 let _ = tx.send(Delivery { serial, result }).await;
             }));
@@ -3244,39 +3319,77 @@ impl Browser {
         }));
     }
     fn check_availability(&mut self) {
-        if self.task.is_some() || self.writing { return; }
-        let Some(access) = self.access.clone().filter(Access::usable) else { return; };
+        if self.task.is_some() || self.writing {
+            return;
+        }
+        let Some(access) = self.access.clone().filter(Access::usable) else {
+            return;
+        };
         let route = self.route.clone();
-        if !(route == Route::Offline || access.local() && matches!(route, Route::Playlist(_) | Route::History)) { return; }
+        if !(route == Route::Offline
+            || access.local() && matches!(route, Route::Playlist(_) | Route::History))
+        {
+            return;
+        }
         let mode = *access.session.network_changes().borrow();
         let (serial, tx) = (self.serial, self.results.clone());
         let known = self.cache.catalog_pages();
         let previous = self.page.clone();
         self.task = Some(tokio::spawn(async move {
             let history = retained_history(&access);
-            let known: Vec<_> = known.iter().map(|(route, page)| (route, page.as_ref())).collect();
+            let known: Vec<_> = known
+                .iter()
+                .map(|(route, page)| (route, page.as_ref()))
+                .collect();
             let page = if route == Route::Offline {
                 downloads_page(&access).await
             } else {
                 cached_local_page(&access, &route).await
-            }.map(|page| project_local_page(&route, page, &known, history.as_ref(), Some(&previous)));
-            let _ = tx.send(Delivery { serial, result: Update::Availability(mode, page) }).await;
+            }
+            .map(|page| {
+                project_local_page(&route, page, &known, history.as_ref(), Some(&previous))
+            });
+            let _ = tx
+                .send(Delivery {
+                    serial,
+                    result: Update::Availability(mode, page),
+                })
+                .await;
         }));
     }
 
     fn verify_unavailable(&mut self, id: String) {
-        let Some(access) = self.access.clone().filter(Access::usable) else { return; };
-        let ids: HashSet<_> = self.page.rows.iter().filter(|r| r.local_recording.is_some())
-            .filter(|r| id.is_empty() || r.id == id).map(|r| r.id.clone()).collect();
-        if ids.is_empty() { self.check_availability(); return; }
+        let Some(access) = self.access.clone().filter(Access::usable) else {
+            return;
+        };
+        let ids: HashSet<_> = self
+            .page
+            .rows
+            .iter()
+            .filter(|r| r.local_recording.is_some())
+            .filter(|r| id.is_empty() || r.id == id)
+            .map(|r| r.id.clone())
+            .collect();
+        if ids.is_empty() {
+            self.check_availability();
+            return;
+        }
         let mode = *access.session.network_changes().borrow();
         let (serial, tx) = (self.serial, self.results.clone());
         self.task = Some(tokio::spawn(async move {
             let missing = match crate::collections::browse_tracks(&access, ids.clone()).await {
-                Ok(records) => ids.into_iter().filter(|id| !records.contains_key(id)).collect(),
+                Ok(records) => ids
+                    .into_iter()
+                    .filter(|id| !records.contains_key(id))
+                    .collect(),
                 Err(_) => Vec::new(),
             };
-            let _ = tx.send(Delivery { serial, result: Update::VerifyUnavailable(mode, missing) }).await;
+            let _ = tx
+                .send(Delivery {
+                    serial,
+                    result: Update::VerifyUnavailable(mode, missing),
+                })
+                .await;
         }));
     }
 
@@ -3304,7 +3417,12 @@ impl Browser {
         }
         if let Update::VerifyUnavailable(mode, ids) = d.result {
             self.task = None;
-            if !ids.is_empty() && self.access.as_ref().is_some_and(|a| a.usable() && *a.session.network_changes().borrow() == mode) {
+            if !ids.is_empty()
+                && self
+                    .access
+                    .as_ref()
+                    .is_some_and(|a| a.usable() && *a.session.network_changes().borrow() == mode)
+            {
                 let page = Arc::make_mut(&mut self.page);
                 if self.route == Route::Offline {
                     page.rows.retain(|r| !ids.contains(&r.id));
@@ -3324,8 +3442,12 @@ impl Browser {
         }
         if let Update::Availability(mode, result) = d.result {
             self.task = None;
-            if self.access.as_ref().is_some_and(|a| a.usable() && *a.session.network_changes().borrow() == mode)
-                && let Ok(page) = result && *self.page != page
+            if self
+                .access
+                .as_ref()
+                .is_some_and(|a| a.usable() && *a.session.network_changes().borrow() == mode)
+                && let Ok(page) = result
+                && *self.page != page
             {
                 self.cache.saved_changed();
                 self.page = Arc::new(page);
@@ -3370,7 +3492,9 @@ impl Browser {
         self.error = false;
         self.message.clear();
         match d.result {
-            Update::CatalogAppend(..) | Update::Availability(..) | Update::VerifyUnavailable(..) => unreachable!("handled above"),
+            Update::CatalogAppend(..)
+            | Update::Availability(..)
+            | Update::VerifyUnavailable(..) => unreachable!("handled above"),
             Update::Read(Ok(page), _) => {
                 let changed = *self.page != page;
                 self.page = Arc::new(page);
@@ -3537,12 +3661,24 @@ fn retained_history(access: &Access) -> Option<Page> {
 }
 
 async fn cached_local_page(access: &Access, route: &Route) -> Result<Page, ApiError> {
-    let page = access.personal.cached_page(access.epoch, route).unwrap_or_else(|| match route {
-        Route::Playlists => pages::personal_list(route, &[]),
-        Route::History => pages::recent(&[]),
-        _ => Page { title: "Playlist".into(), status: "Playlist details not saved on this device.".into(), ..Page::default() },
-    });
-    let ids = page.rows.iter().filter(|row| row.item.is_some()).map(|row| row.id.clone()).collect();
+    let page = access
+        .personal
+        .cached_page(access.epoch, route)
+        .unwrap_or_else(|| match route {
+            Route::Playlists => pages::personal_list(route, &[]),
+            Route::History => pages::recent(&[]),
+            _ => Page {
+                title: "Playlist".into(),
+                status: "Playlist details not saved on this device.".into(),
+                ..Page::default()
+            },
+        });
+    let ids = page
+        .rows
+        .iter()
+        .filter(|row| row.item.is_some())
+        .map(|row| row.id.clone())
+        .collect();
     apply_download_availability(page, crate::collections::browse_tracks(access, ids).await)
 }
 
@@ -3644,11 +3780,19 @@ fn project_local_page(
     previous: Option<&Page>,
 ) -> Page {
     page.local_audio = true;
-    if !matches!(route, Route::Playlist(_) | Route::SavedCollection(_) | Route::Offline) {
+    if !matches!(
+        route,
+        Route::Playlist(_) | Route::SavedCollection(_) | Route::Offline
+    ) {
         return page;
     }
     if let Some(previous) = previous.filter(|p| p.local_audio) {
-        let rows: HashMap<_, _> = previous.rows.iter().filter(|r| r.item.is_some()).map(|r| (&r.key, r)).collect();
+        let rows: HashMap<_, _> = previous
+            .rows
+            .iter()
+            .filter(|r| r.item.is_some())
+            .map(|r| (&r.key, r))
+            .collect();
         for row in &mut page.rows {
             if let Some(old) = rows.get(&row.key).filter(|old| old.item == row.item) {
                 // A verified inventory row has no typed catalog IDs. Keep
@@ -3657,8 +3801,12 @@ fn project_local_page(
             }
         }
     }
-    let items = page.rows.iter().filter_map(|row| row.item.as_ref())
-        .map(|item| (item.id.clone(), item.clone())).collect();
+    let items = page
+        .rows
+        .iter()
+        .filter_map(|row| row.item.as_ref())
+        .map(|item| (item.id.clone(), item.clone()))
+        .collect();
     crate::local_catalog::attach_track_links(&mut page.rows, &items, known, history);
     page
 }
@@ -4098,27 +4246,62 @@ mod tests {
     fn downloads_poll_keeps_enriched_navigation_and_does_not_replace_an_unchanged_view() {
         let track = |id: &str| {
             let item = crate::api::Item {
-                id: id.into(), name: id.into(), kind: "track".into(),
-                artists: "Artist".into(), album_name: "Album".into(), has_audio: true,
-                duration_ms: 1000, disc_number: 1, track_number: 1,
+                id: id.into(),
+                name: id.into(),
+                kind: "track".into(),
+                artists: "Artist".into(),
+                album_name: "Album".into(),
+                has_audio: true,
+                duration_ms: 1000,
+                disc_number: 1,
+                track_number: 1,
             };
             pages::Row {
-                id: id.into(), key: RowKey::Track(id.into()), kind: "track".into(),
-                item: Some(item), playable: true, ..pages::Row::default()
+                id: id.into(),
+                key: RowKey::Track(id.into()),
+                kind: "track".into(),
+                item: Some(item),
+                playable: true,
+                ..pages::Row::default()
             }
         };
         let lost = track("deleted");
         let keep = track("survives");
         let mut enriched = keep.clone();
-        enriched.music.album = Some(pages::Credit { name: "Album".into(), target: Some(Route::Album("album-id".into())) });
-        enriched.music.credits.push(pages::Credit { name: "Artist".into(), target: Some(Route::Artist("artist-id".into())) });
-        let old_page = project_local_page(&Route::Offline, Page {
-            kind: "offline".into(), total: Some(2), rows: vec![lost.clone(), enriched.clone()], ..Page::default()
-        }, &[], None, None);
-        let raw = Page { rows: vec![lost, keep.clone()], ..old_page.clone() };
+        enriched.music.album = Some(pages::Credit {
+            name: "Album".into(),
+            target: Some(Route::Album("album-id".into())),
+        });
+        enriched.music.credits.push(pages::Credit {
+            name: "Artist".into(),
+            target: Some(Route::Artist("artist-id".into())),
+        });
+        let old_page = project_local_page(
+            &Route::Offline,
+            Page {
+                kind: "offline".into(),
+                total: Some(2),
+                rows: vec![lost.clone(), enriched.clone()],
+                ..Page::default()
+            },
+            &[],
+            None,
+            None,
+        );
+        let raw = Page {
+            rows: vec![lost, keep.clone()],
+            ..old_page.clone()
+        };
         let unchanged = project_local_page(&Route::Offline, raw, &[], None, Some(&old_page));
-        assert!(unchanged == old_page, "no-op poll must not replace the focused row model");
-        let raw = Page { rows: vec![keep.clone()], total: Some(1), ..old_page.clone() };
+        assert!(
+            unchanged == old_page,
+            "no-op poll must not replace the focused row model"
+        );
+        let raw = Page {
+            rows: vec![keep.clone()],
+            total: Some(1),
+            ..old_page.clone()
+        };
         let changed = project_local_page(&Route::Offline, raw, &[], None, Some(&old_page));
         assert_eq!(changed.rows.len(), 1);
         assert_eq!(changed.rows[0].key, keep.key);
@@ -4316,7 +4499,12 @@ mod tests {
                 add_tracks: true,
             },
         };
-        let basis = Some(EditBasis { op: "rename".into(), id: "p".into(), revision: 7, rules: None });
+        let basis = Some(EditBasis {
+            op: "rename".into(),
+            id: "p".into(),
+            revision: 7,
+            rules: None,
+        });
         let mut p = Page {
             playlist: Some(m.clone()),
             ..Default::default()
@@ -4436,26 +4624,62 @@ mod tests {
             "duration_ms":60000, "disc_number":0, "track_number":0, "has_audio":true,
             "coverage":{"tracks":1,"inLibrary":1,"albums":1}
         })).unwrap();
-        let playlist = pages::personal_playlist(&editable_playlist(), None, &[
-            ManualEntry { id: "entry-a".into(), position: 0, track: track.clone() },
-            ManualEntry { id: "entry-b".into(), position: 1, track: track.clone() },
-        ]);
+        let playlist = pages::personal_playlist(
+            &editable_playlist(),
+            None,
+            &[
+                ManualEntry {
+                    id: "entry-a".into(),
+                    position: 0,
+                    track: track.clone(),
+                },
+                ManualEntry {
+                    id: "entry-b".into(),
+                    position: 1,
+                    track: track.clone(),
+                },
+            ],
+        );
         let history = pages::recent(&[
-            HistoryEntry { id: "play-a".into(), played_at: "2026-06-10T10:00:00Z".into(), track: track.clone(),
-                origin: None, received_at: None, metadata_missing: false },
-            HistoryEntry { id: "play-b".into(), played_at: "2026-06-10T10:01:00Z".into(), track,
-                origin: None, received_at: None, metadata_missing: false },
+            HistoryEntry {
+                id: "play-a".into(),
+                played_at: "2026-06-10T10:00:00Z".into(),
+                track: track.clone(),
+                origin: None,
+                received_at: None,
+                metadata_missing: false,
+            },
+            HistoryEntry {
+                id: "play-b".into(),
+                played_at: "2026-06-10T10:01:00Z".into(),
+                track,
+                origin: None,
+                received_at: None,
+                metadata_missing: false,
+            },
         ]);
-        let failed = ApiError { message: "disk unavailable", status: 0, expired: false };
+        let failed = ApiError {
+            message: "disk unavailable",
+            status: 0,
+            expired: false,
+        };
         for page in [playlist, history] {
             let unknown = apply_download_availability(page.clone(), Err(failed)).unwrap();
             let missing = apply_download_availability(page.clone(), Ok(HashMap::new())).unwrap();
             assert_eq!(unknown.title, page.title);
-            assert_eq!((unknown.rows.len(), unknown.total), (page.rows.len(), page.total));
+            assert_eq!(
+                (unknown.rows.len(), unknown.total),
+                (page.rows.len(), page.total)
+            );
             assert!(!unknown.status.is_empty());
             assert!(unknown.local_audio && unknown.playback.is_none());
-            for ((unknown, missing), original) in unknown.rows.iter().zip(&missing.rows).zip(&page.rows) {
-                assert_eq!((&unknown.key, &unknown.title, &unknown.detail), (&original.key, &original.title, &original.detail));
+            for ((unknown, missing), original) in
+                unknown.rows.iter().zip(&missing.rows).zip(&page.rows)
+            {
+                assert_eq!(
+                    (&unknown.key, &unknown.title, &unknown.detail),
+                    (&original.key, &original.title, &original.detail)
+                );
                 assert!(!unknown.playable && unknown.local_recording.is_none());
                 assert!(missing.detail.contains("Not downloaded"));
             }
@@ -4627,20 +4851,38 @@ mod tests {
             serde_json::from_value(serde_json::json!({
                 "version":1,"sources":[{"kind":"allSaved","slotId":slot}],
                 "duplicates":"keep","sort":"sourceOrder"
-            })).unwrap()
+            }))
+            .unwrap()
         };
         let old = definition("old");
         let current = definition("current");
-        let accepted = |summary, definition| PersonalUpdate::Part(Part {
-            summary, definition: Some(definition), token: "definition".into(), offset: 0, rows: vec![], more: false,
-        });
+        let accepted = |summary, definition| {
+            PersonalUpdate::Part(Part {
+                summary,
+                definition: Some(definition),
+                token: "definition".into(),
+                offset: 0,
+                rows: vec![],
+                more: false,
+            })
+        };
         summary.track_count = Some(0);
         summary.available_count = Some(0);
         hub.begin(3, 17);
-        hub.receive(3, 17, PersonalUpdate::Snapshot(Snapshot { playlists: vec![summary.clone()], recent: vec![] })).unwrap();
+        hub.receive(
+            3,
+            17,
+            PersonalUpdate::Snapshot(Snapshot {
+                playlists: vec![summary.clone()],
+                recent: vec![],
+            }),
+        )
+        .unwrap();
         personal.watch_playlist(3, Some(id.clone())).unwrap();
-        hub.receive(3, 17, accepted(summary.clone(), old.clone())).unwrap();
-        let (before_status, before) = personal.read(|status, replica| (status, replica.editable_rules(&id).unwrap().clone()));
+        hub.receive(3, 17, accepted(summary.clone(), old.clone()))
+            .unwrap();
+        let (before_status, before) =
+            personal.read(|status, replica| (status, replica.editable_rules(&id).unwrap().clone()));
         personal.watch_playlist(3, None);
 
         summary.revision += 1;
@@ -4648,10 +4890,23 @@ mod tests {
         summary.count_state = crate::api::library::CountState::Pending;
         summary.track_count = None;
         summary.available_count = None;
-        assert!(hub.receive(3, 17, PersonalUpdate::Change(Change {
-            playlist: Some(summary.clone()), rows_invalid: true, ..Change::default()
-        })).unwrap().is_none());
-        let list = personal.browse_view(3, &Route::Playlists, None).page.unwrap();
+        assert!(
+            hub.receive(
+                3,
+                17,
+                PersonalUpdate::Change(Change {
+                    playlist: Some(summary.clone()),
+                    rows_invalid: true,
+                    ..Change::default()
+                })
+            )
+            .unwrap()
+            .is_none()
+        );
+        let list = personal
+            .browse_view(3, &Route::Playlists, None)
+            .page
+            .unwrap();
         assert!(row_actions(&list, &list.rows[0], false, true, false).contains(&"rules"));
         let ticket = RowEditor::select(&list.rows[0], "rules").unwrap();
         let (_, read) = personal.watch_playlist(3, Some(ticket.id.clone())).unwrap();
@@ -4661,31 +4916,70 @@ mod tests {
         assert!(pending.definition.is_none());
         assert!(!playlist_detail_actions(&route, &pending, false, false).rules);
         assert!(personal.start_playlist_sync(3, 17, &read, || true));
-        hub.receive(3, 17, accepted(summary.clone(), current.clone())).unwrap();
+        hub.receive(3, 17, accepted(summary.clone(), current.clone()))
+            .unwrap();
 
         let view = personal.browse_view(3, &route, None);
         assert!(!view.detail_live && view.detail_nonready);
         let page = view.page.unwrap();
         let actions = playlist_detail_actions(&route, &page, false, false);
-        assert!(actions.rules && !actions.play && !actions.queue && actions.offline_action.is_empty());
+        assert!(
+            actions.rules && !actions.play && !actions.queue && actions.offline_action.is_empty()
+        );
         assert!(ticket.ready(&page, false) && ticket.matches(&route, &page));
         assert_eq!(page.definition.as_ref(), Some(&current));
-        assert_ne!(actions::prepare(&route, &page, "rules").unwrap().definition, "");
+        assert_ne!(
+            actions::prepare(&route, &page, "rules").unwrap().definition,
+            ""
+        );
         let prior = personal.read(|_, replica| replica.editable_rules(&id).unwrap().clone());
-        let command = PersonalCommand::SetPlaylistRules { playlist_id: id.clone(), definition: old };
-        let copy = PersonalCommand::CopyPlaylist { playlist_id: id.clone(), name: "Copy".into(), description: String::new() };
+        let command = PersonalCommand::SetPlaylistRules {
+            playlist_id: id.clone(),
+            definition: old,
+        };
+        let copy = PersonalCommand::CopyPlaylist {
+            playlist_id: id.clone(),
+            name: "Copy".into(),
+            description: String::new(),
+        };
         assert!(!hub.authorizes(3, 17, &copy));
         assert!(!personal.can_download_playlist(3, &id));
-        assert!(!hub.admit_rules_edit(3, 17, &before, &command, || panic!("cached stale definition reached transport")));
+        assert!(!hub.admit_rules_edit(3, 17, &before, &command, || panic!(
+            "cached stale definition reached transport"
+        )));
         assert!(hub.admit_rules_edit(3, 17, &prior, &command, || true));
-        let effect = Effect::Rules { id: id.clone(), definition: current, revision: before.revision };
-        assert_eq!(personal.observed(before_status, &effect), Some(None), "a verified definition can confirm a write even before its rows are ready");
+        let effect = Effect::Rules {
+            id: id.clone(),
+            definition: current,
+            revision: before.revision,
+        };
+        assert_eq!(
+            personal.observed(before_status, &effect),
+            Some(None),
+            "a verified definition can confirm a write even before its rows are ready"
+        );
         hub.disconnect(3, 17);
-        assert!(!hub.admit_rules_edit(3, 17, &prior, &command, || panic!("retired binding reached transport")));
+        assert!(!hub.admit_rules_edit(3, 17, &prior, &command, || panic!(
+            "retired binding reached transport"
+        )));
         hub.begin(3, 18);
-        hub.receive(3, 18, PersonalUpdate::Snapshot(Snapshot { playlists: vec![summary], recent: vec![] })).unwrap();
-        assert!(!personal.browse_view(3, &route, None).page.unwrap().live_rules,
-            "matching metadata on a replacement binding does not verify a definition");
+        hub.receive(
+            3,
+            18,
+            PersonalUpdate::Snapshot(Snapshot {
+                playlists: vec![summary],
+                recent: vec![],
+            }),
+        )
+        .unwrap();
+        assert!(
+            !personal
+                .browse_view(3, &route, None)
+                .page
+                .unwrap()
+                .live_rules,
+            "matching metadata on a replacement binding does not verify a definition"
+        );
     }
 
     #[test]
@@ -4710,12 +5004,18 @@ mod tests {
     }
 }
 fn draft_matches(b: &Option<EditBasis>, p: &Page, mode: &str) -> bool {
-    b.as_ref().zip(p.playlist.as_ref()).is_some_and(|(basis, m)| {
-        basis.op == mode && basis.id == m.id && basis.revision == m.revision
-            && (mode != "rules" || p.live_rules && basis.rules.as_ref().is_some_and(|(_, prior)| {
-                p.definition.as_ref() == Some(&prior.definition)
-            }))
-    })
+    b.as_ref()
+        .zip(p.playlist.as_ref())
+        .is_some_and(|(basis, m)| {
+            basis.op == mode
+                && basis.id == m.id
+                && basis.revision == m.revision
+                && (mode != "rules"
+                    || p.live_rules
+                        && basis.rules.as_ref().is_some_and(|(_, prior)| {
+                            p.definition.as_ref() == Some(&prior.definition)
+                        }))
+        })
 }
 fn clear_form_owned(ui: AppWindow) {
     clear_form(&ui);

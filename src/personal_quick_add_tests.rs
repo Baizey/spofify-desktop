@@ -896,7 +896,9 @@ fn quick_add_retires_target_omitted_by_full_account_snapshot() {
     let (hub, a) = ready();
     empty_a(&hub, &a);
     let held = stage(&a, "a", "song");
-    let summaries = (0..100).map(|i| summary(&format!("p{i:03}"), 0, 1)).collect();
+    let summaries = (0..100)
+        .map(|i| summary(&format!("p{i:03}"), 0, 1))
+        .collect();
     assert!(lists(&hub, GENERATION, summaries).is_none());
     assert_eq!(a.quick_targets(EPOCH).len(), 100);
     assert!(a.quick_select(EPOCH, Some("a")).is_none());

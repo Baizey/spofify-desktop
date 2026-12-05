@@ -841,8 +841,11 @@ async fn run(
                             let live = || {
                                 operation_scope.check_set(&check, wanted)?;
                                 let access = &operation_scope.access;
-                                if wanted && target.kind == crate::api::library::PlaylistKind::Derived
-                                    && !access.personal.can_download_playlist(access.epoch, &target.id)
+                                if wanted
+                                    && target.kind == crate::api::library::PlaylistKind::Derived
+                                    && !access
+                                        .personal
+                                        .can_download_playlist(access.epoch, &target.id)
                                 {
                                     return Err(DETAIL_CHANGED);
                                 }
@@ -991,7 +994,10 @@ mod tests {
 
     #[test]
     fn busy_pins_are_pending_without_an_error_hint() {
-        let busy = ApiError { status: 429, ..error("The server is temporarily busy.") };
+        let busy = ApiError {
+            status: 429,
+            ..error("The server is temporarily busy.")
+        };
         assert_eq!(retry_feedback(busy), (Phase::Pending, None));
     }
 
@@ -1082,7 +1088,8 @@ mod tests {
         rows.project(Some(3), &tx);
         assert_eq!(view.borrow().revision, revision);
         let a = rows.entries.get_mut("a").unwrap();
-        (a.status.phase, a.status.hint) = retry_feedback(error("A track is not saved on this device."));
+        (a.status.phase, a.status.hint) =
+            retry_feedback(error("A track is not saved on this device."));
         rows.project(Some(3), &tx);
         assert_eq!(
             view.borrow().records["a"].label(),

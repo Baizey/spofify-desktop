@@ -212,14 +212,19 @@ impl Engine {
         command: &PersonalCommand,
     ) -> bool {
         let generation = observed.generation;
-        let (Some(account), Some(socket)) = (&self.account, &self.socket) else { return false; };
-        if self.transport_generation() != Some(generation) || self.online.personal_generation != Some(generation) {
+        let (Some(account), Some(socket)) = (&self.account, &self.socket) else {
+            return false;
+        };
+        if self.transport_generation() != Some(generation)
+            || self.online.personal_generation != Some(generation)
+        {
             return false;
         }
         let mode = *account.session.network_changes().borrow();
-        self.personal.admit_rules_edit(observed.epoch, generation, prior, command, || {
-            socket.personal_order(generation, mode, command).is_ok()
-        })
+        self.personal
+            .admit_rules_edit(observed.epoch, generation, prior, command, || {
+                socket.personal_order(generation, mode, command).is_ok()
+            })
     }
 
     pub(super) fn send_playlist_order(
@@ -295,8 +300,14 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|a| !a.session.is_revoked());
             if eligible && !self.private_audio() {
-                self.online.detached_owner = !self.online.gap && !demoted && self.online.is_owner(&self.device_id)
-                    && self.online.native.state().is_some_and(|state| !state.queue.is_empty());
+                self.online.detached_owner = !self.online.gap
+                    && !demoted
+                    && self.online.is_owner(&self.device_id)
+                    && self
+                        .online
+                        .native
+                        .state()
+                        .is_some_and(|state| !state.queue.is_empty());
                 self.online.detached = self.online.detached_owner;
                 if self.online.detached_owner {
                     // The current run still owns its final PCM sample here.
@@ -306,7 +317,12 @@ impl Engine {
                 } else {
                     self.isolate_confirmed_follower();
                 }
-            } else if !eligible && !self.account.as_ref().is_some_and(|a| !a.session.is_revoked() && self.private_audio()) {
+            } else if !eligible
+                && !self
+                    .account
+                    .as_ref()
+                    .is_some_and(|a| !a.session.is_revoked() && self.private_audio())
+            {
                 self.retire_private_audio();
             }
         }
@@ -342,13 +358,19 @@ impl Engine {
                 // Recovery reopens data services, not the private playback
                 // queue. Never export offline commands or cursor/queue edits.
                 let _ = reply.send(if self.private_audio() || self.online.detached {
-                    Claim { local: None, reattach_basis: None }
-                } else { self.current_claim() });
+                    Claim {
+                        local: None,
+                        reattach_basis: None,
+                    }
+                } else {
+                    self.current_claim()
+                });
             }
             return;
         }
         if self.link() != Link::Connected(generation) {
-            if self.link() != Link::Superseded && !self.private_audio()
+            if self.link() != Link::Superseded
+                && !self.private_audio()
                 && self
                     .account
                     .as_ref()
@@ -417,7 +439,9 @@ impl Engine {
                 }
                 self.update_bulk_device();
                 if private {
-                    if fresh { self.publish_access(); }
+                    if fresh {
+                        self.publish_access();
+                    }
                     return;
                 }
                 if let Some(cursor) = newer_cursor
@@ -531,7 +555,10 @@ impl Engine {
                     self.repair(generation);
                     return;
                 };
-                match self.personal.receive_stamped(self.epoch, generation, update, stamp) {
+                match self
+                    .personal
+                    .receive_stamped(self.epoch, generation, update, stamp)
+                {
                     Ok(Some(command)) => self.send_personal(self.epoch, generation, &command),
                     Ok(None) => {}
                     Err(_) => self.repair(generation),
@@ -713,7 +740,9 @@ impl Engine {
             }
         }
         if let Some(generation) = self.transport_generation() {
-            if self.personal.account_refresh_due(self.epoch, generation) && let Some(socket) = &self.socket {
+            if self.personal.account_refresh_due(self.epoch, generation)
+                && let Some(socket) = &self.socket
+            {
                 let _ = socket.sync(generation);
             }
             if let Some(command) = self.personal.refresh_due(self.epoch, generation) {
@@ -834,7 +863,8 @@ impl Engine {
         } else {
             action
         };
-        if self.online.detached && self.local_transport()
+        if self.online.detached
+            && self.local_transport()
             && let Some(action) = action.wire()
         {
             self.online.detached_owner = true;
@@ -880,8 +910,19 @@ impl Engine {
         if self.local_store.is_some() || self.online.claim_pending.is_some() {
             return;
         }
-        if self.private_audio() && !matches!(event, NativeEvent::Tick | NativeEvent::Detached(_) | NativeEvent::Media(..)) { return; }
-        let connected = if self.private_audio() { None } else { self.online_generation() };
+        if self.private_audio()
+            && !matches!(
+                event,
+                NativeEvent::Tick | NativeEvent::Detached(_) | NativeEvent::Media(..)
+            )
+        {
+            return;
+        }
+        let connected = if self.private_audio() {
+            None
+        } else {
+            self.online_generation()
+        };
         let known_demoted = connected
             .and_then(|generation| self.socket.as_ref()?.last_owner(generation))
             == Some(false);
@@ -1160,7 +1201,11 @@ impl Engine {
         }
         if self.online.detached || self.online.is_owner(&self.device_id) {
             if p.status.is_empty() && self.online.native.failed() {
-                p.status = if self.online.detached { "Audio unavailable offline." } else { "Audio could not start on this desktop." };
+                p.status = if self.online.detached {
+                    "Audio unavailable offline."
+                } else {
+                    "Audio could not start on this desktop."
+                };
             }
             if let Some(audio) = &self.audio
                 && self.online.native.cursor().is_some_and(|actual| {
@@ -1269,42 +1314,81 @@ mod tests {
         let mut e = crate::engine::tests::engine();
         let api = Arc::new(connection("http://127.0.0.1:19433").unwrap());
         let session = api.test_session();
-        e.account = Some(Account { api, session: session.clone() });
+        e.account = Some(Account {
+            api,
+            session: session.clone(),
+        });
         e.publish_access(); // Bind the local account cache before the socket opens.
         let generation = 11;
         let (socket, mut peer) = socket::Socket::test_peer(session, generation);
         e.socket = Some(socket);
         let snap = socket::Snapshot {
-            session_id: "room".into(), connection_id: "binding".into(), revision: 1,
-            owner: socket::Owner { generation, device_id: Some("other".into()) }, devices: vec![],
-            player: State::default(), observation: None, server_time_ms: now_ms(),
+            session_id: "room".into(),
+            connection_id: "binding".into(),
+            revision: 1,
+            owner: socket::Owner {
+                generation,
+                device_id: Some("other".into()),
+            },
+            devices: vec![],
+            player: State::default(),
+            observation: None,
+            server_time_ms: now_ms(),
         };
         peer.set_opening_snapshot(&snap, false);
-        e.tick_with_event(Some(Event { generation, kind: EventKind::Snapshot(snap), personal_stamp: None }));
+        e.tick_with_event(Some(Event {
+            generation,
+            kind: EventKind::Snapshot(snap),
+            personal_stamp: None,
+        }));
         let personal = e.personal.access();
         let ready = serde_json::json!({"id":"rules","name":"Rules","description":"","kind":"derived",
             "countState":"exact","evaluationState":"ready","trackCount":1,"availableCount":1,"revision":1,
             "createdAt":"2026-08-03T00:00:00Z","updatedAt":"2026-08-03T00:00:00Z",
             "capabilities":{"editMetadata":true,"editEntries":false,"editDefinition":true,"play":true,
                 "copyToManual":true,"delete":true,"addTracks":false}});
-        let receive = |e: &Engine, update| e.personal.receive(e.epoch, generation,
-            serde_json::from_value::<PersonalUpdate>(update).unwrap()).unwrap();
-        receive(&e, serde_json::json!({"snapshot":{"playlists":[ready.clone()],"recent":[]}}));
-        personal.watch_playlist(e.epoch, Some("rules".into())).unwrap();
-        let complete = |summary| serde_json::json!({"part":{"summary":summary,"token":"ready","offset":0,"more":false,
+        let receive = |e: &Engine, update| {
+            e.personal
+                .receive(
+                    e.epoch,
+                    generation,
+                    serde_json::from_value::<PersonalUpdate>(update).unwrap(),
+                )
+                .unwrap()
+        };
+        receive(
+            &e,
+            serde_json::json!({"snapshot":{"playlists":[ready.clone()],"recent":[]}}),
+        );
+        personal
+            .watch_playlist(e.epoch, Some("rules".into()))
+            .unwrap();
+        let complete = |summary| {
+            serde_json::json!({"part":{"summary":summary,"token":"ready","offset":0,"more":false,
             "definition":{"version":1,"sources":[{"kind":"allSaved","slotId":"root"}],"duplicates":"keep","sort":"sourceOrder"},
             "rows":[{"id":"o1_ready","position":0,"track":{"kind":"track","id":"song","name":"Song","hasAudio":true,
-                "coverage":{"tracks":1,"inLibrary":1,"albums":1}}}]}});
+                "coverage":{"tracks":1,"inLibrary":1,"albums":1}}}]}})
+        };
         receive(&e, complete(ready.clone()));
-        let selection = crate::player::Selection::collection(crate::player::Context::new("derived", "rules", "Rules"));
-        let play = || Action::Play { selection: selection.clone(), shuffle: false };
-        let queue = || Action::Enqueue { selection: selection.clone() };
+        let selection = crate::player::Selection::collection(crate::player::Context::new(
+            "derived", "rules", "Rules",
+        ));
+        let play = || Action::Play {
+            selection: selection.clone(),
+            shuffle: false,
+        };
+        let queue = || Action::Enqueue {
+            selection: selection.clone(),
+        };
         assert!(e.admits_shared_selection(&play()) && e.admits_shared_selection(&queue()));
 
         let mut stale = ready.clone();
         stale["evaluationState"] = "error".into();
         stale["countState"] = "stale".into();
-        receive(&e, serde_json::json!({"change":{"playlist":stale,"rowsInvalid":true}}));
+        receive(
+            &e,
+            serde_json::json!({"change":{"playlist":stale,"rowsInvalid":true}}),
+        );
         assert!(!e.admits_shared_selection(&play()) && !e.admits_shared_selection(&queue()));
         while peer.read().is_some() {}
         e.action(play());
@@ -1324,14 +1408,29 @@ mod tests {
         let api = Arc::new(connection("http://127.0.0.1:19431").unwrap());
         let session = api.test_session();
         let personal = e.personal.access();
-        e.personal.bind_cache(Some(&Access {
-            epoch: e.epoch, api: api.clone(), session: session.clone(), offline: false, personal: personal.clone(),
-        }), &e.shared_epoch);
+        e.personal.bind_cache(
+            Some(&Access {
+                epoch: e.epoch,
+                api: api.clone(),
+                session: session.clone(),
+                offline: false,
+                personal: personal.clone(),
+            }),
+            &e.shared_epoch,
+        );
         let (mixer, mut samples) = rodio::mixer::mixer(1, 8000);
-        let mut audio = Audio::new_account_scoped(session.clone(), e.shared_epoch.clone(), e.epoch, e.master_gain.clone());
+        let mut audio = Audio::new_account_scoped(
+            session.clone(),
+            e.shared_epoch.clone(),
+            e.epoch,
+            e.master_gain.clone(),
+        );
         audio.use_test_output(mixer, "song".into(), wav_seconds(31));
         e.audio = Some(audio);
-        e.account = Some(Account { api, session: session.clone() });
+        e.account = Some(Account {
+            api,
+            session: session.clone(),
+        });
         let generation = 11;
         let (socket, peer) = socket::Socket::test_peer(session.clone(), generation);
         e.socket = Some(socket);
@@ -1341,35 +1440,58 @@ mod tests {
             "repeat":"off","shuffle":false
         })).unwrap();
         let snap = socket::Snapshot {
-            session_id: "eof-room".into(), connection_id: "eof-binding".into(), revision: 1,
-            owner: socket::Owner { generation, device_id: Some(e.device_id.clone()) }, devices: vec![],
-            player: state, observation: None, server_time_ms: now_ms(),
+            session_id: "eof-room".into(),
+            connection_id: "eof-binding".into(),
+            revision: 1,
+            owner: socket::Owner {
+                generation,
+                device_id: Some(e.device_id.clone()),
+            },
+            devices: vec![],
+            player: state,
+            observation: None,
+            server_time_ms: now_ms(),
         };
         peer.set_opening_snapshot(&snap, true);
-        e.tick_with_event(Some(Event { generation, kind: EventKind::Snapshot(snap), personal_stamp: None }));
+        e.tick_with_event(Some(Event {
+            generation,
+            kind: EventKind::Snapshot(snap),
+            personal_stamp: None,
+        }));
         e.tick();
         assert_eq!(samples.by_ref().take(8000).count(), 8000);
         e.tick();
-        for _ in 0..28 * 8000 { let _ = samples.next(); }
+        for _ in 0..28 * 8000 {
+            let _ = samples.next();
+        }
         e.tick();
         assert!(personal.cached_page(e.epoch, &Route::History).is_none());
         for _ in 0..3 * 8000 {
             let _ = samples.next();
-            if e.audio.as_ref().unwrap().facts().ended { break; }
+            if e.audio.as_ref().unwrap().facts().ended {
+                break;
+            }
         }
         assert!(e.audio.as_ref().unwrap().facts().ended);
         assert!(e.audio.as_ref().unwrap().facts().elapsed > 30.0);
         peer.link.send_replace(Link::Disconnected);
         e.tick();
         assert!(e.online.detached_owner);
-        assert_eq!(e.audio.as_ref().unwrap().run_identity(), None, "the same tick consumed EOF");
+        assert_eq!(
+            e.audio.as_ref().unwrap().run_identity(),
+            None,
+            "the same tick consumed EOF"
+        );
         e.tick();
         let page = personal.cached_page(e.epoch, &Route::History).unwrap();
         assert_eq!(page.rows.len(), 1);
         assert_eq!(page.rows[0].title, "Cutover");
         let digest = ring::digest::digest(&ring::digest::SHA256, b"eof-room\0same-visit");
         let id: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(page.rows[0].key, crate::pages::RowKey::HistoryEvent(format!("online:v3:{id}")));
+        assert_eq!(
+            page.rows[0].key,
+            crate::pages::RowKey::HistoryEvent(format!("online:v3:{id}"))
+        );
     }
 
     #[tokio::test]
@@ -1377,26 +1499,47 @@ mod tests {
         let mut e = crate::engine::tests::engine();
         let api = Arc::new(connection("http://127.0.0.1:1").unwrap());
         let session = api.test_session();
-        let mut audio = Audio::new_account_scoped(session.clone(), e.shared_epoch.clone(), e.epoch, e.master_gain.clone());
+        let mut audio = Audio::new_account_scoped(
+            session.clone(),
+            e.shared_epoch.clone(),
+            e.epoch,
+            e.master_gain.clone(),
+        );
         let (mixer, _) = rodio::mixer::mixer(1, 8000);
         audio.use_test_output(mixer, "unrelated".into(), wav());
         e.audio = Some(audio);
-        e.account = Some(Account { api, session: session.clone() });
+        e.account = Some(Account {
+            api,
+            session: session.clone(),
+        });
         let state: State = serde_json::from_value(serde_json::json!({
             "queue":[{"key":1,"order":1,"id":"x","name":"X","intent":"low","duration":1.0}],
             "cursor":{"key":1,"occurrence":"visit","positionMs":0,"desiredPlaying":true},
             "repeat":"off","shuffle":false
-        })).unwrap();
+        }))
+        .unwrap();
         let opening = |e: &mut Engine, generation: u64| {
             let (socket, peer) = socket::Socket::test_peer(session.clone(), generation);
             e.socket = Some(socket);
             let snap = socket::Snapshot {
-                session_id: format!("room-{generation}"), connection_id: format!("connection-{generation}"),
-                revision: 1, owner: socket::Owner { generation, device_id: Some(e.device_id.clone()) },
-                devices: vec![], player: state.clone(), observation: None, server_time_ms: now_ms(),
+                session_id: format!("room-{generation}"),
+                connection_id: format!("connection-{generation}"),
+                revision: 1,
+                owner: socket::Owner {
+                    generation,
+                    device_id: Some(e.device_id.clone()),
+                },
+                devices: vec![],
+                player: state.clone(),
+                observation: None,
+                server_time_ms: now_ms(),
             };
             peer.set_opening_snapshot(&snap, true);
-            e.tick_with_event(Some(Event { generation, kind: EventKind::Snapshot(snap), personal_stamp: None }));
+            e.tick_with_event(Some(Event {
+                generation,
+                kind: EventKind::Snapshot(snap),
+                personal_stamp: None,
+            }));
             peer
         };
         let _old_peer = opening(&mut e, 11);
@@ -1406,13 +1549,24 @@ mod tests {
         let _new_peer = opening(&mut e, 12);
         let new = e.online.primary.as_ref().unwrap().0.clone();
         assert_eq!(e.epoch, epoch);
-        assert_eq!((&old.id, old.preview, old.portable_only), (&new.id, new.preview, new.portable_only));
+        assert_eq!(
+            (&old.id, old.preview, old.portable_only),
+            (&new.id, new.preview, new.portable_only)
+        );
         assert_ne!(old, new);
-        e.reply(crate::engine::Reply::Media { epoch, request: old, source: Some(wav().into()) });
+        e.reply(crate::engine::Reply::Media {
+            epoch,
+            request: old,
+            source: Some(wav().into()),
+        });
         assert_eq!(e.online.primary.as_ref().unwrap().0, new);
         assert!(e.audio.as_ref().unwrap().run_identity().is_none());
         e.online.primary.as_ref().unwrap().1.abort();
-        e.reply(crate::engine::Reply::Media { epoch, request: new, source: Some(wav().into()) });
+        e.reply(crate::engine::Reply::Media {
+            epoch,
+            request: new,
+            source: Some(wav().into()),
+        });
         assert!(e.online.primary.is_none());
         assert!(e.audio.as_ref().unwrap().run_identity().is_some());
     }
@@ -1513,12 +1667,17 @@ mod tests {
         assert_eq!(e.audio.as_ref().unwrap().run_identity(), run);
         assert!(e.audio.as_ref().unwrap().facts().playing);
         assert!(e.local_store.is_some() && e.online.claim_pending.is_none());
-        if !drops { assert!(e.online_generation().is_some()); }
+        if !drops {
+            assert!(e.online_generation().is_some());
+        }
         e.command(crate::engine::Command::GuardedToggle(room).scoped(e.epoch));
         assert!(!e.audio.as_ref().unwrap().facts().playing);
         assert!(!e.wants_pause());
         assert!(samples.by_ref().take(320).all(|v| v == 0.0));
-        assert!(!std::iter::from_fn(|| peer.read()).any(|f| f["type"] == "reconcileClaim" || f["action"]["type"] == "pause"));
+        assert!(
+            !std::iter::from_fn(|| peer.read())
+                .any(|f| f["type"] == "reconcileClaim" || f["action"]["type"] == "pause")
+        );
     }
 
     #[tokio::test]

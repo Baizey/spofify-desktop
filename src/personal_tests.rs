@@ -325,10 +325,15 @@ fn terminal_empty_manual_and_exact_stored_derived_memberships_are_distinct() {
     p["evaluationState"] = json!("stale");
     send(&mut r, json!({"change":{"playlist":p}}));
     assert_eq!(watch(&mut r, "d"), sync("d", None, 0));
-    let detail = |rows| json!({"part":{"summary":p,"definition":raw_definition(),
-        "token":"v","offset":0,"rows":rows,"more":false}});
+    let detail = |rows| {
+        json!({"part":{"summary":p,"definition":raw_definition(),
+        "token":"v","offset":0,"rows":rows,"more":false}})
+    };
     assert_eq!(send(&mut r, detail(vec![])), sync("d", None, 0));
-    assert!(r.playlist().is_none(), "a truncated stored result cannot be displayed");
+    assert!(
+        r.playlist().is_none(),
+        "a truncated stored result cannot be displayed"
+    );
     assert_eq!(send(&mut r, detail(vec![raw_entry("o1_row", 0)])), None);
     assert_eq!(row_ids(&r), ["o1_row"]);
     assert!(r.playlist().unwrap().stale);
@@ -739,10 +744,16 @@ fn wire_fields_are_exact_and_derived_ids_are_not_manual_ids() {
 fn invalid_recipe_is_not_a_missing_or_playable_playlist() {
     let mut r = Replica::default();
     let ready = raw_derived_summary("d", 1, 1);
-    send(&mut r, json!({"snapshot":{"playlists":[ready],"recent":[]}}));
+    send(
+        &mut r,
+        json!({"snapshot":{"playlists":[ready],"recent":[]}}),
+    );
     watch(&mut r, "d");
-    send(&mut r, json!({"part":{"summary":ready,"definition":raw_definition(),
-        "token":"old","offset":0,"rows":[raw_entry("o1_occurrence", 0)],"more":false}}));
+    send(
+        &mut r,
+        json!({"part":{"summary":ready,"definition":raw_definition(),
+        "token":"old","offset":0,"rows":[raw_entry("o1_occurrence", 0)],"more":false}}),
+    );
     assert_eq!(row_ids(&r), ["o1_occurrence"]);
 
     let mut invalid = ready;
@@ -752,8 +763,14 @@ fn invalid_recipe_is_not_a_missing_or_playable_playlist() {
     invalid["trackCount"] = Value::Null;
     invalid["availableCount"] = Value::Null;
     invalid["capabilities"]["play"] = json!(false);
-    send(&mut r, json!({"snapshot":{"playlists":[invalid],"recent":[]}}));
-    send(&mut r, json!({"part":{"summary":invalid,"token":"new","offset":0,"rows":[],"more":false}}));
+    send(
+        &mut r,
+        json!({"snapshot":{"playlists":[invalid],"recent":[]}}),
+    );
+    send(
+        &mut r,
+        json!({"part":{"summary":invalid,"token":"new","offset":0,"rows":[],"more":false}}),
+    );
     assert!(r.summary("d").unwrap().invalid_recipe());
     assert!(r.playlist().is_none());
 }
