@@ -100,7 +100,6 @@ pub(crate) enum ContextKind {
     Album,
     Artist,
     Playlist,
-    Likes,
     Derived,
 }
 
@@ -115,9 +114,16 @@ pub(crate) struct Context {
 
 impl Context {
     fn valid(&self) -> bool {
-        catalog_id(&self.id)
-            && !self.name.contains('\0')
-            && (self.kind != ContextKind::Likes || self.id == "liked-songs")
+        catalog_id(&self.id) && !self.name.contains('\0')
+    }
+}
+
+#[test]
+fn context_wire_rejects_retired_kind() {
+    assert!(serde_json::from_str::<Context>(r#"{"kind":"likes","id":"liked-songs","name":"Old"}"#).is_err());
+    for kind in ["album", "artist", "playlist", "derived"] {
+        let wire = serde_json::json!({"kind":kind,"id":"id","name":"Source"});
+        assert!(serde_json::from_value::<Context>(wire).unwrap().valid());
     }
 }
 

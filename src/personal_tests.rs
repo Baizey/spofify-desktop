@@ -736,6 +736,29 @@ fn wire_fields_are_exact_and_derived_ids_are_not_manual_ids() {
 }
 
 #[test]
+fn invalid_recipe_is_not_a_missing_or_playable_playlist() {
+    let mut r = Replica::default();
+    let ready = raw_derived_summary("d", 1, 1);
+    send(&mut r, json!({"snapshot":{"playlists":[ready],"recent":[]}}));
+    watch(&mut r, "d");
+    send(&mut r, json!({"part":{"summary":ready,"definition":raw_definition(),
+        "token":"old","offset":0,"rows":[raw_entry("occurrence", 0)],"more":false}}));
+    assert_eq!(row_ids(&r), ["occurrence"]);
+
+    let mut invalid = ready;
+    invalid["evaluationState"] = json!("error");
+    invalid["evaluationErrorCode"] = json!("INVALID_RECIPE");
+    invalid["countState"] = json!("pending");
+    invalid["trackCount"] = Value::Null;
+    invalid["availableCount"] = Value::Null;
+    invalid["capabilities"]["play"] = json!(false);
+    send(&mut r, json!({"snapshot":{"playlists":[invalid],"recent":[]}}));
+    send(&mut r, json!({"part":{"summary":invalid,"token":"new","offset":0,"rows":[],"more":false}}));
+    assert!(r.summary("d").unwrap().invalid_recipe());
+    assert!(r.playlist().is_none());
+}
+
+#[test]
 fn sorting_handles_whole_second_and_fractional_go_timestamps() {
     let mut a = raw_summary("a", 0, 1);
     a["updatedAt"] = json!("2026-08-03T00:00:00.1Z");

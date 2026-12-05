@@ -2106,7 +2106,6 @@ fn context_kind(kind: socket::ContextKind) -> &'static str {
         socket::ContextKind::Artist => "artist",
         socket::ContextKind::Playlist => "playlist",
         socket::ContextKind::Derived => "derived",
-        socket::ContextKind::Likes => "likes",
     }
 }
 fn metadata_id(id: &str) -> &str {

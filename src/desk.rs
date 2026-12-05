@@ -717,7 +717,6 @@ impl Navigation {
     }
 }
 fn context_route(kind: &str, id: &str) -> Option<Route> {
-    // A remote player may still have a likes context, but it has no desktop page.
     match kind {
         "album" | "artist" => pages::music_route(kind, id),
         "saved" if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) => {

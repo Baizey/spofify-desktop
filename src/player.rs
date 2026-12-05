@@ -184,7 +184,7 @@ impl Context {
     fn valid(&self) -> bool {
         matches!(
             self.kind.as_str(),
-            "album" | "artist" | "playlist" | "likes" | "derived"
+            "album" | "artist" | "playlist" | "derived"
         ) && id(&self.id, 512)
             && text(&self.name, 512)
     }
@@ -227,7 +227,6 @@ impl Selection {
                     "album" => socket::ContextKind::Album,
                     "artist" => socket::ContextKind::Artist,
                     "playlist" => socket::ContextKind::Playlist,
-                    "likes" => socket::ContextKind::Likes,
                     "derived" => socket::ContextKind::Derived,
                     _ => unreachable!("validated context kind"),
                 },

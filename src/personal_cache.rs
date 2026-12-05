@@ -160,7 +160,9 @@ impl Cache {
                 summary,
                 invalidates_membership,
             } => {
-                if let Some(detail) = self.details.get_mut(&summary.id) {
+                if summary.invalid_recipe() {
+                    self.details.remove(&summary.id);
+                } else if let Some(detail) = self.details.get_mut(&summary.id) {
                     if summary.kind == crate::api::library::PlaylistKind::Manual {
                         detail.playlist.summary = summary.clone();
                     }
@@ -183,7 +185,9 @@ impl Cache {
             }
             AcceptedPlaylist::NotReady { summary, stored } => {
                 self.upsert_summary(summary);
-                if let Some(prior) = self.details.get_mut(&summary.id) {
+                if summary.invalid_recipe() {
+                    self.details.remove(&summary.id);
+                } else if let Some(prior) = self.details.get_mut(&summary.id) {
                     prior.playlist.stale = true;
                 } else if let Some(stored) = stored {
                     self.details.insert(summary.id.clone(), Detail { playlist: stored.clone(), refreshed_at: 0 });
@@ -233,7 +237,7 @@ impl Cache {
             let Some(summary) = list.iter().find(|summary| summary.id == *id) else {
                 return false;
             };
-            if detail.playlist.summary.kind != summary.kind {
+            if detail.playlist.summary.kind != summary.kind || summary.invalid_recipe() {
                 return false;
             }
             if detail.playlist.summary != *summary || !summary.evaluation_ready() {

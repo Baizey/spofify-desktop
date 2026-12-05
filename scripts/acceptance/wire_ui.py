@@ -102,7 +102,7 @@ TICKET_PATH = "/api/me/player/connect"
 
 def diagnostic_path(path):
     # Exclude query, fragments, encoded tokens and opaque account/playlist IDs.
-    if re.fullmatch(r"/api/me/(likes(?:/status)?|recent|history|player/[a-z-]+|palette|playlists)", path):
+    if re.fullmatch(r"/api/me/(recent|history|player/[a-z-]+|palette|playlists)", path):
         return path
     if path.startswith("/api/me/playlists/"):
         return "/api/me/playlists/<redacted>"

@@ -987,7 +987,7 @@ impl Replica {
             let Some(p) = s.playlists.iter().find(|p| p.id == d.playlist.summary.id) else {
                 return false;
             };
-            if p.kind != d.playlist.summary.kind {
+            if p.kind != d.playlist.summary.kind || p.invalid_recipe() {
                 return false;
             }
             if *p != d.playlist.summary || !p.evaluation_ready() {
@@ -1032,7 +1032,8 @@ impl Replica {
         if !token_ok(&p.token)
             || p.rows.is_empty() && p.more
             || current.is_some_and(|old| p.summary.kind != old.kind)
-            || (p.summary.kind == PlaylistKind::Derived) != p.definition.is_some()
+            || (p.summary.kind == PlaylistKind::Derived && !p.summary.invalid_recipe()) != p.definition.is_some()
+            || p.summary.invalid_recipe() && (p.offset != 0 || !p.rows.is_empty() || p.more)
         {
             return Err(PersonalError);
         }
@@ -1128,6 +1129,11 @@ impl Replica {
         self.observed = Some(summary.clone());
         let snapshot = self.snapshot.as_mut().expect("ready snapshot");
         replace_summary(&mut snapshot.playlists, summary.clone());
+        if summary.invalid_recipe() {
+            self.details.retain(|d| d.playlist.summary.id != id);
+            accept(AcceptedPlaylist::NotReady { summary: &summary, stored: None });
+            return Ok(None);
+        }
         if !summary.evaluation_ready() {
             // A terminal response settles the transfer, not the evaluation.
             // Preserve even a previously ready empty membership. Stored rows

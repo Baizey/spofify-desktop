@@ -5,7 +5,6 @@
 //! Example:
 //! ```text
 //! Source: Saved library
-//! Source: Liked tracks
 //! Sort: Title
 //! Duplicates: Keep one copy
 //! Include:
@@ -16,12 +15,11 @@
 //!   Availability: Unavailable
 //! Limit: First 50
 //! ```
-//! Use two spaces per nesting level. Choices: Source = Liked tracks, Saved
-//! library, Playlist <ID>, Tracked playlist <ID>; Sort = Source order or Title;
+//! Use two spaces per nesting level. Choices: Source = Saved library, Playlist <ID>, Tracked playlist <ID>; Sort = Source order or Title;
 //! Duplicates = Keep all or Keep one copy; Limit = First/Last <count>. A source
 //! can have its own indented Limit. Include and Exclude each take one condition:
 //! All, Any, Not, Genre, Genre known (Yes/No), Artist <ID>, Album <ID>,
-//! Availability (Available/Unavailable), or In (Liked tracks/Playlist <ID>/
+//! Availability (Available/Unavailable), or In (Playlist <ID>/
 //! Tracked playlist <ID>). Conditions with a value use `Label: value`.
 
 use std::{collections::HashSet, fmt::Write as _};
@@ -100,7 +98,6 @@ fn metadata(draft: &Draft) -> Result<(&str, &str), ApiError> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SourceChoice<'a> {
-    Likes,
     Saved,
     Playlist(&'a str),
     Tracked(&'a str),
@@ -109,7 +106,6 @@ enum SourceChoice<'a> {
 impl SourceChoice<'_> {
     fn write(self, out: &mut String) {
         match self {
-            Self::Likes => out.push_str("Liked tracks"),
             Self::Saved => out.push_str("Saved library"),
             Self::Playlist(id) => {
                 let _ = write!(out, "Playlist {id}");
@@ -123,7 +119,6 @@ impl SourceChoice<'_> {
 
 fn source_parts(source: &RuleSource) -> (SourceChoice<'_>, &str, Option<RuleTake>) {
     match source {
-        RuleSource::Likes { slot_id, take } => (SourceChoice::Likes, slot_id, *take),
         RuleSource::AllSaved { slot_id, take } => (SourceChoice::Saved, slot_id, *take),
         RuleSource::Playlist {
             slot_id,
@@ -145,9 +140,7 @@ fn parse_source(value: &str) -> Result<SourceChoice<'_>, ApiError> {
         head.eq_ignore_ascii_case(prefix)
             .then(|| rest.trim_start_matches(' '))
     };
-    if value.eq_ignore_ascii_case("Liked tracks") {
-        Ok(SourceChoice::Likes)
-    } else if value.eq_ignore_ascii_case("Saved library") {
+    if value.eq_ignore_ascii_case("Saved library") {
         Ok(SourceChoice::Saved)
     } else if let Some(id) = tail("Playlist") {
         Ok(SourceChoice::Playlist(rule_id(id)?))
@@ -155,7 +148,7 @@ fn parse_source(value: &str) -> Result<SourceChoice<'_>, ApiError> {
         Ok(SourceChoice::Tracked(rule_id(id)?))
     } else {
         Err(error(
-            "Choose Liked tracks, Saved library, Playlist followed by its ID, or Tracked playlist followed by its ID.",
+            "Choose Saved library, Playlist followed by its ID, or Tracked playlist followed by its ID.",
         ))
     }
 }
@@ -430,7 +423,6 @@ impl<'a> RecipeParser<'a> {
             }
             "in" => RulePredicate::Membership {
                 source: match parse_source(value)? {
-                    SourceChoice::Likes => RuleMembership::Likes,
                     SourceChoice::Playlist(id) => RuleMembership::Playlist {
                         playlist_id: id.to_owned(),
                     },
@@ -439,7 +431,7 @@ impl<'a> RecipeParser<'a> {
                     },
                     SourceChoice::Saved => {
                         return Err(error(
-                            "Choose Liked tracks or a playlist for an In condition.",
+                            "Choose Playlist or Tracked playlist for an In condition.",
                         ));
                     }
                 },
@@ -490,7 +482,6 @@ fn assign_slots(
         .map(|((choice, take), slot)| {
             let slot_id = slot.unwrap_or_else(|| format!("s_{}", Uuid::new_v4().simple()));
             match choice {
-                SourceChoice::Likes => RuleSource::Likes { slot_id, take },
                 SourceChoice::Saved => RuleSource::AllSaved { slot_id, take },
                 SourceChoice::Playlist(id) => RuleSource::Playlist {
                     slot_id,
@@ -981,7 +972,6 @@ fn write_condition(out: &mut String, level: usize, condition: &RulePredicate) {
         RulePredicate::Membership { source } => {
             out.push_str("In: ");
             match source {
-                RuleMembership::Likes => SourceChoice::Likes,
                 RuleMembership::Playlist { playlist_id } => SourceChoice::Playlist(playlist_id),
                 RuleMembership::TrackedPlaylist { playlist_id } => {
                     SourceChoice::Tracked(playlist_id)
@@ -1028,7 +1018,7 @@ mod tests {
 
     #[test]
     fn existing_definition_round_trips_through_guided_editor_without_identity_loss() {
-        let input = "Source: Playlist own:playlist\n  Limit: First 10\nSource: Tracked playlist spotify-id\nSource: Saved library\nSource: Liked tracks\nInclude:\n  All:\n    Genre: jazz fusion\n    Any:\n      Artist: artist:123\n      Album: album:789\n    Not:\n      Genre known: No\nExclude:\n  Any:\n    In: Tracked playlist spotify-id\n    In: Playlist other-id\n    In: Liked tracks\n    Availability: Unavailable\nSort: Title\nDuplicates: Keep all\nLimit: Last 100";
+        let input = "Source: Playlist own:playlist\n  Limit: First 10\nSource: Tracked playlist spotify-id\nSource: Saved library\nSource: Playlist another-id\nInclude:\n  All:\n    Genre: jazz fusion\n    Any:\n      Artist: artist:123\n      Album: album:789\n    Not:\n      Genre known: No\nExclude:\n  Any:\n    In: Tracked playlist spotify-id\n    In: Playlist other-id\n    Availability: Unavailable\nSort: Title\nDuplicates: Keep all\nLimit: Last 100";
         let recipe = parse(input).unwrap();
         let out = format_definition(&recipe);
         let again = RecipeParser::new(&out)
@@ -1058,8 +1048,8 @@ mod tests {
 
     #[test]
     fn preserving_duplicate_source_slots_prefers_the_unchanged_limit() {
-        let previous = parse("Source: Liked tracks\n  Limit: First 5\nSource: Liked tracks\n  Limit: First 10\nSource: Playlist removed").unwrap();
-        let edited = RecipeParser::new("Source: Liked tracks\n  Limit: First 10\nSource: Liked tracks\n  Limit: First 15\nSource: Playlist new")
+        let previous = parse("Source: Saved library\n  Limit: First 5\nSource: Saved library\n  Limit: First 10\nSource: Playlist removed").unwrap();
+        let edited = RecipeParser::new("Source: Saved library\n  Limit: First 10\nSource: Saved library\n  Limit: First 15\nSource: Playlist new")
             .unwrap().parse(Some(&previous)).unwrap();
         assert_eq!(
             source_parts(&edited.sources[0]).1,
@@ -1080,22 +1070,24 @@ mod tests {
         for body in [
             "",
             "Source: unknown",
-            "Source: Liked tracks\nSort: Shuffle",
-            "Source: Liked tracks\nSort: Title\nSort: Source order",
-            "Source: Liked tracks\nInclude:\n Genre: jazz",
-            "Source: Liked tracks\nInclude:\n  Not:\n    Genre: jazz\n    Genre: rock",
-            "Source: Liked tracks\nInclude:\n  All:\n    All:\n      All:\n        All:\n          Genre: jazz",
-            "Source: Liked tracks\nInclude:\n  Genre: jazz\n  Genre: rock",
-            "Source: Liked tracks\nExclude:\n  In: Saved library",
-            "Source: Liked tracks\nLimit: Last 2147483648",
-            "Source: Liked tracks\n  Sort: Title",
+            "Source: Liked tracks",
+            "Source: Saved library\nInclude:\n  In: Liked tracks",
+            "Source: Saved library\nSort: Shuffle",
+            "Source: Saved library\nSort: Title\nSort: Source order",
+            "Source: Saved library\nInclude:\n Genre: jazz",
+            "Source: Saved library\nInclude:\n  Not:\n    Genre: jazz\n    Genre: rock",
+            "Source: Saved library\nInclude:\n  All:\n    All:\n      All:\n        All:\n          Genre: jazz",
+            "Source: Saved library\nInclude:\n  Genre: jazz\n  Genre: rock",
+            "Source: Saved library\nExclude:\n  In: Saved library",
+            "Source: Saved library\nLimit: Last 2147483648",
+            "Source: Saved library\n  Sort: Title",
         ] {
             assert!(parse(body).is_err(), "accepted {body:?}");
         }
-        assert!(parse(&"Source: Liked tracks\n".repeat(5)).is_err());
+        assert!(parse(&"Source: Saved library\n".repeat(5)).is_err());
         assert!(
             parse(&format!(
-                "Source: Liked tracks\nInclude:\n  Any:\n{}",
+                "Source: Saved library\nInclude:\n  Any:\n{}",
                 "    Genre: jazz\n".repeat(33)
             ))
             .is_err()

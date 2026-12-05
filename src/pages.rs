@@ -764,6 +764,9 @@ pub(crate) fn unsaved_playlist(summary: &PlaylistSummary) -> Page {
 }
 
 pub(crate) fn retained_personal_playlist(summary: &PlaylistSummary, detail: &personal::Playlist) -> Page {
+    if summary.invalid_recipe() {
+        return personal_playlist(summary, None, &[]);
+    }
     let mut page = personal_playlist(summary, detail.definition.as_ref(), &detail.rows);
     if summary.kind == PlaylistKind::Derived && (detail.stale || detail.summary != *summary) {
         if summary.evaluation_ready() {
@@ -816,6 +819,7 @@ pub fn personal_playlist(
     if !ready {
         page.playlist_evaluation_failed = summary.evaluation_state == Some(EvaluationState::Error);
         page.status = match (summary.evaluation_state, entries.is_empty()) {
+            (Some(EvaluationState::Error), _) if summary.invalid_recipe() => "This playlist’s rules are no longer valid.",
             (Some(EvaluationState::Error), false) => "This playlist couldn't update. Showing the last saved songs.",
             (Some(EvaluationState::Error), true) => "Songs aren't available for this playlist right now.",
             (_, false) => "Showing the last saved songs while this playlist updates.",

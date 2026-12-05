@@ -137,12 +137,6 @@ pub enum RuleSource {
         #[serde(skip_serializing_if = "Option::is_none")]
         take: Option<RuleTake>,
     },
-    // Kept for externally authored definitions, independent of the retired UI.
-    Likes {
-        slot_id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        take: Option<RuleTake>,
-    },
     Playlist {
         slot_id: String,
         playlist_id: String,
@@ -219,12 +213,15 @@ pub enum RuleAvailability {
     deny_unknown_fields
 )]
 pub enum RuleMembership {
-    Likes,
     Playlist { playlist_id: String },
     TrackedPlaylist { playlist_id: String },
 }
 
 impl PlaylistSummary {
+    pub(crate) fn invalid_recipe(&self) -> bool {
+        self.evaluation_error_code.as_deref() == Some("INVALID_RECIPE")
+    }
+
     pub(crate) fn evaluation_ready(&self) -> bool {
         self.count_state == CountState::Exact
             && (self.kind == PlaylistKind::Manual || self.evaluation_state == Some(EvaluationState::Ready))
@@ -245,6 +242,10 @@ impl PlaylistSummary {
             || !safe_timestamp(&self.created_at)
             || !safe_timestamp(&self.updated_at)
             || !valid_error_code(self.evaluation_error_code.as_deref())
+            || self.invalid_recipe() && (self.kind != PlaylistKind::Derived
+                || self.evaluation_state != Some(EvaluationState::Error)
+                || self.count_state != CountState::Pending || self.capabilities.play
+                || self.capabilities.copy_to_manual || self.capabilities.edit_definition)
             || match (self.count_state, self.track_count, self.available_count) {
                 (CountState::Pending, None, None) => false,
                 (CountState::Exact | CountState::Stale, Some(total), Some(available)) => {
@@ -451,7 +452,7 @@ impl RuleDefinition {
         let mut slots = HashSet::new();
         for source in &self.sources {
             let (slot, take, playlist) = match source {
-                RuleSource::AllSaved { slot_id, take } | RuleSource::Likes { slot_id, take } => {
+                RuleSource::AllSaved { slot_id, take } => {
                     (slot_id, *take, None)
                 }
                 RuleSource::Playlist {
@@ -596,7 +597,7 @@ mod tests {
         let encoded = json!({"version":1,
             "sources":[{"slotId":"s_0123456789abcdef0123456789abcdef","kind":"trackedPlaylist","playlistId":"source-a","take":{"side":"last","count":7}}],
             "include":{"op":"all","args":[{"op":"artist","artistId":"artist-a"}, {"op":"genreKnown","value":false}]},
-            "exclude":{"op":"membership","source":{"kind":"likes"}},
+            "exclude":{"op":"membership","source":{"kind":"playlist","playlistId":"manual-a"}},
             "duplicates":"unique","sort":"sourceOrder"});
         let mut rule: RuleDefinition = serde_json::from_value(encoded.clone()).unwrap();
         assert!(rule.is_valid());
@@ -611,9 +612,16 @@ mod tests {
         }
         rule.include = Some(too_deep);
         assert!(!rule.is_valid());
-        let mut misplaced = encoded;
-        misplaced["sources"][0]["kind"] = json!("likes");
+        let mut misplaced = encoded.clone();
+        misplaced["sources"][0]["kind"] = json!("allSaved");
         assert!(serde_json::from_value::<RuleDefinition>(misplaced).is_err());
+
+        let mut retired_source = encoded.clone();
+        retired_source["sources"][0] = json!({"kind":"likes","slotId":"s_0123456789abcdef0123456789abcdef"});
+        assert!(serde_json::from_value::<RuleDefinition>(retired_source).is_err());
+        let mut retired_membership = encoded;
+        retired_membership["exclude"]["source"] = json!({"kind":"likes"});
+        assert!(serde_json::from_value::<RuleDefinition>(retired_membership).is_err());
     }
 
     #[test]
