@@ -186,6 +186,14 @@ impl NativeV3 {
             && self.pending.as_ref().is_some_and(|p| {
                 matches!(&p.kind, Transition::Conditional { id } if cx.command.is_some_and(|c| c.id == *id && conditional(&c.action)))
             });
+        let advance_committed = same_scope
+            && !cx.snapshot
+            && retained
+            && self.pending.as_ref().is_some_and(|p| {
+                matches!(&p.kind, Transition::Advance { advance, .. }
+                    if advance.to_key != 0 && advance.to_key == current.key
+                        && advance.to_occurrence == current.occurrence)
+            });
         let keep_pending = same_scope
             && !cx.snapshot
             && !conditional_committed
@@ -267,9 +275,10 @@ impl NativeV3 {
         if self.confirmed.as_ref() != Some(state) {
             self.confirmed = Some(state.clone());
         }
-        if conditional_committed {
-            // Consume buffered EOF against the commit's revision in
-            // this turn. The actor may process another transport update next.
+        if conditional_committed || advance_committed {
+            // The replacement can reach EOF while awaiting its ordered echo.
+            // Consume that EOF against the committed visit and revision before
+            // publishing an observation or processing the next command.
             self.natural(cx, audio, &mut work);
         }
         self.drive(cx, audio, &mut work);
@@ -1198,6 +1207,7 @@ impl NativeV3 {
         }
         let Some(a) = &self.active else { return };
         let facts = audio.facts();
+        let uncommitted_eof = a.phase == Phase::Running && facts.ended;
         let observation = Observation {
             key: a.cursor.key,
             occurrence: a.cursor.occurrence.clone(),
@@ -1218,6 +1228,9 @@ impl NativeV3 {
                     ObservationStatus::Buffering
                 }
                 Phase::Running if facts.loading => ObservationStatus::Loading,
+                // If this report must carry an earlier transition, the next
+                // clean EOF is still buffered, not a terminal stop.
+                Phase::Running if uncommitted_eof => ObservationStatus::Buffering,
                 Phase::Running => ObservationStatus::Stopped,
             },
         };
@@ -1249,6 +1262,11 @@ impl NativeV3 {
                 // Settlements for newer commands need their own revision.
                 work.push(make(*origin_revision, Some(advance.clone()), Vec::new()));
             }
+        }
+        if uncommitted_eof && advance_now.is_none() && self.applied_conditional.is_none() {
+            // No bare observation for a run that ended before we could
+            // adjudicate its EOF. Keep receipts queued for the next turn.
+            return;
         }
         let due = self.last_sent.is_none_or(|(revision, status, sampled)| {
             (revision, status) != (cx.revision, observation.status)
@@ -2899,6 +2917,120 @@ mod tests {
             assert_eq!(target.position_ms, if at.is_some() { 0 } else { 40 });
             assert_eq!(audio.run_identity(), None);
         }
+    }
+
+    #[test]
+    fn repeat_ack_consumes_buffered_eof_before_reporting_the_revisit_stopped() {
+        for (repeat, distinct_row, enqueued) in [
+            (Repeat::One, false, true),
+            (Repeat::All, false, false),
+            (Repeat::All, true, true),
+        ] {
+            let (mut native, mut state, mut audio, mut output) = setup();
+            state.repeat = repeat;
+            if distinct_row {
+                // Repeat All wraps between two occurrences of the same recording.
+                state.queue.remove(1);
+                state.cursor.key = 3;
+            } else {
+                state.queue.truncate(1);
+            }
+            let cx = Context {
+                crossfade: true,
+                ..context()
+            };
+            native.reconcile(
+                &state,
+                Context {
+                    snapshot: true,
+                    ..cx
+                },
+                &mut audio,
+            );
+            let first_run = audio.run_identity().unwrap();
+            consume_eof(&mut output, &audio);
+            let work = native.tick(&state, cx, &mut audio);
+            let first_advance = report(&work);
+            assert_eq!(first_advance.advance.as_ref().unwrap().to_key, 1);
+            if enqueued {
+                native.report_sent(first_advance);
+            }
+            let repeated = native.cursor().unwrap().clone();
+            assert!(repeated.desired_playing);
+            assert_ne!(repeated.occurrence, state.cursor.occurrence);
+            let request = primary(&work);
+            native.complete(&state, cx, &mut audio, &request, Some(wav().into()));
+            assert_ne!(audio.run_identity(), Some(first_run));
+            consume_eof(&mut output, &audio);
+            let before_echo = native.tick(&state, cx, &mut audio);
+            if enqueued {
+                assert!(
+                    before_echo.iter().all(|w| !matches!(w, Work::Report(_))),
+                    "a buffered EOF must not advance or report a bare stop before commit"
+                );
+            } else {
+                // A failed enqueue still needs to send the first advance, not
+                // confuse the second EOF with either a stop or a new advance.
+                let retried = report(&before_echo);
+                assert_eq!(retried.advance, first_advance.advance);
+                assert_eq!(retried.observation.status, ObservationStatus::Buffering);
+                native.report_sent(retried);
+            }
+
+            state.cursor = repeated;
+            let work = native.reconcile(&state, Context { revision: 11, ..cx }, &mut audio);
+            let successor = report(&work);
+            assert_ne!(successor.observation.status, ObservationStatus::Stopped);
+            let advance = successor
+                .advance
+                .as_ref()
+                .expect("only the committed revisit may report its buffered EOF");
+            assert_eq!(successor.revision, 11);
+            assert_eq!(
+                advance.from_occurrence,
+                state.cursor.occurrence.clone().unwrap()
+            );
+            assert_eq!(advance.to_key, if distinct_row { 3 } else { 1 });
+            assert_ne!(advance.to_occurrence, state.cursor.occurrence);
+            assert!(native.cursor().unwrap().desired_playing);
+        }
+    }
+
+    #[test]
+    fn repeat_ack_preserves_a_real_decoder_failure() {
+        let (mut native, mut state, mut audio, mut output) = setup();
+        state.queue.truncate(1);
+        state.repeat = Repeat::One;
+        let cx = context();
+        native.reconcile(
+            &state,
+            Context {
+                snapshot: true,
+                ..cx
+            },
+            &mut audio,
+        );
+        consume_eof(&mut output, &audio);
+        let work = native.tick(&state, cx, &mut audio);
+        native.report_sent(report(&work));
+        let request = primary(&work);
+        let work = native.complete(
+            &state,
+            cx,
+            &mut audio,
+            &request,
+            Some(Arc::<[u8]>::from([0; 44]).into()),
+        );
+        assert!(native.failed());
+        assert_eq!(report(&work).observation.status, ObservationStatus::Failed);
+
+        state.cursor = native.cursor().unwrap().clone();
+        let work = native.reconcile(&state, Context { revision: 11, ..cx }, &mut audio);
+        let failure = report(&work);
+        assert_eq!(failure.observation.status, ObservationStatus::Failed);
+        assert!(failure.advance.is_none());
+        assert!(state.cursor.desired_playing);
+        assert_eq!(native.cursor(), Some(&state.cursor));
     }
 
     #[test]
