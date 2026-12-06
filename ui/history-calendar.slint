@@ -1,12 +1,13 @@
 import { Action, Caption, Field, Theme } from "theme.slint";
 
 export struct HistoryTopControls {
-    scope: string, period: string, year: bool, previous: bool, kind: string,
+    scope: string, period: string, year: bool, can-previous: bool, can-next: bool, kind: string,
     zone: string, can-write: bool, saving: bool, message: string, preference-status: string, total: string,
 }
 
 component Choice inherits Action {
     height: 34px;
+    label-min-inset: 14px;
     accessible-checkable: true;
     accessible-checked: self.selected;
 }
@@ -21,38 +22,46 @@ export component HistoryCalendar inherits VerticalLayout {
     changed edit-scope => { editing = false; }
     property <bool> can-edit: root.state.can-write;
     changed can-edit => { if !can-edit { editing = false; } }
-    spacing: 8px;
+    spacing: 6px;
     alignment: start;
 
     FlexboxLayout {
         flex-wrap: wrap;
-        spacing: 8px;
+        spacing: 5px;
         period-unit := HorizontalLayout {
             spacing: 4px;
-            month := Choice { text: "Month"; selected: !root.state.year; clicked => { root.command(root.state.scope, "unit", "month"); } }
-            Choice { text: "Year"; selected: root.state.year; clicked => { root.command(root.state.scope, "unit", "year"); } }
+            month := Choice {
+                text: "Month"; selected: !root.state.year;
+                keyboard-focus-changed(focused) => { if focused { root.focused(self.y, self.height); } }
+                clicked => { root.command(root.state.scope, "unit", "month"); }
+            }
+            Choice {
+                text: "Year"; selected: root.state.year;
+                keyboard-focus-changed(focused) => { if focused { root.focused(self.y, self.height); } }
+                clicked => { root.command(root.state.scope, "unit", "year"); }
+            }
         }
         period-nav := HorizontalLayout {
             spacing: 4px;
             Action {
-                text: "‹"; height: 34px; min-width: 34px; quiet: true;
+                text: "‹"; height: 34px; min-width: 26px; quiet: true;
                 accessible-label: root.state.year ? "Previous year" : "Previous month";
-                enabled: !root.state.previous;
+                enabled: root.state.can-previous;
+                keyboard-focus-changed(focused) => { if focused { root.focused(self.y, self.height); } }
                 clicked => { root.command(root.state.scope, "period", "previous"); }
             }
             Caption {
-                min-width: 138px;
-                text: root.state.period != "" ? root.state.period
-                    : root.state.year ? (root.state.previous ? "Previous year" : "Current year")
-                    : (root.state.previous ? "Previous month" : "Current month");
+                min-width: 110px;
+                text: root.state.period != "" ? root.state.period : root.state.year ? "Current year" : "Current month";
                 font-weight: 650; color: Theme.text; font-size: 13px * Theme.density;
                 horizontal-alignment: center;
             }
             Action {
-                text: "›"; height: 34px; min-width: 34px; quiet: true;
-                accessible-label: root.state.year ? "Current year" : "Current month";
-                enabled: root.state.previous;
-                clicked => { root.command(root.state.scope, "period", "current"); }
+                text: "›"; height: 34px; min-width: 26px; quiet: true;
+                accessible-label: root.state.year ? "Next year" : "Next month";
+                enabled: root.state.can-next;
+                keyboard-focus-changed(focused) => { if focused { root.focused(self.y, self.height); } }
+                clicked => { root.command(root.state.scope, "period", "next"); }
             }
         }
     }
@@ -63,19 +72,29 @@ export component HistoryCalendar inherits VerticalLayout {
         for kind in [{ key: "tracks", title: "Tracks" }, { key: "artists", title: "Artists" },
                      { key: "albums", title: "Albums" }, { key: "genres", title: "Genres" }]: Choice {
             text: kind.title; selected: root.state.kind == kind.key;
+            keyboard-focus-changed(focused) => { if focused { root.focused(self.y, self.height); } }
             clicked => { root.command(root.state.scope, "kind", kind.key); }
         }
+    }
+
+    if root.state.zone != "" || root.state.total != "": summary := HorizontalLayout {
+        spacing: 8px;
+        Caption {
+            text: root.state.total;
+            min-width: 0px; horizontal-stretch: 1;
+        }
         if root.state.zone != "": zone := Action {
-            text: root.state.zone; height: 34px; quiet: true;
+            text: root.state.zone + (root.editing ? " ▴" : " ▾");
+            height: 32px; label-min-inset: 14px; leading: true; leading-inset: 8px;
+            width: min(parent.width * 0.70, 216px);
             enabled: root.state.can-write;
-            accessible-label: "Account time zone: " + self.text;
+            accessible-label: "Account time zone: " + root.state.zone;
             accessible-description: root.editing ? "Expanded" : "Collapsed";
-            clicked => {
-                root.editing = !root.editing;
-                root.focused(self.y + parent.y, self.height);
-            }
+            clicked => { root.editing = !root.editing; }
+            keyboard-focus-changed(focused) => { if focused { root.focused(summary.y, summary.height); } }
         }
     }
+    if root.state.message != "": Caption { text: root.state.message; min-height: 26px; wrap: word-wrap; }
 
     if root.editing: form := VerticalLayout {
         spacing: 4px;
@@ -89,7 +108,7 @@ export component HistoryCalendar inherits VerticalLayout {
         query := Field {
             placeholder-text: "Find a time zone";
             field-label: "Find an account time zone";
-            init => { self.take-focus(); }
+            init => { self.take-focus(); root.focused(form.y + self.y, self.height); }
             accepted => { if form.selected != "" { form.choose(form.selected); } }
         }
         for name in form.matches: Action {

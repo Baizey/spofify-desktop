@@ -910,9 +910,11 @@ impl Api {
             };
             let mut request = self.calendar_request(session, method, PREFERENCES_PATH)?;
             if let Some((zone, revision)) = write {
-                request = request.header("X-CSRF-Token", session.csrf()?.clone()).json(
-                    &serde_json::json!({"timeZone": zone.name(), "expectedRevision": revision}),
-                );
+                request = request
+                    .header("X-CSRF-Token", session.csrf()?.clone())
+                    .json(
+                        &serde_json::json!({"timeZone": zone.name(), "expectedRevision": revision}),
+                    );
             }
             let prefs = self
                 .calendar_send::<WirePreferences>(session, request)
@@ -1729,6 +1731,11 @@ mod tests {
 
     mod auth {
         include!("api_auth_tests.rs");
+    }
+
+    mod calendar {
+        use super::*;
+        include!("api_history_calendar_tests.rs");
     }
 
     const SUMMARY: &str = r#"{"accountId":"a1","username":"listener","role":"user","csrfToken":"csrf-secret","futureField":true}"#;

@@ -17,6 +17,10 @@ use crate::{
     desk::Access,
 };
 
+#[cfg(test)]
+#[path = "history_calendar_tests.rs"]
+mod tests;
+
 pub(crate) const TOP_PATH: &str = "/api/me/history/v1/top";
 pub(crate) const PREFERENCES_PATH: &str = "/api/me/history/v1/preferences";
 const RETRIES: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
@@ -65,10 +69,12 @@ pub(crate) struct WirePreferences {
 }
 impl WirePreferences {
     pub(crate) fn project(self) -> Option<Preferences> {
-        (self.revision > 0).then_some(Preferences {
-            zone: self.time_zone.parse().ok()?,
-            revision: self.revision,
-        })
+        (1..=(1 << 53) - 1)
+            .contains(&self.revision)
+            .then_some(Preferences {
+                zone: self.time_zone.parse().ok()?,
+                revision: self.revision,
+            })
     }
 }
 
@@ -108,6 +114,8 @@ pub(crate) struct Rank {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Snapshot {
     zone: Tz,
+    start: OffsetDateTime,
+    end: OffsetDateTime,
     pub total: u64,
     pub items: Vec<Rank>,
 }
@@ -129,11 +137,8 @@ impl WireTop {
                 .ok()
                 .filter(|d| d.offset() == UtcOffset::UTC)
         };
-        if self.period != period
-            || self.kind != kind
-            || utc(&self.start_at)? >= utc(&self.end_at)?
-            || self.items.len() > 100
-        {
+        let (start, end) = (utc(&self.start_at)?, utc(&self.end_at)?);
+        if self.period != period || self.kind != kind || start >= end || self.items.len() > 100 {
             return None;
         }
         utc(&self.as_of)?;
@@ -171,6 +176,8 @@ impl WireTop {
         }
         Some(Snapshot {
             zone: self.time_zone.parse().ok()?,
+            start,
+            end,
             total: self.total_plays,
             items,
         })
@@ -202,7 +209,9 @@ pub(crate) fn zones(query: &str) -> Vec<&'static str> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Selection {
     year: bool,
-    previous: bool,
+    // A selected past bucket stays put across a clock rollover. None follows
+    // the current month or year in the account's zone.
+    past: Option<i32>,
     kind: Kind,
 }
 
@@ -243,29 +252,61 @@ fn locale() -> Locale {
 }
 
 impl Selection {
-    fn bucket(self, now: DateTime<Utc>, zone: Tz, locale: Locale) -> Option<(Key, String)> {
+    fn current(self, now: DateTime<Utc>, zone: Tz) -> i32 {
         let local = now.with_timezone(&zone);
-        let (mut year, mut month) = (local.year(), local.month());
-        if self.previous {
-            if self.year {
-                year -= 1;
-            } else if month == 1 {
-                year -= 1;
-                month = 12;
-            } else {
-                month -= 1;
-            }
+        let year = local.year().clamp(1, 9998) - 1;
+        if self.year {
+            year
+        } else {
+            year * 12 + local.month0() as i32
         }
-        if !(1..=9998).contains(&year) {
-            return None;
+    }
+
+    fn selected(self, current: i32) -> i32 {
+        self.past.unwrap_or(current).min(current)
+    }
+
+    fn step(&mut self, now: DateTime<Utc>, zone: Tz, delta: i32) {
+        let current = self.current(now, zone);
+        let target = (self.selected(current) + delta).clamp(0, current);
+        self.past = (target < current).then_some(target);
+    }
+
+    fn set_unit(&mut self, year: bool, now: DateTime<Utc>, zone: Option<Tz>) {
+        if self.year == year {
+            return;
         }
+        let anchor = self
+            .past
+            .map(|past| if year { past / 12 } else { past * 12 + 11 });
+        self.year = year;
+        self.past = anchor.filter(|past| zone.is_some_and(|zone| *past < self.current(now, zone)));
+    }
+
+    fn bucket(self, now: DateTime<Utc>, zone: Tz, locale: Locale) -> Option<(Key, String)> {
+        let selected = self.selected(self.current(now, zone));
+        let (year, month) = if self.year {
+            (selected + 1, 1)
+        } else {
+            (selected / 12 + 1, (selected % 12 + 1) as u32)
+        };
         let (period, label) = if self.year {
             (format!("{year:04}"), format!("{year:04}"))
         } else {
             let date = NaiveDate::from_ymd_opt(year, month, 1)?;
             (
                 format!("{year:04}-{month:02}"),
-                date.format_localized("%B %Y", locale).to_string(),
+                date.format_localized(
+                    match locale {
+                        Locale::ja_JP | Locale::zh_CN | Locale::zh_HK | Locale::zh_TW => {
+                            "%Y年%-m月"
+                        }
+                        Locale::ko_KR => "%Y년 %-m월",
+                        _ => "%B %Y",
+                    },
+                    locale,
+                )
+                .to_string(),
             )
         };
         Some((
@@ -300,7 +341,8 @@ pub(crate) struct View {
     pub scope: String,
     pub period: String,
     pub year: bool,
-    pub previous: bool,
+    pub can_previous: bool,
+    pub can_next: bool,
     pub kind: &'static str,
     pub zone: Option<Tz>,
     pub can_write: bool,
@@ -498,28 +540,36 @@ impl Calendar {
                 .ok()
                 .map(|(origin, id)| (a, origin, id))
         });
-        let account =
-            access.map(|(a, origin, id)| Account(a.epoch, origin.to_owned(), id.to_owned()));
-        if self.account != account {
+        let account = access.map(|(a, origin, id)| (a.epoch, origin, id));
+        if self
+            .account
+            .as_ref()
+            .map(|Account(epoch, origin, id)| (*epoch, origin.as_str(), id.as_str()))
+            != account
+        {
             let serial = self.serial.wrapping_add(1);
             *self = Self::default();
-            self.account = account;
+            self.account =
+                account.map(|(epoch, origin, id)| Account(epoch, origin.into(), id.into()));
             self.serial = serial;
         }
-        let marker = access.and_then(|(a, _, _)| a.personal.history_clear_marker(a));
-        if let Some(clear) = marker.as_ref().filter(|clear| **clear != self.clear) {
+        let stamp = access.and_then(|(a, _, _)| {
+            let mode = *a.session.network_changes().borrow();
+            let (clear, revision) = a.personal.history_calendar_stamp(a, mode)?;
+            Some((a, mode, clear, revision))
+        });
+        let marker = stamp.as_ref().map(|(_, _, clear, _)| clear);
+        if let Some(clear) = marker.filter(|clear| **clear != self.clear) {
             self.clear = clear.clone();
             if matches!(self.task, Some((Work::Top(..), _))) {
                 self.cancel();
             }
             self.invalidate();
         }
-        let permitted = access.and_then(|(a, _, _)| {
-            let mode = *a.session.network_changes().borrow();
-            let (revision, _) = a.personal.history_stamp(a, mode)?;
-            Some((a, mode, revision))
-        });
-        let wanted = permitted.filter(|_| active);
+        let wanted = stamp
+            .as_ref()
+            .and_then(|(a, mode, _, revision)| Some((*a, *mode, (*revision)?)))
+            .filter(|_| active);
         let online = wanted.is_some();
         if self
             .online
@@ -543,8 +593,8 @@ impl Calendar {
         let bucket = |prefs: Option<Preferences>| {
             prefs.and_then(|p| self.selection.bucket(now, p.zone, self.locale))
         };
-        if self.key.as_ref() != bucket(self.prefs).as_ref().map(|(key, _)| key)
-            && matches!(self.task, Some((Work::Top(..), _)))
+        if matches!(self.task, Some((Work::Top(..), _)))
+            && self.key.as_ref() != bucket(self.prefs).as_ref().map(|(key, _)| key)
         {
             self.cancel();
         }
@@ -626,7 +676,13 @@ impl Calendar {
             scope: self.serial.to_string(),
             period: bucket.map_or_else(String::new, |(_, label)| label),
             year: self.selection.year,
-            previous: self.selection.previous,
+            can_previous: self
+                .prefs
+                .is_some_and(|p| self.selection.selected(self.selection.current(now, p.zone)) > 0),
+            can_next: self.prefs.is_some_and(|p| {
+                self.selection.selected(self.selection.current(now, p.zone))
+                    < self.selection.current(now, p.zone)
+            }),
             kind: self.selection.kind.as_str(),
             zone: self.prefs.map(|p| p.zone),
             can_write: online
@@ -660,11 +716,16 @@ impl Calendar {
 
     pub(crate) fn select(&mut self, field: &str, value: &str) {
         let mut next = self.selection;
+        let now = SystemTime::now().into();
+        let zone = self.prefs.map(|p| p.zone);
         match (field, value) {
-            ("unit", "month") => next.year = false,
-            ("unit", "year") => next.year = true,
-            ("period", "previous") => next.previous = true,
-            ("period", "current") => next.previous = false,
+            ("unit", "month" | "year") => next.set_unit(value == "year", now, zone),
+            ("period", "previous" | "next") => {
+                let Some(zone) = zone else {
+                    return;
+                };
+                next.step(now, zone, if value == "previous" { -1 } else { 1 });
+            }
             ("kind", "tracks") => next.kind = Kind::Tracks,
             ("kind", "artists") => next.kind = Kind::Artists,
             ("kind", "albums") => next.kind = Kind::Albums,
@@ -678,6 +739,8 @@ impl Calendar {
             }
             self.mismatched = false;
             self.worked = None;
+            self.changed_elsewhere = false;
+            self.write_failed = false;
             self.serial = self.serial.wrapping_add(1);
             if matches!(self.task, Some((Work::Top(..), _))) {
                 self.cancel();

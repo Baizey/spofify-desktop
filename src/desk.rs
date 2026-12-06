@@ -47,6 +47,11 @@ impl Access {
         self.offline || self.session.is_offline()
     }
 
+    fn history_account(&self) -> Option<(u64, &str, &str)> {
+        let (origin, id) = self.api.bound_account(&self.session).ok()?;
+        Some((self.epoch, origin, id))
+    }
+
     fn same_browse_account(&self, next: &Self) -> bool {
         self.epoch == next.epoch
             && (Arc::ptr_eq(&self.api, &next.api)
@@ -2044,8 +2049,15 @@ impl Browser {
         self.page = Arc::default();
         self.message.clear();
         self.error = false;
+        let history_account_changed = self.access.as_ref().and_then(Access::history_account)
+            != access.as_ref().and_then(Access::history_account);
         self.access = access;
-        self.scoped_ui(|ui| {
+        self.scoped_ui(move |ui| {
+            if history_account_changed {
+                ui.set_history_top(false);
+                ui.set_history_top_rows(Default::default());
+                ui.set_history_top_controls(Default::default());
+            }
             ui.set_query("".into());
             clear_form(&ui);
         });
@@ -5389,7 +5401,8 @@ fn publish_top(b: &Browser, view: &history_calendar::View, prior: Option<&histor
         scope: view.scope.as_str().into(),
         period: view.period.as_str().into(),
         year: view.year,
-        previous: view.previous,
+        can_previous: view.can_previous,
+        can_next: view.can_next,
         kind: view.kind.into(),
         zone: view.zone.map_or("", |zone| zone.name()).into(),
         can_write: view.can_write,
@@ -5436,7 +5449,22 @@ fn publish_top(b: &Browser, view: &history_calendar::View, prior: Option<&histor
                     }
                 })
                 .collect::<Vec<_>>();
-            ui.set_history_top_rows(ModelRc::new(VecModel::from(rows)));
+            let shown = ui.get_history_top_rows();
+            // Count and metadata refreshes should not remount focused rows
+            // when the same exact identities are still in the same order.
+            if ui.get_history_top_controls().scope == controls.scope
+                && shown.row_count() == rows.len()
+                && shown
+                    .iter()
+                    .zip(&rows)
+                    .all(|(old, new)| old.occurrence_key == new.occurrence_key)
+            {
+                for (i, row) in rows.into_iter().enumerate() {
+                    shown.set_row_data(i, row);
+                }
+            } else {
+                ui.set_history_top_rows(ModelRc::new(VecModel::from(rows)));
+            }
         }
         ui.set_history_top_controls(controls);
     });
@@ -5453,6 +5481,7 @@ pub fn start(
     let (catalog_demand, mut demands) = watch::channel(None);
     let (results, mut updates) = mpsc::channel(8);
     let (top_visible, mut top_visibility) = watch::channel(false);
+    let reset_top_visibility = top_visible.clone();
     let shown = Arc::new(AtomicU64::new(0));
     let desk = Desk {
         tx,
@@ -5494,6 +5523,9 @@ pub fn start(
                     change=access.changed()=>{
                         if change.is_err(){break;}
                         let next=access.borrow_and_update().clone();
+                        if b.access.as_ref().and_then(Access::history_account) != next.as_ref().and_then(Access::history_account) {
+                            reset_top_visibility.send_replace(false);
+                        }
                         if b.access.as_ref().map(|a| a.epoch) != next.as_ref().map(|a| a.epoch) {
                             personal_updates = next.as_ref().map(|a| a.personal.changes());
                         }

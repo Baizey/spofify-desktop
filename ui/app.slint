@@ -971,12 +971,6 @@ export component AppWindow inherits Window {
                                 zones(query) => { return root.history-zones(query); }
                                 focused(y, h) => { catalog-scroll.reveal(catalog.y + self.y + y, h); }
                             }
-                            if root.history-show-top && root.history-top-controls.total != "": Caption {
-                                text: root.history-top-controls.total; height: 26px;
-                            }
-                            if root.history-show-top && root.history-top-controls.message != "": Caption {
-                                text: root.history-top-controls.message; height: 26px;
-                            }
                             if root.history-show-top && root.history-top-rows.length > 0: top-list := VerticalLayout {
                                 spacing: 2px;
                                 accessible-role: list;
@@ -986,6 +980,8 @@ export component AppWindow inherits Window {
                                 for row[i] in root.history-top-rows: BrowseLine {
                                     entry: row; index: i; page-kind: "history-top";
                                     title-opens-album: self.entry.kind == "track";
+                                    trailing-detail: true;
+                                    align-credit-fallback: true;
                                     selectable: false;
                                     paint-left: main.inset; paint-right: main.inset;
                                     compact: main.width < 435px;

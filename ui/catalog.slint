@@ -176,6 +176,7 @@ export component MediaLine inherits Rectangle {
     in property <string> title;
     in property <string> subtitle;
     in property <string> detail;
+    in property <bool> trailing-detail;
     in property <string> kind;
     in property <image> artwork;
     in property <bool> playable;
@@ -378,7 +379,8 @@ export component MediaLine inherits Rectangle {
             width: parent.width; height: parent.height;
             accessible-role: button;
             accessible-label: root.can-open ? root.open-label : "Play track: " + root.title;
-            accessible-description: root.playlist-list-row ? root.playlist-list-offline.description : root.track-state-label;
+            accessible-description: root.playlist-list-row ? root.playlist-list-offline.description
+                : root.trailing-detail ? root.detail : root.track-state-label;
             accessible-action-default => { root.take-row-focus(); root.activate-row(); }
             forward-focus: row-keys;
         }
@@ -541,11 +543,11 @@ export component MediaLine inherits Rectangle {
                     keyboard-focus-changed(owns) => { root.keyboard-focus-changed(owns, false); }
                 }
             }
-            if (root.availability-status || !root.compact || root.sequence > 0) && root.detail != "": Caption {
+            if (root.trailing-detail || root.availability-status || !root.compact || root.sequence > 0) && root.detail != "": Caption {
                 property <length> column-width: root.sequence > 0 ? (root.compact ? 42px : 64px) : 126px;
-                width: root.availability-status ? self.preferred-width : root.playlist-track-row && !root.playable
-                    ? max(self.column-width, min(180px, self.preferred-width)) : self.column-width;
-                text: root.detail; horizontal-alignment: root.availability-status || root.sequence > 0 ? right : left;
+                width: root.trailing-detail ? min(110px, self.preferred-width) : root.availability-status ? self.preferred-width
+                    : root.playlist-track-row && !root.playable ? max(self.column-width, min(180px, self.preferred-width)) : self.column-width;
+                text: root.detail; horizontal-alignment: root.trailing-detail || root.availability-status || root.sequence > 0 ? right : left;
             }
         }
         // Keep Play out of layout flow and after metadata links in Tab order.
