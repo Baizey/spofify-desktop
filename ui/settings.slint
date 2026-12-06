@@ -140,6 +140,7 @@ component SettingsNotice inherits Rectangle {
 
 export component Settings inherits Rectangle {
     in property <string> account;
+    in property <string> version;
     in property <bool> offline;
     in property <bool> manual-offline;
     in property <bool> reconnecting;
@@ -244,6 +245,19 @@ export component Settings inherits Rectangle {
                     clicked => { root.sign-out(); }
                 }
             }
+        }
+        if root.version != "": HorizontalLayout {
+            padding-left: root.inset;
+            padding-right: root.inset;
+            spacing: 8px;
+            alignment: start;
+            SettingsLabel {
+                text: "Version";
+                font-size: 13px * Theme.density;
+                accessible-role: text;
+                accessible-label: self.text;
+            }
+            SettingsValue { text: root.version; }
         }
     }
 }

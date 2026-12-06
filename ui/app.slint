@@ -230,6 +230,7 @@ export component AppWindow inherits Window {
     in property <[float]> waveform;
     in property <string> media-status;
     in property <string> account-label;
+    in property <string> build-version;
     in property <bool> manual-offline;
     in property <bool> reconnecting;
     in property <bool> connection-unavailable;
@@ -946,6 +947,7 @@ export component AppWindow inherits Window {
                             if !root.playlist-detail && root.page-busy && root.page-status == "": Caption { text: "Loading…"; }
                             if root.is-settings: Settings {
                                 account: root.account-label;
+                                version: root.build-version;
                                 offline: root.local-mode; manual-offline: root.manual-offline;
                                 reconnecting: root.reconnecting && !root.manual-offline;
                                 crossfade-enabled: root.crossfade-enabled; crossfade-status: root.crossfade-status;
