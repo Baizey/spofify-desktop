@@ -5,6 +5,7 @@ mod artwork;
 mod audio;
 mod audio_input;
 mod auth;
+mod build_version;
 mod collections;
 mod desk;
 mod engine;
@@ -92,7 +93,7 @@ fn main() -> Result<(), slint::PlatformError> {
         .nth(1)
         .is_some_and(|arg| arg == "--version")
     {
-        println!("Spofify Desktop {}", env!("CARGO_PKG_VERSION"));
+        println!("Spofify Desktop {}", build_version::VERSION);
         return Ok(());
     }
     if !cfg!(debug_assertions)
@@ -102,7 +103,7 @@ fn main() -> Result<(), slint::PlatformError> {
         eprintln!("Developer inspection is unavailable in release builds.");
         std::process::exit(2);
     }
-    let ui = AppWindow::new()?;
+    let ui = build_version::new_window()?;
     playlist_view::install(&ui);
     motion::install(&ui);
     if cfg!(debug_assertions) && std::env::var_os("SLINT_MCP_PORT").is_some() {

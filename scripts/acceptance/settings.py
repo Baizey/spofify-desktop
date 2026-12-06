@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Drive the account-free Settings example on a private native Wayland display.
 
-SLINT_EMIT_DEBUG_INFO=1 cargo build --locked --features slint/mcp --example settings_acceptance
-python3 scripts/acceptance/settings.py --shell target/debug/examples/settings_acceptance --capture-dir /path/to/new-directory
+SLINT_EMIT_DEBUG_INFO=1 cargo build --locked --features slint/mcp --bin spofify-desktop --example settings_acceptance
+version=$(target/debug/spofify-desktop --version)
+python3 scripts/acceptance/settings.py --shell target/debug/examples/settings_acceptance \
+    --expected-version "${version#Spofify Desktop }" --capture-dir /path/to/new-directory
 Requires Cage, wlr-randr, ImageMagick, and access to the owned Slint MCP localhost port.
 """
 import argparse
 from base64 import b64decode
 from contextlib import suppress
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -50,8 +53,9 @@ def contained(outer, inner):
 
 
 class View:
-    def __init__(self, window, magick):
+    def __init__(self, window, magick, expected_version):
         self.window, self.magick = window, magick
+        self.expected_version = expected_version
 
     def root(self):
         return element_type(self.window.elements(), "Settings")
@@ -165,6 +169,23 @@ class View:
             previous.append((name, boxes[name]))
         return density[0] - listening[0]
 
+    def version(self):
+        self.scroll(-1600)
+        account = self.find("Account", "Groupbox")
+        check(account, "missing Account above Version")
+        account = bounds(account)
+        account_value = bounds(self.visible("SyntheticSettingsUserWithLongUnbrokenName", "Text"))
+        label = self.visible("Version", "Text")
+        value = self.visible(re.escape(self.expected_version), "Text")
+        check(value["accessibleLabel"] == self.expected_version, "Version differs from the CLI build version")
+        x, y, r, b = bounds(label)
+        a, c, d, e = bounds(value)
+        check(abs(x - account_value[0]) <= 1 and abs(y - account[3] - 12) <= 1,
+              "Version does not follow the Account panel with the shared inset and gap")
+        check(abs(a - r - 8) <= 1 and abs(y + b - c - e) <= 2,
+              "Version label and value do not align on one line")
+        print(f"PASS read-only Version {self.expected_version}: label {(x, y, r, b)}, value {(a, c, d, e)}", flush=True)
+
     def crop_rgb(self, x, y, width, height):
         parts = self.window.mcp.call("take_screenshot", {"windowHandle": self.window.handle})["content"]
         png = b64decode(next(p["data"] for p in parts if p["type"] == "image"), validate=True)
@@ -218,11 +239,15 @@ def layouts(view):
         view.window.pixels(name, size[0])
         if size == MINIMUM:
             check(not view.fully_visible("Sign out"), "expected Sign out below the fold")
+            check(not view.fully_visible("Version", "Text"), "expected Version below the fold")
         measured = view.geometry(compact=size == MINIMUM)
         if size == TYPICAL:
             gap = measured
         elif size == WIDE:
             check(measured > gap + 30, "wider window did not give Settings more room")
+        view.version()
+        if size == MINIMUM:
+            view.window.pixels("11-minimum-version", size[0])
     print("PASS Settings hierarchy and adaptive geometry at all widths", flush=True)
 
 
@@ -257,13 +282,15 @@ def keyboard(view):
     # Inspect every control at Large only after keyboard evidence: wheel
     # scanning before the next Tab could scroll focus completely out of view.
     view.geometry(compact=True)
+    view.version()
+    window.pixels("12-minimum-large-version", MINIMUM[0])
     print("PASS forward/backward Tab, offscreen reveal, visible focus, and density reflow", flush=True)
 
 
 def wheel(view):
-    # Geometry scanning returned to the top and clipped Large. Slint can
-    # clear clipped focus before dispatching a key, so re-establish it by
-    # clicking the already-selected density before tabbing to Sign out.
+    # Begin at the top and re-establish focus on the already-selected
+    # density before tabbing to Sign out.
+    view.scroll(1600)
     top = bounds(view.root())[1]
     view.click("Large")
     check(view.focused("Large"), "could not establish visible Large focus before wheel test")
@@ -271,10 +298,10 @@ def wheel(view):
     before = bounds(view.root())[1]
     view.scroll(1600)
     after = bounds(view.root())[1]
-    check(before < after and abs(after - top) <= 1 and view.fully_visible("Work offline") and
-          not view.fully_visible("Sign out"),
-          f"large wheel did not reach Listening from focused Sign out (Settings y: {before:g} → {after:g})")
     view.window.pixels("06-minimum-wheel-top", MINIMUM[0])
+    check(before < after and abs(after - top) <= 1 and view.find("Listening", "Groupbox") and
+          not view.fully_visible("Sign out"),
+          f"large wheel did not reach Listening from focused Sign out (Settings y: {before:g} → {after:g}, top {top:g})")
     print(f"PASS compact Large wheel +1600 from focused Sign out (Settings y: {before:g} → {after:g})", flush=True)
 
 
@@ -294,9 +321,10 @@ def controls(view):
     view.state("Compact")
     view.state("Crossfade", checked=True)
     view.click("Manage downloads")
-    window.section("Saved offline")
+    window.section("Downloads")
     window.click("Settings")
     window.section("Settings")
+    view.version()
     view.click("Work offline")
     view.locate("Offline", "Text")
     view.scroll(1600)
@@ -344,6 +372,7 @@ def errors(view):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--shell", type=Path, required=True, help="trusted built settings_acceptance example, not the product app")
+    parser.add_argument("--expected-version", required=True, help="build version reported by the product binary's --version")
     parser.add_argument("--capture-dir", type=Path, required=True, help="new directory for PNG evidence")
     parser.add_argument("--scratch-dir", type=Path, help="existing base for disposable Wayland/profile state")
     args = parser.parse_args()
@@ -364,7 +393,7 @@ def main():
                 if scenario != "default":
                     env[f"SETTINGS_FIXTURE_{scenario.upper()}"] = "1"
                 with desktop(binary, root, env, output, multisize=True) as window:
-                    view = View(window, magick)
+                    view = View(window, magick, args.expected_version)
                     window.section("Settings")
                     if scenario == "errors":
                         with verify(failures, "error state"):
