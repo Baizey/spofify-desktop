@@ -80,6 +80,12 @@ impl ApiError {
     pub(crate) fn can_retry_account_upgrade(self) -> bool {
         self.can_retry_restore() || self == STALE_DENIAL
     }
+
+    pub(crate) fn can_retry_offline_read(self) -> bool {
+        // Authenticated GET already retries 429 at request scope. A returned
+        // 429 can mean Retry-After exceeded its budget; don't start it again.
+        !self.expired && self.can_retry_restore()
+    }
 }
 
 const INVALID_ORIGIN: ApiError =
@@ -233,6 +239,11 @@ impl Session {
         let offline = self.is_offline();
         let lifetime = self.lifetime();
         lifetime.revocation.is_none() && (offline || !lifetime.deadline.elapsed())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_expire_without_revoking(&self) {
+        self.lifetime().deadline.instant = Instant::now();
     }
 
     /// A current HTTP 401, not local expiry or an explicit local logout.
@@ -437,10 +448,40 @@ pub struct Item {
     pub disc_number: u32,
 }
 
+#[derive(Clone, Copy)]
+enum AudioRequest {
+    Listening,
+    Offline,
+}
+
+impl AudioRequest {
+    fn header_budget(self) -> Duration {
+        match self {
+            Self::Listening => REQUEST_TIMEOUT,
+            Self::Offline => OFFLINE_PREP_TIMEOUT,
+        }
+    }
+
+    fn timeout_error(self) -> ApiError {
+        match self {
+            Self::Listening => NETWORK,
+            Self::Offline => api_auth::TRANSIENT_NETWORK,
+        }
+    }
+
+    fn transport_error(self) -> fn(reqwest::Error) -> ApiError {
+        match self {
+            Self::Listening => network_error,
+            Self::Offline => api_auth::auth_probe_transport,
+        }
+    }
+}
+
 /// One full response from a single opened server representation. The length
 /// is an integrity check, never a buffer size. Never resume this body by range.
 pub(crate) struct AudioBody {
     response: Response,
+    kind: AudioRequest,
     session: Session,
     changes: watch::Receiver<u64>,
     generation: u64,
@@ -462,6 +503,7 @@ impl AudioBody {
         let generation = *changes.borrow_and_update();
         Self {
             response,
+            kind: AudioRequest::Offline,
             session: session.clone(),
             changes,
             generation,
@@ -488,7 +530,7 @@ impl AudioBody {
             biased;
             _ = self.changes.changed() => return Err(OFFLINE),
             chunk = tokio::time::timeout(BODY_STALL, self.response.chunk()) => {
-                chunk.map_err(|_| NETWORK)?.map_err(network_error)?
+                chunk.map_err(|_| self.kind.timeout_error())?.map_err(self.kind.transport_error())?
             },
         };
         self.live()?;
@@ -603,6 +645,7 @@ impl Api {
                     false,
                     false,
                     api_auth::auth_probe_transport,
+                    None,
                 )
                 .await?;
             if response.status() != 200 {
@@ -643,6 +686,7 @@ impl Api {
                     false,
                     true,
                     api_auth::auth_probe_transport,
+                    None,
                 )
                 .await?;
             if response.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS {
@@ -671,7 +715,7 @@ impl Api {
                     session,
                     url,
                     "audio/*, application/octet-stream",
-                    REQUEST_TIMEOUT,
+                    AudioRequest::Listening,
                 )
                 .await?;
             let media = content_type(&body.response)?;
@@ -690,15 +734,13 @@ impl Api {
         session: &Session,
         url: Url,
         accept: &str,
-        header_budget: Duration,
+        kind: AudioRequest,
     ) -> Result<AudioBody, ApiError> {
         let fence = NetworkFence::new(session)?;
         let (changes, generation) = (fence.changes.clone(), fence.generation);
         fence
             .run(async {
-                let response = self
-                    .send_audio_headers(session, url, accept, header_budget)
-                    .await?;
+                let response = self.send_audio_headers(session, url, accept, kind).await?;
                 let headers = response.headers();
                 if response.status() != 200
                     || headers.contains_key(header::CONTENT_ENCODING)
@@ -713,6 +755,7 @@ impl Api {
                     .ok_or(INVALID_RESPONSE)?;
                 Ok(AudioBody {
                     response,
+                    kind,
                     session: session.clone(),
                     changes,
                     generation,
@@ -728,7 +771,7 @@ impl Api {
         session: &Session,
         url: Url,
         accept: &str,
-        budget: Duration,
+        kind: AudioRequest,
     ) -> Result<Response, ApiError> {
         let request = self
             .request_via(
@@ -738,9 +781,20 @@ impl Api {
                 accept,
             )?
             .header(header::COOKIE, session.cookie()?.clone());
-        tokio::time::timeout(budget, self.send(request, Some(session), false))
-            .await
-            .map_err(|_| NETWORK)?
+        let deadline = tokio::time::Instant::now() + kind.header_budget();
+        tokio::time::timeout_at(
+            deadline,
+            self.send_inner(
+                request,
+                Some(session),
+                false,
+                false,
+                kind.transport_error(),
+                matches!(kind, AudioRequest::Offline).then_some(deadline),
+            ),
+        )
+        .await
+        .map_err(|_| kind.timeout_error())?
     }
 
     /// Account identity for local data, not permission to send credentials. The
@@ -823,7 +877,7 @@ impl Api {
             network_error
         };
         let response = self
-            .send_inner(request, Some(session), false, false, transport_error)
+            .send_inner(request, Some(session), false, false, transport_error, None)
             .await?;
         if response.status() != 200 {
             return Err(INVALID_RESPONSE);
@@ -856,14 +910,14 @@ impl Api {
         self.with_authenticated_network(session, async {
             let url = self.offline_track_url(track_id, "media")?;
             let response = self
-                .send_audio_headers(session, url, "application/json", OFFLINE_PREP_TIMEOUT)
+                .send_audio_headers(session, url, "application/json", AudioRequest::Offline)
                 .await?;
             tokio::time::timeout(
                 BODY_STALL,
                 self.offline_json_body(session, response, OFFLINE_MEDIA_BODY),
             )
             .await
-            .map_err(|_| NETWORK)?
+            .map_err(|_| api_auth::TRANSIENT_NETWORK)?
         })
         .await
     }
@@ -926,7 +980,7 @@ impl Api {
             let mut url = self.offline_track_url(id, "audio")?;
             url.query_pairs_mut().append_pair("version", version);
             let body = self
-                .open_audio(session, url, content_type, OFFLINE_PREP_TIMEOUT)
+                .open_audio(session, url, content_type, AudioRequest::Offline)
                 .await?;
             let headers = body.response.headers();
             let etag = format!("\"{version}\"");
@@ -960,7 +1014,16 @@ impl Api {
         let request = self
             .request_with_method(reqwest::Method::GET, url)?
             .header(header::COOKIE, session.cookie()?.clone());
-        let response = self.send(request, Some(session), false).await?;
+        let response = self
+            .send_inner(
+                request,
+                Some(session),
+                false,
+                false,
+                api_auth::auth_probe_transport,
+                None,
+            )
+            .await?;
         self.offline_json_body(session, response, bound).await
     }
 
@@ -974,7 +1037,13 @@ impl Api {
             return Err(INVALID_RESPONSE);
         }
         let bytes = self
-            .resource_bytes(session, response, bound, INVALID_RESPONSE, network_error)
+            .resource_bytes(
+                session,
+                response,
+                bound,
+                INVALID_RESPONSE,
+                api_auth::auth_probe_transport,
+            )
             .await?;
         if bytes.is_empty() {
             return Err(INVALID_RESPONSE);
@@ -1149,7 +1218,7 @@ impl Api {
         session: Option<&Session>,
         login: bool,
     ) -> Result<Response, ApiError> {
-        self.send_inner(request, session, login, false, network_error)
+        self.send_inner(request, session, login, false, network_error, None)
             .await
     }
 
@@ -1160,6 +1229,7 @@ impl Api {
         login: bool,
         upgrading: bool,
         transport_error: fn(reqwest::Error) -> ApiError,
+        offline_header_deadline: Option<tokio::time::Instant>,
     ) -> Result<Response, ApiError> {
         let (client, request) = request.build_split();
         let mut request = request.map_err(transport_error)?;
@@ -1194,12 +1264,18 @@ impl Api {
                 && let Some(delay) =
                     crate::api_transport::busy_retry_delay(response.headers(), attempt, remaining)
             {
+                // An offline header deadline must not cut the 429 sleep and
+                // turn it into a transient timeout the pin worker can retry.
+                let wake = tokio::time::Instant::now() + delay;
+                if offline_header_deadline.is_some_and(|deadline| wake > deadline) {
+                    return Err(Self::response_error(status.as_u16(), login));
+                }
                 // Do not drain an untrusted error body, or hold the response across the wait.
                 drop(response);
                 tokio::select! {
                     biased;
                     _ = fence.changes.changed() => return Err(OFFLINE),
-                    _ = tokio::time::sleep(delay) => (),
+                    _ = tokio::time::sleep_until(wake) => (),
                 }
                 request = next;
                 remaining -= delay;
@@ -1976,6 +2052,50 @@ mod tests {
             assert_eq!(error.is_retryable_lyric_transport_failure(), retryable);
         }
         assert_eq!(wire.recorded().len(), 3); // The API itself never replays.
+    }
+
+    #[tokio::test]
+    async fn offline_metadata_classifies_transport_for_the_outer_pin_budget() {
+        let wire = Wire::new(vec![Vec::new(), b"not an HTTP status\r\n\r\n".to_vec()]);
+        let api = wire.api();
+        let session = api.test_session();
+        for retryable in [true, false] {
+            let error = failure(api.offline_manifest(&session, "track").await);
+            assert_eq!(error.can_retry_offline_read(), retryable);
+        }
+        assert_eq!(wire.recorded().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn offline_header_budget_does_not_cut_a_longer_retry_after() {
+        let wire = Wire::new(vec![reply(429, &[("Retry-After", "3")], "busy")]);
+        let api = wire.api();
+        let session = api.test_session();
+        let request = api
+            .request_with_method(
+                reqwest::Method::GET,
+                api.offline_track_url("track", "media").unwrap(),
+            )
+            .unwrap()
+            .header(header::COOKIE, session.cookie().unwrap().clone());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let result = tokio::time::timeout_at(
+            deadline,
+            api.send_inner(
+                request,
+                Some(&session),
+                false,
+                false,
+                api_auth::auth_probe_transport,
+                Some(deadline),
+            ),
+        )
+        .await
+        .expect("deadline must not interrupt a 429 cooldown");
+        let error = failure(result);
+        assert_eq!(error.status, 429);
+        assert!(!error.can_retry_offline_read());
+        assert_eq!(wire.recorded().len(), 1);
     }
 
     #[tokio::test]

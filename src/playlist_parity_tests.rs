@@ -1,0 +1,510 @@
+//! Opt-in acceptance with the Go offline fixture's real HTTP/account router.
+use std::{collections::HashSet, sync::Arc, time::Duration};
+
+use serde::Deserialize;
+use serde_json::Value;
+use tokio::{sync::watch, time::timeout};
+
+use crate::{
+    api::{Api, Origin, library::PlaylistKind},
+    collections,
+    desk::Access,
+    engine::Command,
+    pages::{self, Route},
+    personal::{Part, PersonalCommand, PersonalUpdate},
+    personal_bridge::PersonalHub,
+    player, playlist_browser,
+    playlist_pin_store::{Record, Store, Target},
+    playlist_pins::{self, Phase},
+    saved,
+    socket::{self, EventKind, Socket},
+};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Account {
+    username: String,
+    password: String,
+    user_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Ready {
+    origin: String,
+    #[serde(flatten)]
+    account: Account,
+    other_account: Account,
+    other_playlist_id: String,
+    targets: Vec<SeedTarget>,
+    track_ids: Vec<String>,
+    duplicate_track_id: String,
+    metadata_only_track_id: String,
+    missing_file_track_id: String,
+    media: SeedMedia,
+    parity: Parity,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SeedTarget {
+    id: String,
+    playlist_kind: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SeedMedia {
+    track_id: String,
+    media_version: String,
+    content_type: String,
+    byte_length: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Parity {
+    complete_playlist_id: String,
+    complete_track_ids: Vec<String>,
+    display_only_track_id: String,
+    display_only_artist_name: String,
+}
+
+async fn login(origin: &str, account: &Account, hub: &PersonalHub) -> Access {
+    let api = Arc::new(Api::new(Origin::parse(origin).unwrap()).unwrap());
+    let session = api
+        .login(&account.username, &account.password)
+        .await
+        .unwrap();
+    assert_eq!(
+        api.authenticated_account(&session).unwrap().1,
+        account.user_id
+    );
+    Access {
+        api,
+        session,
+        epoch: 1,
+        offline: false,
+        personal: hub.access(),
+    }
+}
+
+async fn event(peer: &mut Socket) -> socket::Event {
+    loop {
+        let event = timeout(Duration::from_secs(8), peer.events.recv())
+            .await
+            .expect("Go account socket event timed out")
+            .expect("Go account socket closed");
+        if let EventKind::ClaimRequested(reply) = event.kind {
+            reply
+                .send(socket::Claim::default())
+                .expect("claim receiver");
+        } else {
+            return event;
+        }
+    }
+}
+
+async fn personal_event(peer: &mut Socket) -> (socket::Generation, Option<u64>, PersonalUpdate) {
+    loop {
+        let event = event(peer).await;
+        if let EventKind::Personal(update) = event.kind {
+            return (
+                event.generation,
+                event.personal_stamp,
+                serde_json::from_value(update).unwrap(),
+            );
+        }
+    }
+}
+
+async fn connect(
+    access: &Access,
+    hub: &PersonalHub,
+) -> (Socket, socket::Generation, socket::Snapshot) {
+    let mut peer = socket::spawn(
+        access.api.clone(),
+        access.session.clone(),
+        socket::DeviceIdentity {
+            device_id: "desktop-parity-synthetic".into(),
+            name: "Desktop parity".into(),
+            can_play: true,
+        },
+    )
+    .expect("spawn production account socket");
+    let event = event(&mut peer).await;
+    let EventKind::Snapshot(snapshot) = event.kind else {
+        panic!("expected opening playback snapshot")
+    };
+    let generation = event.generation;
+    hub.begin(access.epoch, generation);
+    let (observed, stamp, update) = personal_event(&mut peer).await;
+    assert_eq!(observed, generation);
+    assert!(matches!(update, PersonalUpdate::Snapshot(_)));
+    hub.receive_stamped(access.epoch, generation, update, stamp)
+        .unwrap();
+    peer.mark_personal_applied(stamp.unwrap());
+    (peer, generation, snapshot)
+}
+
+async fn playlist_part(peer: &mut Socket, generation: socket::Generation, id: &str) -> Part {
+    peer.personal(
+        generation,
+        &PersonalCommand::SyncPlaylist {
+            playlist_id: id.into(),
+            known: None,
+            offset: 0,
+            local_request: Arc::new(()),
+        },
+    )
+    .unwrap();
+    loop {
+        let (_, _, update) = personal_event(peer).await;
+        if let PersonalUpdate::Part(part) = update {
+            assert_eq!(part.summary.id, id);
+            assert_eq!(part.offset, 0);
+            assert!(!part.more);
+            return part;
+        }
+    }
+}
+
+async fn manifest_status(access: &Access, id: &str) -> u16 {
+    access
+        .api
+        .offline_collection_manifest(&access.session, "playlists", id, None)
+        .await
+        .unwrap_err()
+        .status
+}
+
+async fn manifest_page(access: &Access, id: &str, cursor: Option<&str>) -> Value {
+    let body = access
+        .api
+        .offline_collection_manifest(&access.session, "playlists", id, cursor)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+fn record(access: &Access, key: &str) -> Record {
+    Store::open_default(access)
+        .unwrap()
+        .get(access, key)
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires scripts/acceptance/playlist_parity.py and a real Go --parity fixture"]
+async fn real_go_playlist_parity() {
+    let ready: Ready =
+        serde_json::from_str(&std::env::var("SPOFIFY_PLAYLIST_PARITY_FIXTURE").unwrap()).unwrap();
+    assert!(
+        ready
+            .origin
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|p| p.parse::<u16>().ok())
+            .is_some_and(|p| p != 0)
+    );
+    let private = std::env::current_dir().unwrap();
+    assert_eq!(
+        std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap()),
+        private.join("data")
+    );
+    let hub = PersonalHub::default();
+    let access = login(&ready.origin, &ready.account, &hub).await;
+    let epoch = Arc::new(access.epoch.into());
+    hub.bind_cache(Some(&access), &epoch);
+    let other = login(&ready.origin, &ready.other_account, &PersonalHub::default()).await;
+    let pid = &ready.parity.complete_playlist_id;
+    let ids = &ready.parity.complete_track_ids;
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids[0], ids[1]);
+    assert_eq!(ids[2], ready.parity.display_only_track_id);
+    assert_ne!(ids[0], ids[2]);
+    let first = manifest_page(&access, pid, None).await;
+    let artists = first["items"][2]["track"]["artists"].as_array().unwrap();
+    assert!(
+        artists
+            .iter()
+            .any(|a| a["id"] == "" && a["name"] == ready.parity.display_only_artist_name)
+    );
+
+    assert_eq!(
+        manifest_status(&access, &ready.other_playlist_id).await,
+        404
+    );
+    assert_eq!(manifest_status(&other, pid).await, 404);
+    let mut expected = vec![ready.duplicate_track_id.clone(); 2];
+    expected.extend(
+        ready
+            .track_ids
+            .iter()
+            .filter(|id| **id != ready.metadata_only_track_id)
+            .cloned(),
+    );
+    let mut old_cursor = None;
+    for seed in ready.targets.iter().filter(|t| t.playlist_kind.is_some()) {
+        let (mut cursor, mut fence) = (None, None);
+        let (mut track_ids, mut occurrences) = (Vec::new(), HashSet::new());
+        loop {
+            let page = manifest_page(&access, &seed.id, cursor.as_deref()).await;
+            assert_eq!(page["total"], expected.len());
+            assert_eq!(page["recordedAudioTotal"], expected.len());
+            assert_eq!(
+                page["fence"],
+                *fence.get_or_insert_with(|| page["fence"].clone())
+            );
+            for row in page["items"].as_array().unwrap() {
+                assert_eq!(row["position"], track_ids.len());
+                assert!(occurrences.insert(row["occurrenceId"].as_str().unwrap().to_owned()));
+                track_ids.push(row["track"]["id"].as_str().unwrap().to_owned());
+            }
+            cursor = page["nextCursor"].as_str().map(str::to_owned);
+            if track_ids.len() == 20 && seed.playlist_kind.as_deref() == Some("manual") {
+                old_cursor = Some((seed.id.clone(), cursor.clone().unwrap()));
+            }
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(track_ids, expected);
+        assert!(track_ids.contains(&ready.missing_file_track_id));
+    }
+    let missing = access
+        .api
+        .offline_manifest(&access.session, &ready.missing_file_track_id)
+        .await
+        .unwrap_err();
+    assert_eq!(missing.status, 404);
+    let media = &ready.media;
+    let descriptor = access
+        .api
+        .offline_manifest(&access.session, &media.track_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&descriptor).unwrap()["mediaVersion"],
+        media.media_version
+    );
+    let stale_version = format!("sha256:{}", "0".repeat(64));
+    let err = access
+        .api
+        .offline_audio(
+            &access.session,
+            &media.track_id,
+            &stale_version,
+            &media.content_type,
+            media.byte_length,
+        )
+        .await
+        .err()
+        .expect("Go accepted stale version");
+    assert_eq!(err.status, 409);
+
+    let (mut peer, generation, snapshot) = connect(&access, &hub).await;
+    let part = playlist_part(&mut peer, generation, pid).await;
+    let online = pages::personal_playlist(&part.summary, part.definition.as_ref(), &part.rows);
+    assert!(online.rows[2].music.credits.iter().any(|credit| {
+        credit.name == ready.parity.display_only_artist_name && credit.target.is_none()
+    }));
+    let second_entry = part.rows[1].id.clone();
+    assert_ne!(second_entry, part.rows[0].id);
+    assert_eq!(
+        &online
+            .rows
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<Vec<_>>(),
+        ids
+    );
+    let selection = online.rows[1].playback.clone().unwrap().into();
+    let action = player::Action::Play {
+        selection,
+        shuffle: false,
+    }
+    .wire()
+    .unwrap();
+    peer.command(
+        generation,
+        socket::CommandBasis {
+            session_id: snapshot.session_id,
+            generation: snapshot.owner.generation,
+            revision: snapshot.revision,
+            occurrence: snapshot.player.cursor.occurrence,
+            key: (snapshot.player.cursor.key != 0).then_some(snapshot.player.cursor.key),
+            successor_key: None,
+        },
+        action,
+    )
+    .unwrap();
+    loop {
+        match event(&mut peer).await.kind {
+            EventKind::State(state)
+                if state.delta.queue.is_some() && state.delta.cursor.is_some() =>
+            {
+                let selected = state.delta.cursor.unwrap().key;
+                let rows = state.delta.queue.unwrap().rows;
+                let track = rows.iter().find(|r| r.key == selected).unwrap();
+                assert_eq!(track.entry_id.as_deref(), Some(second_entry.as_str()));
+                break;
+            }
+            EventKind::Result(result)
+                if matches!(
+                    result.status,
+                    socket::ResultStatus::Stale
+                        | socket::ResultStatus::Failed
+                        | socket::ResultStatus::Unavailable
+                ) =>
+            {
+                panic!("Go rejected the second occurrence: {:?}", result.status)
+            }
+            _ => (),
+        }
+    }
+
+    let (access_out, access_in) = watch::channel(Some(access.clone()));
+    let (controller, mut view) = playlist_pins::start(access_in, epoch.clone());
+    let key = collections::playlist_key(&access, pid).unwrap();
+    controller
+        .set(
+            &access,
+            Target {
+                id: pid.clone(),
+                title: online.title,
+                kind: PlaylistKind::Manual,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    timeout(
+        Duration::from_secs(15),
+        view.wait_for(|v| {
+            v.records
+                .get(&key)
+                .is_some_and(|status| status.phase == Phase::Saved)
+        }),
+    )
+    .await
+    .expect("initial pin timed out")
+    .unwrap();
+    let original = record(&access, &key);
+    let committed = original.committed.as_ref().unwrap();
+    assert_eq!(&committed.tracks, ids);
+    let source = committed.provenance.as_ref().unwrap();
+    assert_eq!(source.revision, part.summary.revision);
+    assert_eq!(source.occurrence_ids[1], second_entry);
+
+    peer.personal(
+        generation,
+        &PersonalCommand::AddEntry {
+            playlist_id: pid.clone(),
+            track_id: ready.missing_file_track_id.clone(),
+        },
+    )
+    .unwrap();
+    loop {
+        let (_, _, update) = personal_event(&mut peer).await;
+        if matches!(update, PersonalUpdate::Change(change) if change.entries.as_ref().and_then(|e| e.added.as_ref())
+            .is_some_and(|added| added.track.id == ready.missing_file_track_id))
+        {
+            break;
+        }
+    }
+    let (large, cursor) = old_cursor.unwrap();
+    let stale = access
+        .api
+        .offline_collection_manifest(&access.session, "playlists", &large, Some(&cursor))
+        .await
+        .expect_err("account mutation did not fence the old continuation");
+    assert_eq!(stale.status, 409);
+    assert_eq!(manifest_page(&access, pid, None).await["total"], 4);
+    hub.disconnect(access.epoch, generation);
+    drop(peer);
+    let (_peer, _, _) = connect(&access, &hub).await;
+    timeout(
+        Duration::from_secs(15),
+        view.wait_for(|v| {
+            v.records
+                .get(&key)
+                .is_some_and(|status| status.phase == Phase::Retry && status.has_committed)
+        }),
+    )
+    .await
+    .expect("missing-file refresh did not fail")
+    .unwrap();
+    assert_eq!(record(&access, &key).committed, original.committed);
+
+    access.session.set_offline(true);
+    let offline = Access {
+        offline: true,
+        ..access.clone()
+    };
+    hub.bind_cache(Some(&offline), &epoch);
+    access_out.send_replace(Some(offline.clone()));
+    assert_eq!(
+        access
+            .api
+            .offline_collection_manifest(&access.session, "playlists", pid, None)
+            .await
+            .unwrap_err()
+            .status,
+        0
+    );
+    let route = Route::SavedCollection(key.clone());
+    let page = playlist_browser::detail(&offline, &key).await.unwrap();
+    assert!(
+        page.rows[2]
+            .subtitle
+            .contains(&ready.parity.display_only_artist_name)
+    );
+    assert!(
+        page.rows[2]
+            .music
+            .credits
+            .iter()
+            .all(|credit| credit.target.is_none())
+    );
+    let Command::PlaySaved {
+        queue,
+        index,
+        input,
+        ..
+    } = saved::play(&offline, &route, &page, Some(1), false)
+        .await
+        .unwrap()
+    else {
+        panic!("expected locally verified playback admission")
+    };
+    assert_eq!(index, 1);
+    assert_eq!(&queue.iter().map(|t| t.id.clone()).collect::<Vec<_>>(), ids);
+    assert_eq!(input.item.id, ids[1]);
+    assert_eq!(
+        queue[index].source.as_ref().unwrap().entry_id.as_deref(),
+        Some(second_entry.as_str())
+    );
+    assert!(
+        Store::open_default(&other)
+            .unwrap()
+            .get(&other, &key)
+            .unwrap()
+            .is_none()
+    );
+    let foreign_audio = crate::offline::OfflineStore::open_default()
+        .unwrap()
+        .list(&other.api, &other.session)
+        .unwrap();
+    assert!(foreign_audio.is_empty());
+    // Manual offline prevents the HTTP logout but still revokes local authority.
+    assert_eq!(
+        access.api.logout(&access.session).await.unwrap_err().status,
+        0
+    );
+    assert!(
+        saved::play(&offline, &route, &page, Some(1), false)
+            .await
+            .is_err()
+    );
+}
