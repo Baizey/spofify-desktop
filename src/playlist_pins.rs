@@ -27,6 +27,7 @@ use crate::{
 };
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
+const MAX_PIN_ATTEMPTS: u8 = 3;
 const STALE: ApiError = error("The account or connection changed. Try again.");
 const OFFLINE: ApiError = error("Saving this playlist requires a connection.");
 const DETAIL_CHANGED: ApiError = error("This playlist is still updating.");
@@ -143,13 +144,10 @@ impl Status {
     }
 }
 
-// A durable save stays pending under first-party backpressure. Its existing
-// reconciliation schedule can try again without putting a rate error in the UI.
-fn retry_feedback(error: ApiError) -> (Phase, Option<&'static str>) {
-    if error.status == 429 {
-        return (Phase::Pending, None);
-    }
-    let hint = (!error.expired && !matches!(error.status, 401 | 403)).then_some(error.message);
+fn retry_feedback(error: ApiError, retrying: bool) -> (Phase, Option<&'static str>) {
+    let hint = (!error.expired && !matches!(error.status, 401 | 403))
+        .then_some(error.message)
+        .or((!retrying).then_some("Download interrupted"));
     (Phase::Retry, hint)
 }
 
@@ -403,12 +401,24 @@ struct Entry {
     status: Status,
     intent: Arc<Record>,
     backoff: Backoff,
+    stopped: bool,
     turn: u64,
 }
 
 impl Entry {
     fn scheduled(&self) -> bool {
-        self.status.wanted && self.status.phase != Phase::Saved
+        self.status.wanted && !self.stopped && self.status.phase != Phase::Saved
+    }
+
+    fn failed(&mut self, now: Instant, error: ApiError) {
+        let retrying =
+            collections::can_retry_pin(error) && self.backoff.failures < MAX_PIN_ATTEMPTS - 1;
+        if retrying {
+            self.backoff.fail(now);
+        } else {
+            self.stopped = true;
+        }
+        (self.status.phase, self.status.hint) = retry_feedback(error, retrying);
     }
 }
 
@@ -440,15 +450,18 @@ impl Rows {
             .min()
     }
 
-    fn reset_retries(&mut self, active: Option<&str>, refresh_saved: bool) {
-        for (key, entry) in &mut self.entries {
-            if active == Some(key) {
-                continue;
-            }
-            entry.backoff = Backoff::default();
-            if entry.scheduled() || (refresh_saved && entry.status.wanted) {
+    fn interrupt(&mut self) {
+        for entry in self.entries.values_mut() {
+            if matches!(entry.status.phase, Phase::Downloading { .. }) {
                 entry.status.phase = Phase::Pending;
-                entry.status.hint = None;
+            }
+        }
+    }
+
+    fn refresh_saved(&mut self) {
+        for entry in self.entries.values_mut() {
+            if entry.status.wanted && entry.status.phase == Phase::Saved {
+                entry.status.phase = Phase::Pending;
             }
         }
     }
@@ -498,6 +511,7 @@ impl Rows {
                 status,
                 intent: Arc::new(intent),
                 backoff: Backoff::default(),
+                stopped: false,
                 turn: 0,
             },
         );
@@ -722,7 +736,7 @@ async fn run(
         if !same.is_some_and(|(a, b)| a.same(b)) && (scope.is_some() || next.is_some()) {
             attempt = None;
             if same.is_some_and(|(a, b)| a.same_account(b)) {
-                rows.reset_retries(None, false);
+                rows.interrupt();
                 refresh_on_ready = next.as_ref().is_some_and(|s| !s.offline());
             } else {
                 rows = Rows::default();
@@ -800,11 +814,14 @@ async fn run(
         match event {
             Event::Access | Event::Wake => {}
             Event::Reconnect(generation) => {
-                // Wake pending HTTP work on the first ready snapshot too,
-                // but refresh saved pins only after a clean reconnect.
+                // Refresh successful saved pins on reconnect. An unrelated
+                // socket reconnect cannot reset an HTTP retry budget or bypass
+                // a server cooldown, including for pins with retained membership.
                 let refresh = std::mem::take(&mut refresh_on_ready) || connection.is_some();
                 connection = Some(generation);
-                rows.reset_retries(attempt.as_ref().map(|work| work.job.key.as_str()), refresh);
+                if refresh {
+                    rows.refresh_saved();
+                }
                 load_backoff = Backoff::default();
             }
             Event::Command(None) => receive = false,
@@ -938,8 +955,7 @@ async fn run(
                             load = true;
                         }
                         AttemptResult::Retry { error, reload } => {
-                            (entry.status.phase, entry.status.hint) = retry_feedback(error);
-                            entry.backoff.fail(now);
+                            entry.failed(now, error);
                             load |= reload;
                         }
                     }
@@ -993,32 +1009,74 @@ mod tests {
     }
 
     #[test]
-    fn busy_pins_are_pending_without_an_error_hint() {
+    fn exhausted_http_backpressure_does_not_restart_the_whole_pin() {
+        let mut rows = Rows::default();
+        rows.put(pending_record("a").into());
+        let now = Instant::now();
         let busy = ApiError {
             status: 429,
             ..error("The server is temporarily busy.")
         };
-        assert_eq!(retry_feedback(busy), (Phase::Pending, None));
+        rows.entries.get_mut("a").unwrap().failed(now, busy);
+        assert_eq!(rows.ready(now), None);
+        assert_eq!(rows.due(), None);
+        assert_eq!(rows.entries["a"].status.phase, Phase::Retry);
     }
 
     #[test]
-    fn failures_do_not_starve_later_pins_and_reconnect_wakes_retries() {
+    fn transient_pins_back_off_without_starving_later_pins_or_resetting_on_reconnect() {
         let now = Instant::now();
         let mut rows = Rows::default();
         rows.put(pending_record("a").into());
         rows.put(pending_record("b").into());
         assert_eq!(rows.ready(now).as_deref(), Some("a"));
         rows.requeue("a");
-        let a = rows.entries.get_mut("a").unwrap();
-        a.backoff.fail(now);
-        a.status.phase = Phase::Retry;
+        let temporary = ApiError {
+            status: 503,
+            ..UNAVAILABLE
+        };
+        rows.entries.get_mut("a").unwrap().failed(now, temporary);
         assert_eq!(rows.ready(now).as_deref(), Some("b"));
         rows.entries.get_mut("b").unwrap().status.phase = Phase::Saved;
+        let first = now + Duration::from_secs(2);
+        assert_eq!(rows.due(), Some(first));
+        rows.refresh_saved();
+        assert_eq!(rows.entries["b"].status.phase, Phase::Pending);
+        assert_eq!(rows.due(), Some(first));
+        rows.entries.get_mut("b").unwrap().status.phase = Phase::Saved;
         assert_eq!(rows.ready(now), None);
-        assert_eq!(rows.due(), Some(now + Duration::from_secs(2)));
-        rows.reset_retries(None, false);
+        assert_eq!(rows.ready(first).as_deref(), Some("a"));
+        rows.entries.get_mut("a").unwrap().failed(first, temporary);
+        let second = first + Duration::from_secs(4);
+        assert_eq!(rows.due(), Some(second));
+        assert_eq!(rows.ready(second).as_deref(), Some("a"));
+        rows.entries.get_mut("a").unwrap().failed(second, temporary);
+        assert_eq!(rows.due(), None);
+        assert_eq!(rows.ready(second + Duration::from_secs(1000)), None);
+        assert_eq!(rows.entries["a"].status.phase, Phase::Retry);
+    }
+
+    #[test]
+    fn permanent_failure_stops_until_a_new_intent() {
+        let now = Instant::now();
+        let mut rows = Rows::default();
+        let mut intent = pending_record("a");
+        rows.put(intent.clone().into());
+        let missing = ApiError {
+            status: 404,
+            ..UNAVAILABLE
+        };
+        rows.entries.get_mut("a").unwrap().failed(now, missing);
+        assert_eq!(rows.ready(now), None);
+        assert_eq!(rows.due(), None);
+        rows.interrupt();
+        rows.refresh_saved();
+        rows.replace(vec![intent.clone().into()]);
+        rows.put(intent.clone().into());
+        assert_eq!(rows.ready(now), None);
+        intent.token = "repinned".into();
+        rows.put(intent.into());
         assert_eq!(rows.ready(now).as_deref(), Some("a"));
-        assert_eq!(rows.entries["b"].status.phase, Phase::Saved);
     }
 
     #[test]
@@ -1074,7 +1132,7 @@ mod tests {
         rows.project(Some(3), &tx);
         let revision = view.borrow().revision;
         assert!(rows.ready(Instant::now()).is_none());
-        rows.reset_retries(None, true);
+        rows.refresh_saved();
         rows.project(Some(3), &tx);
         assert_eq!(
             view.borrow().records["a"].label(),
@@ -1089,7 +1147,7 @@ mod tests {
         assert_eq!(view.borrow().revision, revision);
         let a = rows.entries.get_mut("a").unwrap();
         (a.status.phase, a.status.hint) =
-            retry_feedback(error("A track is not saved on this device."));
+            retry_feedback(error("A track is not saved on this device."), false);
         rows.project(Some(3), &tx);
         assert_eq!(
             view.borrow().records["a"].label(),

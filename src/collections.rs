@@ -1728,6 +1728,12 @@ fn valid_title(value: &str) -> bool {
 fn song_count(count: usize) -> String {
     format!("{count} {}", if count == 1 { "song" } else { "songs" })
 }
+const AUDIO_BUSY: ApiError = error("The download store is busy. Try again shortly.");
+
+pub(crate) fn can_retry_pin(error: ApiError) -> bool {
+    error == AUDIO_BUSY || error.can_retry_offline_read()
+}
+
 fn audio_error(e: offline::Error) -> ApiError {
     use offline::Error::*;
     match e {
@@ -1736,7 +1742,7 @@ fn audio_error(e: offline::Error) -> ApiError {
         NotDownloaded => error("A track is not saved on this device."),
         AlreadyDownloaded => error("This track is already saved."),
         Full => error("There is no space for this download. Free disk space and try again."),
-        Busy => error("The download store is busy. Try again shortly."),
+        Busy => AUDIO_BUSY,
         Storage => error("Unable to access private download storage."),
         Damaged => error("The downloaded file or store layout is invalid."),
         RecordingChanged => error("This download changed."),
