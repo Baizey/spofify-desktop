@@ -181,38 +181,111 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         click(&ui, 535.0, 415.0);
                         assert!(events.borrow().is_empty(), "unavailable row cannot Play");
                     }
-                    let (x, y) = if wide { (830.0, 304.0) } else { (382.0, 278.0) };
-                    click(&ui, x, y);
+                    if height > 440 {
+                        let (x, y) = if wide { (830.0, 304.0) } else { (382.0, 278.0) };
+                        click(&ui, x, y);
+                    }
                 }
                 3 => {
-                    key(&ui, "n".into());
-                    key(&ui, "y".into());
+                    if height > 440 {
+                        key(&ui, "n".into());
+                        key(&ui, "y".into());
+                    }
                 }
                 4 => {
-                    capture("zone-search");
-                    key(&ui, Key::Return.into());
-                    assert_eq!(
-                        events.borrow_mut().pop(),
-                        Some(("zone".into(), "America/New_York".into()))
-                    );
+                    if height > 440 {
+                        capture("zone-search");
+                        key(&ui, Key::Return.into());
+                        assert_eq!(
+                            events.borrow_mut().pop(),
+                            Some(("zone".into(), "America/New_York".into()))
+                        );
+                    }
                 }
                 5 => {
+                    // A detached offline view can Play a verified row, but cannot Queue.
+                    let mut controls = ui.get_history_top_controls();
+                    controls.local_audio = true;
+                    ui.set_history_top_controls(controls);
+                    ui.set_saved_queue_enabled(false);
+                    let mut rows: Vec<_> = ui.get_history_top_rows().iter().collect();
+                    rows[1].title = "Undownloaded track".into();
+                    rows[1].detail = "3 plays · Not downloaded".into();
+                    if !wide {
+                        rows.extend((0..10).map(|i| BrowseRow {
+                            title: format!("Later ranked track {i}").into(),
+                            kind: "track".into(),
+                            occurrence_key: format!("later-{i}").into(),
+                            detail: "1 play".into(),
+                            ..Default::default()
+                        }));
+                    }
+                    ui.set_history_top_rows(ModelRc::new(VecModel::from(rows)));
                     if !wide {
                         ui.window().dispatch_event(WindowEvent::PointerScrolled {
-                            position: LogicalPosition::new(320.0, 320.0),
+                            position: LogicalPosition::new(320.0, height as f32 - 170.0),
                             delta_x: 0.0,
-                            delta_y: -185.0,
+                            delta_y: -175.0,
                         });
                     }
                 }
                 6 => {
+                    let x = if wide { 535.0 } else { width as f32 - 80.0 };
+                    let y = if wide {
+                        356.0
+                    } else {
+                        330.0 + ui.get_catalog_scroll_y()
+                    };
+                    let menu_x = if wide { 928.0 } else { width as f32 - 34.0 };
+                    ui.window().dispatch_event(WindowEvent::PointerMoved {
+                        position: LogicalPosition::new(x, y),
+                    });
+                    capture("offline-rows");
+                    click(&ui, menu_x, y);
+                    capture("offline-track-menu");
+                    key(&ui, Key::DownArrow.into());
+                    key(&ui, Key::Return.into());
+                    assert_eq!(
+                        events.borrow_mut().pop(),
+                        Some(("play".into(), "".into())),
+                        "Queue is absent while detached"
+                    );
                     if !wide {
-                        assert!(ui.get_catalog_scroll_y() < -20.0);
-                        capture("scrolled");
+                        // Arm keyboard Play, then scroll its row away before another key.
+                        click(&ui, x, y);
+                        key(&ui, Key::Return.into());
+                        assert_eq!(events.borrow_mut().pop(), Some(("play".into(), "".into())));
+                        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+                            position: LogicalPosition::new(320.0, height as f32 - 170.0),
+                            delta_x: 0.0,
+                            delta_y: -620.0,
+                        });
                     }
-                    ui.set_page_kind("album".into());
                 }
                 7 => {
+                    if !wide {
+                        assert!(ui.get_catalog_scroll_y() < -350.0);
+                        capture("scrolled");
+                        key(&ui, Key::Return.into());
+                        assert!(
+                            events.borrow().is_empty(),
+                            "a clipped row cannot Play by keyboard"
+                        );
+                        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+                            position: LogicalPosition::new(320.0, height as f32 - 170.0),
+                            delta_x: 0.0,
+                            delta_y: 800.0,
+                        });
+                    }
+                    let mut controls = ui.get_history_top_controls();
+                    controls.play_failure = "Saved track couldn’t be played".into();
+                    ui.set_history_top_controls(controls);
+                }
+                8 => {
+                    capture("offline-failure");
+                    ui.set_page_kind("album".into());
+                }
+                9 => {
                     assert!(!ui.get_history_top_visible());
                     ui.set_page_kind("history".into());
                     let mut controls = ui.get_history_top_controls();
@@ -222,10 +295,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     controls.can_next = true;
                     controls.period = "2025".into();
                     controls.kind = "genres".into();
+                    controls.play_failure = "".into();
                     ui.set_history_top_controls(controls);
                     ui.set_history_top_rows(ModelRc::default());
                 }
-                8 => {
+                10 => {
                     assert!(ui.get_history_top_visible());
                     capture("empty");
                     let mut controls = ui.get_history_top_controls();

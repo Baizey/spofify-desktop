@@ -4920,7 +4920,9 @@ mod tests {
                 .all(|row| !row.playable && row.detail == "1 play")
         );
         let unknown = showing.token();
-        showing.update(&ranked, mode, Some(&downloads));
+        let mut inventory = TopDownloads::default();
+        inventory.complete(Some(downloads));
+        showing.update(&ranked, mode, Some(&inventory));
         assert!(showing.index(&unknown, "B").is_none());
         assert_eq!(
             showing
@@ -4936,6 +4938,78 @@ mod tests {
         );
         assert!(showing.page.rows.iter().all(|row| row.playback.is_none()));
         assert_eq!(showing.page.rows[2].detail, "1 play · Not downloaded");
+    }
+
+    #[test]
+    fn disappeared_top_recording_notices_and_rechecks_only_its_live_showing() {
+        let ranked = ranked_view(&["A", "B"], history_calendar::Kind::Tracks);
+        let mut showing = TopShowing::default();
+        showing.update(&ranked, Some((0, false, true)), None);
+        let mut confirmed = TopRecords::new();
+        for row in &showing.page.rows {
+            let item = row.item.clone().unwrap();
+            confirmed.insert(
+                row.id.clone(),
+                crate::offline::Download {
+                    item,
+                    bytes: 42,
+                    recording: crate::offline::Recording::fixture(),
+                },
+            );
+        }
+        let mut downloads = TopDownloads::default();
+        downloads.complete(Some(confirmed));
+        let binding = |epoch, mode, scope: &str| {
+            Some(TopLocalBinding {
+                epoch,
+                mode,
+                scope: scope.into(),
+            })
+        };
+        let mut local = TopLocalPlayback::default();
+        local.sync(binding(7, 1, &ranked.scope));
+        let failure = || {
+            Some((
+                "B".into(),
+                Err(unavailable("This track has not been downloaded.")),
+            ))
+        };
+        let mut scan = false;
+        for stale in [
+            binding(8, 1, &ranked.scope),
+            binding(7, 3, &ranked.scope),
+            binding(7, 1, "another period"),
+        ] {
+            assert!(
+                local
+                    .finish(failure(), stale, &mut downloads, &mut scan)
+                    .is_none()
+            );
+            assert!(!scan && local.notice().is_empty());
+            assert!(downloads.records.as_ref().unwrap().contains_key("B"));
+        }
+        assert!(
+            local
+                .finish(
+                    failure(),
+                    binding(7, 1, &ranked.scope),
+                    &mut downloads,
+                    &mut scan
+                )
+                .is_none()
+        );
+        assert!(scan);
+        assert_eq!(local.notice(), "Saved track couldn’t be played");
+        let mode = Some((1, true, false));
+        showing.update(&ranked, mode, Some(&downloads));
+        assert!(showing.page.rows[0].playable);
+        assert!(!showing.page.rows[1].playable);
+        assert_eq!(showing.page.rows[1].detail, "1 play"); // not confirmed missing yet
+        downloads.complete(downloads.records.clone());
+        showing.update(&ranked, mode, Some(&downloads));
+        assert_eq!(showing.page.rows[1].detail, "1 play · Not downloaded");
+        local.sync(binding(7, 3, &ranked.scope));
+        assert!(local.notice().is_empty());
     }
 
     #[tokio::test]
@@ -5650,6 +5724,7 @@ type TopRecords = HashMap<String, crate::offline::Download>;
 struct TopDownloads {
     key: Option<(String, u64, HashSet<String>)>,
     records: Option<TopRecords>,
+    unconfirmed: HashSet<String>,
     task: Option<JoinHandle<Result<TopRecords, ApiError>>>,
     changed: bool,
 }
@@ -5677,7 +5752,8 @@ impl TopDownloads {
             if let Some(task) = self.task.take() {
                 task.abort();
             }
-            self.changed |= self.records.take().is_some();
+            self.changed |= self.records.take().is_some() || !self.unconfirmed.is_empty();
+            self.unconfirmed.clear();
             self.key = key;
         }
         if (new_key || refresh)
@@ -5700,8 +5776,20 @@ impl TopDownloads {
 
     fn complete(&mut self, records: Option<TopRecords>) {
         self.task = None;
-        self.changed |= self.records != records;
+        self.changed |= self.records != records || !self.unconfirmed.is_empty();
         self.records = records;
+        self.unconfirmed.clear();
+    }
+
+    fn recheck_failed(&mut self, id: &str) {
+        // A browse started before admission failed must not restore its stale result.
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        self.changed |= self.unconfirmed.insert(id.into());
+        if let Some(records) = &mut self.records {
+            records.remove(id);
+        }
     }
 }
 
@@ -5731,8 +5819,9 @@ impl TopShowing {
         &mut self,
         view: &history_calendar::View,
         mode: Option<(u64, bool, bool)>,
-        records: Option<&TopRecords>,
+        downloads: Option<&TopDownloads>,
     ) -> bool {
+        let records = downloads.and_then(|state| state.records.as_ref());
         let (_, local, online) = mode.unwrap_or_default();
         let tracks = view.kind == "tracks";
         let mut ids = Vec::new();
@@ -5755,7 +5844,12 @@ impl TopShowing {
                 }
                 if local {
                     row.playback = None;
-                    if tracks && rank.item.is_some() && records.is_some() && record.is_none() {
+                    if tracks
+                        && rank.item.is_some()
+                        && records.is_some()
+                        && record.is_none()
+                        && !downloads.is_some_and(|state| state.unconfirmed.contains(&row.id))
+                    {
                         row.detail = pages::join_labels(&row.detail, "Not downloaded");
                     }
                 }
@@ -5813,7 +5907,111 @@ fn top_mode(access: &Access) -> (u64, bool, bool) {
     (mode, local, online)
 }
 
-fn top_play(b: &mut Browser, access: Access, showing: &TopShowing, index: usize, enqueue: bool) {
+type TopLocalResult = (String, Result<Command, ApiError>);
+
+#[derive(PartialEq, Eq)]
+struct TopLocalBinding {
+    epoch: u64,
+    mode: u64,
+    scope: String,
+}
+
+fn top_local_binding(access: Option<&Access>, scope: &str, epoch: u64) -> Option<TopLocalBinding> {
+    let access = access.filter(|a| a.epoch == epoch && a.local() && a.usable())?;
+    Some(TopLocalBinding {
+        epoch,
+        mode: *access.session.network_changes().borrow(),
+        scope: scope.into(),
+    })
+}
+
+#[derive(Default)]
+struct TopLocalPlayback {
+    binding: Option<TopLocalBinding>,
+    task: Option<JoinHandle<TopLocalResult>>,
+    failed: bool,
+    changed: bool,
+}
+
+impl TopLocalPlayback {
+    fn sync(&mut self, binding: Option<TopLocalBinding>) {
+        if self.binding != binding {
+            if let Some(task) = self.task.take() {
+                task.abort();
+            }
+            self.binding = binding;
+            self.changed |= std::mem::take(&mut self.failed);
+        }
+    }
+
+    fn play(&mut self, access: Access, scope: &str, page: Arc<Page>, index: usize, enqueue: bool) {
+        if self.task.is_some()
+            || self.binding.is_none()
+            || self.binding != top_local_binding(Some(&access), scope, access.epoch)
+        {
+            return;
+        }
+        self.changed |= std::mem::take(&mut self.failed);
+        self.task = Some(tokio::spawn(async move {
+            let id = page.rows[index].id.clone();
+            let result = saved::play(&access, &Route::History, &page, Some(index), enqueue).await;
+            (id, result)
+        }));
+    }
+
+    async fn wait(&mut self) -> Option<TopLocalResult> {
+        match self.task.as_mut() {
+            Some(task) => task.await.ok(),
+            None => std::future::pending().await,
+        }
+    }
+
+    fn finish(
+        &mut self,
+        result: Option<TopLocalResult>,
+        live: Option<TopLocalBinding>,
+        downloads: &mut TopDownloads,
+        refresh: &mut bool,
+    ) -> Option<Command> {
+        self.task = None;
+        if live.is_none() || self.binding != live {
+            return None;
+        }
+        let (id, result) = result?;
+        if result.is_err() {
+            self.failed = true;
+            self.changed = true;
+            downloads.recheck_failed(&id);
+            *refresh = true;
+        }
+        result.ok()
+    }
+
+    fn notice(&self) -> &'static str {
+        if self.failed {
+            "Saved track couldn’t be played"
+        } else {
+            ""
+        }
+    }
+}
+
+impl Drop for TopLocalPlayback {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+fn top_play(
+    b: &mut Browser,
+    local: &mut TopLocalPlayback,
+    access: Access,
+    showing: &TopShowing,
+    index: usize,
+    enqueue: bool,
+) {
     if b.writing || showing.mode != Some(top_mode(&access)) || !showing.page.rows[index].playable {
         return;
     }
@@ -5824,21 +6022,7 @@ fn top_play(b: &mut Browser, access: Access, showing: &TopShowing, index: usize,
         }
         return;
     }
-    let id = page.rows[index].id.clone();
-    b.cancel();
-    b.writing = true;
-    b.silent_read = true;
-    b.busy = true;
-    let (tx, serial) = (b.results.clone(), b.serial);
-    b.task = Some(tokio::spawn(async move {
-        let result = saved::play(&access, &Route::History, &page, Some(index), enqueue).await;
-        let _ = tx
-            .send(Delivery {
-                serial,
-                result: Update::Local(id, result),
-            })
-            .await;
-    }));
+    local.play(access, &showing.scope, page, index, enqueue);
 }
 
 fn top_actions(row: &pages::Row) -> Vec<&'static str> {
@@ -5854,10 +6038,13 @@ fn publish_top(
     view: &history_calendar::View,
     showing: &TopShowing,
     replace_rows: bool,
+    play_failure: &'static str,
 ) {
     let controls = HistoryTopControls {
         scope: view.scope.as_str().into(),
         row_scope: showing.token().into(),
+        local_audio: showing.page.local_audio,
+        play_failure: play_failure.into(),
         period: view.period.as_str().into(),
         year: view.year,
         can_previous: view.can_previous,
@@ -5970,6 +6157,7 @@ pub fn start(
             let mut top_view = None;
             let mut top_showing = TopShowing::default();
             let mut top_downloads = TopDownloads::default();
+            let mut top_local = TopLocalPlayback::default();
             let mut scan_top = false;
             loop {
                 let top = *top_visibility.borrow_and_update() && b.route == Route::History;
@@ -5977,11 +6165,13 @@ pub fn start(
                 let next_top = calendar.sync(b.access.as_ref(), top);
                 let top_access = b.access.as_ref().filter(|_| top);
                 let mode = top_access.map(top_mode);
+                top_local.sync(top_local_binding(top_access, &next_top.scope, b.epoch.load(Ordering::SeqCst)));
                 top_downloads.sync(top_access, &next_top, std::mem::take(&mut scan_top));
                 let availability_changed = std::mem::take(&mut top_downloads.changed);
-                if top_view.as_ref() != Some(&next_top) || top_showing.mode != mode || availability_changed {
-                    let replace_rows = top_showing.update(&next_top, mode, top_downloads.records.as_ref());
-                    publish_top(&b, &next_top, &top_showing, replace_rows);
+                let notice_changed = std::mem::take(&mut top_local.changed);
+                if top_view.as_ref() != Some(&next_top) || top_showing.mode != mode || availability_changed || notice_changed {
+                    let replace_rows = top_showing.update(&next_top, mode, Some(&top_downloads));
+                    publish_top(&b, &next_top, &top_showing, replace_rows, top_local.notice());
                     top_view = Some(next_top);
                 }
                 let quick_due = b.access.as_ref().and_then(|a| a.personal.quick_view(a.epoch, |view| view.due));
@@ -6005,6 +6195,15 @@ pub fn start(
                     Ok(())=top_visibility.changed()=>{},
                     result=calendar.wait()=>calendar.complete(result),
                     records=top_downloads.wait()=>top_downloads.complete(records),
+                    result=top_local.wait()=>{
+                        let live = top_local_binding(
+                            b.access.as_ref().filter(|_| *top_visibility.borrow() && b.route == Route::History),
+                            &top_showing.scope, b.epoch.load(Ordering::SeqCst),
+                        );
+                        if let Some(command) = top_local.finish(result, live, &mut top_downloads, &mut scan_top) {
+                            b.playback(command);
+                        }
+                    },
                     _=availability.tick()=>{ b.check_availability(); scan_top = true; },
                     input=inputs.recv()=>{
                         let Some(i)=input else{break;};
@@ -6018,7 +6217,7 @@ pub fn start(
                                     else { calendar.select(&op, &value); }
                                 } else if let Some(index) = top_showing.index(&scope, &row) {
                                     if matches!(op.as_str(), "play" | "queue") {
-                                        top_play(&mut b, a, &top_showing, index, op == "queue");
+                                        top_play(&mut b, &mut top_local, a, &top_showing, index, op == "queue");
                                     } else if let Some(target) = top_route(view, &op, &value, &row) {
                                         b.visit(Navigation::Follow(target));
                                     }

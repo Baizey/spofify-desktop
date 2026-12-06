@@ -828,7 +828,7 @@ export component AppWindow inherits Window {
                     }
                     catalog-scroll := ScrollView {
                         visible: !root.is-now && !shell.playlist-order-edit;
-                        x: 0px; y: 0px; width: parent.width; height: max(0px, parent.height - search-status-lane.height);
+                        x: 0px; y: 0px; width: parent.width; height: max(0px, parent.height - catalog-status-lane.height);
                         horizontal-scrollbar-policy: always-off; content-width: self.visible-width;
                         // The opaque page key includes the typed Search route, so the
                         // same query with an artist filter starts at its own position.
@@ -981,14 +981,33 @@ export component AppWindow inherits Window {
                                     entry: row; index: i; page-kind: "history-top";
                                     title-opens-album: self.entry.kind == "track";
                                     trailing-detail: true;
+                                    trailing-detail-max: root.history-top-controls.local-audio && !self.entry.playable ? 186px : 110px;
                                     align-credit-fallback: true;
                                     selectable: self.entry.playable;
                                     paint-left: main.inset; paint-right: main.inset;
                                     compact: main.width < 435px;
                                     window-height: root.height;
                                     menu-key: root.history-top-controls.row-scope + "|" + row.occurrence-key;
-                                    focused => { catalog-scroll.reveal(catalog.y + top-list.y + self.y, self.height); }
-                                    action(op) => { root.history-command(root.history-top-controls.row-scope, op, "", row.occurrence-key); }
+                                    property <bool> queue-available: !root.history-top-controls.local-audio || root.saved-queue-enabled;
+                                    actions: !self.queue-available && self.entry.playable ? ["play"] : self.entry.actions;
+                                    property <length> row-y: catalog.y + top-list.y + self.y;
+                                    row-viewport-y: self.row-y + catalog-scroll.content-y;
+                                    play-viewport-height: history-pane.visible && catalog-scroll.visible ? catalog-scroll.visible-height : 0px;
+                                    property <bool> row-in-view: self.play-viewport-height > 0px && self.row-viewport-y + self.height > 0px
+                                        && self.row-viewport-y < self.play-viewport-height;
+                                    property <bool> body-focused;
+                                    property <bool> body-scrolled-out: self.body-focused && !self.row-in-view;
+                                    changed body-scrolled-out => { if self.body-scrolled-out { history-pane.focus(); } }
+                                    keyboard-focus-changed(owns, body) => { if body { self.body-focused = owns; } }
+                                    menu-scroll-window-width: root.width;
+                                    menu-scrolled(delta) => { catalog-scroll.set-scroll(catalog-scroll.content-y + delta); }
+                                    play-focus-evicted => { history-pane.focus(); }
+                                    focused => { catalog-scroll.reveal(self.row-y, self.height); }
+                                    action(op) => {
+                                        if (op != "queue" || self.queue-available) && (op == "open" || self.row-in-view) {
+                                            root.history-command(root.history-top-controls.row-scope, op, "", row.occurrence-key);
+                                        }
+                                    }
                                     page-action(op, id) => { root.history-command(root.history-top-controls.row-scope, op, id, row.occurrence-key); }
                                 }
                             }
@@ -1375,14 +1394,19 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    search-status-lane := Rectangle {
+                    catalog-status-lane := Rectangle {
+                        property <bool> top-play-failed: root.history-show-top && root.history-top-controls.play-failure != "";
                         width: min(460px, parent.width - 2 * main.inset);
                         x: parent.width - main.inset - self.width;
                         y: parent.height - self.height;
                         // Reserve the footer before adds start; updates and completion
                         // never resize the viewport or cover the last row's actions.
-                        height: root.is-search && (root.search-add-selection.id != "" || root.search-add-status != "")
+                        height: self.top-play-failed ? 46px : root.is-search && (root.search-add-selection.id != "" || root.search-add-status != "")
                             ? (self.width < 400px ? 68px : 56px) : 0px;
+                        if self.top-play-failed: Notice {
+                            x: 0px; y: 0px; width: parent.width; height: 38px;
+                            text: root.history-top-controls.play-failure; error: true;
+                        }
                         SearchAddProgress {
                             x: 0px; y: 0px; width: parent.width; height: max(0px, parent.height - 8px);
                             visible: root.is-search && root.search-add-status != "" && !root.compact-queue-open;
