@@ -1883,6 +1883,7 @@ mod tests {
         detached.origin = Some("online".into());
         let mut local_only = detached.clone();
         local_only.origin = Some("offline".into());
+        local_only.track.id = "track-local-only".into();
         let good = serde_json::from_value::<crate::history_recent::Envelope>(
             json!({"items":[second.clone(), distinct]}),
         )
@@ -1968,33 +1969,42 @@ mod tests {
                 .observed(before, &crate::personal_bridge::Effect::ClearHistory),
             None
         );
-        // Neither visit is in the socket tail. Only the detached online
-        // occurrence is confirmed by the complete result, not the equal ID
-        // and track from a different event origin.
+        // Neither visit is in the socket tail. They share an event ID and
+        // timestamp, but distinct tracks ensure track dedup cannot conceal
+        // a resurrection. Only the online event is confirmed by REST.
         hub.record_local(1, detached.clone());
         hub.record_local(1, local_only);
-        assert_eq!(view().rows.len(), 1);
-        assert_eq!(
-            view().rows[0].key,
-            crate::pages::RowKey::HistoryEvent("offline:third".into())
-        );
+        let matched = crate::pages::RowKey::HistoryEvent("online:third".into());
+        let surviving = crate::pages::RowKey::HistoryEvent("offline:third".into());
+        let assert_both_visits = |page: &crate::pages::Page| {
+            assert!(
+                page.rows
+                    .iter()
+                    .any(|row| row.key == matched && row.id == "track-b")
+            );
+            assert!(
+                page.rows
+                    .iter()
+                    .any(|row| row.key == surviving && row.id == "track-local-only")
+            );
+        };
+        let before_fetch = view();
+        assert_eq!(before_fetch.rows.len(), 2);
+        assert_both_visits(&before_fetch);
         // Coalesce the local and accepted snapshot changes into one fresh read.
         for _ in 0..5 {
             snapshot();
         }
         wait_for(3).await;
         tokio::time::timeout(Duration::from_secs(2), async {
-            while view().rows.len() != 2 {
+            while view().rows.len() != 3 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .unwrap();
         let good_page = view();
-        assert_eq!(
-            good_page.rows[1].key,
-            crate::pages::RowKey::HistoryEvent("online:third".into())
-        );
+        assert_both_visits(&good_page);
         hub.record_local(1, detached); // Cannot re-stage a known REST occurrence.
         hub.flush_cache().await;
         let offline_hub = PersonalHub::default();
@@ -2043,10 +2053,14 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let surviving = crate::pages::RowKey::HistoryEvent("offline:third".into());
         let assert_local_only = |page: &crate::pages::Page| {
+            assert!(
+                !page.rows.iter().any(|row| row.key == matched),
+                "REST-confirmed detached event resurfaced after clear"
+            );
             assert_eq!(page.rows.len(), 1);
             assert_eq!(page.rows[0].key, surviving);
+            assert_eq!(page.rows[0].id, "track-local-only");
         };
         assert_local_only(&view());
         release.notify_one();
