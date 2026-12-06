@@ -1,4 +1,4 @@
-import { Action, AlbumLine, Caption, Cover, Divider, Eyebrow, Theme, TrackTitle } from "theme.slint";
+import { Action, AlbumLink, Caption, Cover, Divider, Eyebrow, Theme, TrackTitle } from "theme.slint";
 import { ArtistCredit, CreditLine, WrappingCredits } from "credits.slint";
 import { ActionCopy, OverflowMenu } from "overflow-menu.slint";
 import { Glyph } from "icon.slint";
@@ -80,7 +80,8 @@ export component Hero inherits Rectangle {
             if root.subtitle != "": Caption { text: root.subtitle; wrap: word-wrap; max-height: 40px; }
             if root.credits.length > 0: hero-credits := WrappingCredits {
                 credits: root.credits; interactive: root.metadata-enabled;
-                activated(id) => { root.page-action("artist", id); }
+                click-scope: root.title;
+                activated(op, value) => { root.page-action(op, value); }
                 focused(y, h) => { root.focused(copy.y + hero-credits.y + y, h); }
             }
         }
@@ -325,11 +326,12 @@ export component MediaLine inherits Rectangle {
     property <string> resume-credit;
     property <int> resume-serial;
     public function restore-focus(part: string, credit: string) {
-        if ((part == "artist" || part == "album") && !root.metadata-enabled)
+        let artist = part == "artist" || part == "artist-search";
+        if ((artist || part == "album") && !root.metadata-enabled)
             || (part == "album" && (credit != root.album-id || (root.title-opens-album ? !song-title.interactive : !root.show-album-line)))
             || (part == "menu" && root.actions.length == 0) {
             if root.body-focusable { root.take-row-focus(); }
-        } else if part == "artist" || part == "album" || part == "menu" {
+        } else if artist || part == "album" || part == "menu" {
             root.resume-credit = credit;
             root.resume-part = part;
             root.resume-serial += 1;
@@ -517,23 +519,23 @@ export component MediaLine inherits Rectangle {
                         width: max(0px, parent.width - 2 * self.x); height: parent.height;
                         credits: root.credits; fallback: root.subtitle; interactive: root.metadata-enabled;
                         restore-control: root.restore-control;
-                        focus-credit: root.resume-part == "artist" ? root.resume-credit : "";
+                        focus-credit: root.resume-part + ":" + root.resume-credit;
                         focus-serial: root.resume-serial;
                         background-clickable: root.body-focusable;
                         background-click-scope: root.menu-key;
                         background-cursor: root.can-open ? MouseCursor.pointer : MouseCursor.default;
                         background-clicked => { root.click-row(); }
                         background-double-clicked => { root.double-click-row(); }
-                        activated(id) => { root.page-action("artist", id); }
+                        activated(op, value) => { root.page-action(op, value); }
                         focused => { root.focused(); }
                         keyboard-focus-changed(owns) => { root.keyboard-focus-changed(owns, false); }
                     }
                 }
-                if root.show-album-line: AlbumLine {
+                if root.show-album-line: AlbumLink {
                     text: root.album-name; album-id: root.album-id; links-enabled: root.metadata-enabled;
-                    fit-link: true;
+                    click-scope: root.title-identity;
                     restore-focus: root.restore-control == "album:" + root.album-id;
-                    focus-serial: root.resume-part == "album" ? root.resume-serial : 0;
+                    focus-serial: root.resume-part == "album" && root.resume-credit == root.album-id ? root.resume-serial : 0;
                     activated => { root.page-action("album", root.album-id); }
                     focused => { root.focused(); }
                     keyboard-focus-changed(owns) => { root.keyboard-focus-changed(owns, false); }

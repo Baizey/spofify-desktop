@@ -98,7 +98,7 @@ export component Transport inherits Rectangle {
         spacing: 5px;
         PlaybackAction {
             width: 36px; height: 42px; icon: "shuffle"; quiet: true; selected: root.shuffle;
-            enabled: root.modes-enabled;
+            selected-icon-only: true; enabled: root.modes-enabled;
             accessible-label: "Shuffle"; accessible-description: root.shuffle ? "On" : "Off";
             clicked => { root.queue-action("shuffle", ""); }
         }
@@ -119,7 +119,7 @@ export component Transport inherits Rectangle {
         PlaybackAction {
             width: 36px; height: 42px; icon: root.repeat-mode == "one" ? "repeat-one" : "repeat";
             quiet: true; selected: root.repeat-mode == "one" || root.repeat-mode == "all";
-            enabled: root.modes-enabled;
+            selected-icon-only: true; enabled: root.modes-enabled;
             accessible-label: "Repeat";
             accessible-description: root.repeat-mode == "one" ? "Repeat track" : root.repeat-mode == "all" ? "Repeat queue" : "Off";
             clicked => { root.queue-action("repeat", ""); }
@@ -335,7 +335,8 @@ export component PlayerBar inherits Rectangle {
                     x: root.credits.length > 0 ? 2px : 4px;
                     width: max(0px, parent.width - 2 * self.x); height: parent.height;
                     credits: root.credits; fallback: root.subtitle; interactive: !root.locked;
-                    activated(id) => { root.page-action("artist", id); }
+                    background-click-scope: root.track-id;
+                    activated(op, value) => { root.page-action(op, value); }
                 }
             }
         }

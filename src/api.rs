@@ -1780,7 +1780,7 @@ mod tests {
             assert_eq!(page.subtitle, "1 available song");
             assert_eq!(page.rows.len(), 1);
             assert!(!page.more);
-            assert_eq!(page.rows[0].music.credits[1].name, "Unknown artist");
+            assert!(page.rows[0].music.credits[1].name.is_empty()); // Presentation supplies the label.
             assert_eq!(
                 page.rows[0].music.credits[1].target,
                 Some(Route::Artist("guest-record".into()))

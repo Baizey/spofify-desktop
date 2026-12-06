@@ -60,7 +60,7 @@ impl Default for PageRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtistCredit {
-    /// Empty for a name-only credit; it is not a navigation target.
+    /// Empty for a name-only credit; it has no detail ID.
     pub id: String,
     pub name: String,
 }

@@ -1990,23 +1990,34 @@ struct CreditView {
 
 fn local_album(track: &LocalTrack) -> String {
     match track.music.album.as_ref().and_then(|c| c.target.as_ref()) {
-        Some(crate::pages::Route::Album(id)) => album_route_id(id).into(),
+        Some(crate::pages::Route::Album(id)) => metadata_id(id).into(),
         _ => String::new(),
     }
 }
 fn local_credits(track: &LocalTrack) -> Vec<CreditView> {
-    track
+    let mut credits: Vec<_> = track
         .music
         .credits
         .iter()
         .map(|c| CreditView {
             id: match &c.target {
-                Some(crate::pages::Route::Artist(id)) => id.clone(),
+                Some(crate::pages::Route::Artist(id)) => metadata_id(id).into(),
                 _ => String::new(),
             },
-            name: c.name.clone(),
+            name: crate::pages::artist_label(&c.name),
         })
-        .collect()
+        .collect();
+    if credits.is_empty() {
+        // LocalTrack.subtitle is the saved Item.artists field, not playback status.
+        let name = crate::pages::legacy_artist_label(&track.subtitle);
+        if !name.is_empty() {
+            credits.push(CreditView {
+                id: String::new(),
+                name,
+            });
+        }
+    }
+    credits
 }
 
 fn credits_match(credits: &[CreditView], model: &ModelRc<ArtistCredit>) -> bool {
@@ -2295,15 +2306,8 @@ fn context_kind(kind: socket::ContextKind) -> &'static str {
     }
 }
 fn metadata_id(id: &str) -> &str {
-    // The socket allows blank metadata. Only expose IDs the catalog can open.
-    if id.trim() != id || matches!(id, "." | "..") {
-        ""
-    } else {
-        id
-    }
-}
-
-fn album_route_id(id: &str) -> &str {
+    // Only expose IDs the detail endpoint can open. Otherwise the UI can
+    // still search by a supplied name, without treating it as an identity.
     if crate::api::catalog::segment_id(id) {
         id
     } else {
@@ -2313,13 +2317,9 @@ fn album_route_id(id: &str) -> &str {
 fn credit_views(artists: &[socket::Artist]) -> Vec<CreditView> {
     artists
         .iter()
-        .filter_map(|a| {
-            let id = metadata_id(a.id.as_deref().unwrap_or_default());
-            let name = a.name.trim();
-            (!id.is_empty() || !name.is_empty()).then(|| CreditView {
-                id: id.into(),
-                name: name.into(),
-            })
+        .map(|a| CreditView {
+            id: metadata_id(a.id.as_deref().unwrap_or_default()).into(),
+            name: crate::pages::artist_label(&a.name),
         })
         .collect()
 }
@@ -2459,7 +2459,7 @@ mod tests {
     fn credit_projection_keeps_order_and_never_invents_ids() {
         let credits = credit_views(&[
             socket::Artist {
-                id: Some("artist/1".into()),
+                id: Some("artist%2F1".into()),
                 name: "First".into(),
             },
             socket::Artist {
@@ -2467,17 +2467,17 @@ mod tests {
                 name: "Name only".into(),
             },
             socket::Artist {
-                id: Some(" ".into()),
+                id: Some("artist/invalid".into()),
                 name: "Also name only".into(),
             },
             socket::Artist {
-                id: Some("artist/2".into()),
+                id: Some("artist-2".into()),
                 name: "Last".into(),
             },
         ]);
         assert_eq!(
             credits.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
-            ["artist/1", "", "", "artist/2"],
+            ["artist%2F1", "", "", "artist-2"],
         );
         assert_eq!(
             artist_subtitle(&credits),
@@ -2487,9 +2487,9 @@ mod tests {
 
     #[test]
     fn player_album_links_preserve_the_exact_addressable_id() {
-        assert_eq!(album_route_id("album%2F原"), "album%2F原");
+        assert_eq!(metadata_id("album%2F原"), "album%2F原");
         for invalid in ["", "..", "bad/segment", "bad\\segment", " album"] {
-            assert_eq!(album_route_id(invalid), "");
+            assert_eq!(metadata_id(invalid), "");
         }
         let mut track = LocalTrack {
             album_name: "The display name is not an ID".into(),

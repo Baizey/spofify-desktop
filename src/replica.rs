@@ -24,11 +24,7 @@ impl Replica {
         let i = self.0.iter().position(|e| &e.route == route)?;
         let e = self.0.remove(i)?;
         // Revalidate on a later visit, never on a periodic refresh timer.
-        let ttl = if matches!(route, Route::Search(_)) {
-            90
-        } else {
-            600
-        };
+        let ttl = if route.is_search() { 90 } else { 600 };
         let fresh = !e.dirty && e.received.elapsed() < Duration::from_secs(ttl);
         let page = e.value.clone();
         self.0.push_back(e);
@@ -89,7 +85,9 @@ impl Trail {
     }
 
     fn visit_with_source(&mut self, old: &Route, new: &Route, preserve_title_source: bool) {
-        if old == new || matches!((old, new), (Route::Search(_), Route::Search(_))) {
+        // Editing in Search replaces the query, but following a credit to
+        // filtered Search retains the originating results for Back.
+        if old == new || (old.is_search() && matches!(new, Route::Search(_))) {
             return;
         }
         let empty_search = matches!(old, Route::Search(q) if q.is_empty());

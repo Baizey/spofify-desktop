@@ -1423,8 +1423,20 @@ export component AppWindow inherits Window {
                     }
                     if root.queue-rows.length > 0 && !shell.queue-order-edit: FlexboxLayout {
                         flex-wrap: wrap; spacing: 6px;
-                        Action { text: "Shuffle"; height: 32px; selected: root.shuffle; enabled: root.queue-controls && !root.editor-open; accessible-description: root.shuffle ? "On" : "Off"; clicked => { root.queue-action("shuffle", ""); } }
-                        Action { text: root.repeat-mode == "one" ? "Repeat: one" : root.repeat-mode == "all" ? "Repeat: all" : "Repeat: off"; height: 32px; selected: root.repeat-mode != "off"; enabled: root.queue-controls && !root.editor-open; clicked => { root.queue-action("repeat", ""); } }
+                        Action {
+                            height: 32px; icon: "shuffle"; quiet: true; selected: root.shuffle;
+                            selected-icon-only: true; enabled: root.queue-controls && !root.editor-open;
+                            accessible-label: "Shuffle"; accessible-description: root.shuffle ? "On" : "Off";
+                            clicked => { root.queue-action("shuffle", ""); }
+                        }
+                        Action {
+                            height: 32px; icon: root.repeat-mode == "one" ? "repeat-one" : "repeat";
+                            quiet: true; selected: root.repeat-mode == "one" || root.repeat-mode == "all";
+                            selected-icon-only: true; enabled: root.queue-controls && !root.editor-open;
+                            accessible-label: "Repeat";
+                            accessible-description: root.repeat-mode == "one" ? "Repeat track" : root.repeat-mode == "all" ? "Repeat queue" : "Off";
+                            clicked => { root.queue-action("repeat", ""); }
+                        }
                         if root.queue-has-upcoming: Action { text: "Clear upcoming"; height: 32px; quiet: true; enabled: root.queue-controls && !root.editor-open; clicked => { root.queue-action("clear", ""); } }
                     }
                     Divider { }

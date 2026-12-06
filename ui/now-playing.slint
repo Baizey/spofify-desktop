@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { ArtistCredit, WrappingCredits } from "credits.slint";
-import { Action, Caption, Cover, Divider, Eyebrow, Theme } from "theme.slint";
+import { Action, AlbumLink, Caption, Cover, Divider, Eyebrow, Theme } from "theme.slint";
 
 export struct TimedLyricLine { start-ms: int, text: string, sung: bool }
 
@@ -470,28 +470,23 @@ export component NowPlaying inherits Rectangle {
                     if root.subtitle != "" || root.credits.length > 0: artist-line := WrappingCredits {
                         credits: root.credits; fallback: root.subtitle; centered: !root.inline;
                         font-size: 15px * Theme.density;
+                        click-scope: root.track-id;
                         focused(y, h) => { root.reveal(stage.y + deck.y + identity.y + artist-line.y + y, h); }
-                        activated(id) => { root.page-action("artist", id); }
+                        activated(op, value) => { root.page-action(op, value); }
                     }
                     if root.show-album || root.show-context: source-line := HorizontalLayout {
                         height: 34px; spacing: 8px; alignment: root.inline ? start : center;
                         property <length> link-limit: root.show-album && root.show-context ? max(0px, (self.width - 8px) / 2) : self.width;
-                        if root.link-album: Rectangle {
-                            width: min(album.min-width, source-line.link-limit);
-                            album := Action {
-                                width: parent.width; height: parent.height;
-                                text: root.album-label == "" ? "Album" : root.album-label;
-                                icon: "◎"; quiet: true; leading: true; leading-inset: 4px;
-                                click-scope: root.album-id;
-                                accessible-label: root.album-label == "" ? "Open album" : "Open album: " + root.album-label;
-                                changed has-focus => { if self.has-focus { root.reveal(stage.y + deck.y + identity.y + source-line.y, source-line.height); } }
-                                clicked => { root.page-action("album", root.album-id); }
-                            }
-                        }
-                        if root.show-album && !root.link-album: Caption {
-                            min-width: 0px;
-                            max-width: source-line.link-limit;
-                            text: root.album-label;
+                        if root.show-album: AlbumLink {
+                            width: min(self.label-width, source-line.link-limit); height: parent.height;
+                            horizontal-stretch: 0;
+                            text: root.album-label == "" ? "Album" : root.album-label;
+                            album-id: root.album-id;
+                            click-scope: root.track-id + "/" + root.album-id;
+                            label: root.album-label == "" ? "Open album" : "Open album: " + root.album-label;
+                            font-size: 14px * Theme.density;
+                            focused => { root.reveal(stage.y + deck.y + identity.y + source-line.y, source-line.height); }
+                            activated => { root.page-action("album", root.album-id); }
                         }
                         if root.show-context: Rectangle {
                             width: min(source.min-width, source-line.link-limit);

@@ -48,6 +48,8 @@ export component Action inherits Rectangle {
     in property <bool> primary;
     in property <bool> quiet;
     in property <bool> selected;
+    // Playback modes communicate selection with their glyph, not a tinted face.
+    in property <bool> selected-icon-only;
     in property <bool> leading;
     in property <length> leading-inset: 10px;
     in property <bool> round;
@@ -80,6 +82,8 @@ export component Action inherits Rectangle {
     accessible-role: button;
     accessible-label: text;
     accessible-enabled: enabled;
+    accessible-checkable: selected-icon-only;
+    accessible-checked: selected;
     accessible-action-default => { if root.enabled { root.pointer-focused = false; root.clicked(); } }
     height: 38px;
     in property <length> label-min-inset: 23px;
@@ -88,10 +92,10 @@ export component Action inherits Rectangle {
     vertical-stretch: 0;
     border-radius: round ? self.height / 2 : Theme.control-radius;
     border-width: focus-visible ? 2px : (quiet ? 0px : 1px);
-    border-color: focus-visible ? Theme.tertiary : primary ? Theme.primary : selected ? Theme.primary.with-alpha(0.48) : Theme.line;
+    border-color: focus-visible ? Theme.tertiary : primary ? Theme.primary : selected && !selected-icon-only ? Theme.primary.with-alpha(0.48) : Theme.line;
     background: !enabled ? (quiet ? transparent : Theme.panel)
         : primary ? (pointer.pressed ? Theme.primary.darker(0.18) : pointer.has-hover ? Theme.primary.brighter(0.14) : Theme.primary)
-        : pointer.pressed ? Theme.raised : selected ? Theme.primary.with-alpha(0.15) : pointer.has-hover || focus-visible ? Theme.raised : quiet ? transparent : Theme.panel;
+        : pointer.pressed ? Theme.raised : selected && !selected-icon-only ? Theme.primary.with-alpha(0.15) : pointer.has-hover || focus-visible ? Theme.raised : quiet ? transparent : Theme.panel;
     opacity: enabled ? 1 : 0.48;
     // Keep gold focus distinct from the similarly bright mint fill.
     if root.primary && root.focus-visible: Rectangle {
@@ -109,7 +113,8 @@ export component Action inherits Rectangle {
     if root.icon != "": Glyph { x: root.inset; y: (root.height - self.height) / 2; width: root.glyph-size; height: self.width; name: root.icon; ink: root.ink; }
     words := Text {
         x: root.inset + root.glyph-size + root.gap; y: 0px; height: root.height;
-        width: min(self.preferred-width, max(0px, root.width - self.x - 4px)); text: root.text; color: root.ink;
+        width: min(self.preferred-width, max(0px, root.width - self.x - 4px)); text: root.text;
+        color: root.selected-icon-only ? root.secondary-ink : root.ink;
         font-size: 14px * Theme.density; font-weight: 600; overflow: elide; vertical-alignment: center; accessible-role: none;
     }
     pointer := TouchArea {
@@ -270,7 +275,8 @@ export component TextTarget inherits Rectangle {
         background: pointer.has-hover || key.has-focus ? Theme.raised : transparent;
         words := Text {
             x: 4px; width: max(0px, parent.width - 8px); height: parent.height;
-            text: root.text; color: root.link ? Theme.primary : root.ink;
+            text: root.text;
+            color: root.link && (pointer.has-hover || pointer.pressed || key.has-focus) ? Theme.primary : root.ink;
             font-size: root.font-size; font-weight: root.font-weight;
             vertical-alignment: center; overflow: elide; accessible-role: none;
         }
@@ -335,21 +341,30 @@ export component TrackTitle inherits TextTarget {
     in property <string> track-description;
     in property <bool> links-enabled;
     label: "Open album for " + self.text;
+    link: true;
     interactive: links-enabled && album-id != "" && album-id != current-album-id && self.text != "";
     description: track-description + (self.interactive && album-name != ""
         ? (track-description == "" ? "" : ", ") + "Album: " + album-name : "");
     fit-link: true;
 }
 
-export component AlbumLine inherits TextTarget {
+export component AlbumLink inherits TextTarget {
     in property <string> album-id;
     in property <bool> links-enabled: true;
+    out property <length> label-width: measure.preferred-width + 8px;
     label: "Open album: " + self.text;
     interactive: links-enabled && album-id != "" && self.text != "";
+    click-scope: album-id;
     link: true;
+    fit-link: true;
     ink: Theme.muted;
     font-size: 12px * Theme.density;
     font-weight: 500;
+    measure := Text {
+        visible: false;
+        text: root.text; font-size: root.font-size; font-weight: root.font-weight;
+        accessible-role: none;
+    }
 }
 
 export component Field inherits Rectangle {
