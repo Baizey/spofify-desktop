@@ -2,8 +2,8 @@
 //! authorizes the native executor. The optimistic controller is never an input
 //! to that executor.
 use super::{
-    Engine, PlayerView, QueueEntryView, Reply, album_route_id, artist_subtitle, context_kind,
-    credit_views, native,
+    Engine, PlayerView, QueueEntryView, Reply, artist_subtitle, context_kind, credit_views,
+    metadata_id, native,
 };
 use crate::{
     DeviceRow,
