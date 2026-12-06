@@ -755,13 +755,18 @@ pub fn personal_projection(route: &Route, replica: &personal::Replica) -> Option
 }
 
 pub(crate) fn recent(entries: &[library::HistoryEntry]) -> Page {
+    let zone = crate::history_calendar::Zone::device();
     Page {
         kind: "history".into(),
         title: "History".into(),
         subtitle: "Recent plays".into(),
         ordered_track_play: true,
         total: Some(entries.len() as u64),
-        rows: entries.iter().cloned().map(history_row).collect(),
+        rows: entries
+            .iter()
+            .cloned()
+            .map(|entry| history_row(entry, &zone))
+            .collect(),
         ..Page::default()
     }
 }
@@ -1051,7 +1056,7 @@ pub(crate) fn play_count(plays: u64) -> String {
     format!("{plays} {}", if plays == 1 { "play" } else { "plays" })
 }
 
-fn history_row(entry: library::HistoryEntry) -> Row {
+fn history_row(entry: library::HistoryEntry, zone: &crate::history_calendar::Zone) -> Row {
     let mut row = catalog_row(entry.track, None);
     let origin = if entry.origin.as_deref() == Some("offline") {
         "offline"
@@ -1070,12 +1075,8 @@ fn history_row(entry: library::HistoryEntry) -> Row {
         row.item = None;
         row.route = None;
     }
-    if let Some(date) = entry
-        .played_at
-        .get(..10)
-        .filter(|d| d.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
-    {
-        row.detail = join_labels(date, &row.detail);
+    if let Some(date) = zone.played_date(&entry.played_at) {
+        row.detail = join_labels(&date, &row.detail);
     }
     row
 }
@@ -1876,19 +1877,34 @@ mod tests {
 
     #[test]
     fn history_distinguishes_repeated_plays_and_never_opens_missing_tracks() {
-        let online = history_row(history_entry("event", false));
+        let zone = crate::history_calendar::Zone::parse("UTC").unwrap();
+        let online = history_row(history_entry("event", false), &zone);
         assert_eq!(online.key, RowKey::HistoryEvent("online:event".into()));
         assert!(selection(&online).get("context").is_none());
         let mut offline = history_entry("event", false);
         offline.origin = Some("offline".into());
-        let offline = history_row(offline);
-        let repeated = history_row(history_entry("another-event", false));
+        let offline = history_row(offline, &zone);
+        let repeated = history_row(history_entry("another-event", false), &zone);
         assert_eq!(offline.id, online.id);
         assert_eq!(repeated.id, online.id);
         assert_ne!(offline.key, online.key);
         assert_ne!(repeated.key, online.key);
-        let missing = history_row(history_entry("old-event", true));
+        let missing = history_row(history_entry("old-event", true), &zone);
         assert!(!missing.playable && missing.item.is_none() && missing.route.is_none());
+    }
+
+    #[test]
+    fn history_dates_use_the_device_zone_without_a_new_column() {
+        let west = crate::history_calendar::Zone::parse("America/Los_Angeles").unwrap();
+        let mut entry = history_entry("near-midnight", false);
+        entry.played_at = "2026-03-01T00:02:00Z".into();
+        assert!(
+            history_row(entry.clone(), &west)
+                .detail
+                .starts_with("2026-02-28")
+        );
+        entry.played_at = "2026-02-99-invalid".into();
+        assert!(!history_row(entry, &west).detail.contains("2026-02-99"));
     }
 
     #[test]

@@ -358,7 +358,7 @@ struct Stamp {
 pub struct Desk {
     tx: mpsc::Sender<Input>,
     catalog_demand: watch::Sender<Option<CatalogDemand>>,
-    top_visible: watch::Sender<bool>,
+    top_visible: watch::Sender<String>,
     stamp: Arc<Stamp>,
 }
 impl Desk {
@@ -487,11 +487,17 @@ impl Desk {
             }
         });
         let d = self.clone();
-        ui.on_history_top_visibility(move |visible| {
-            d.top_visible.send_replace(visible);
+        ui.on_history_rank_selection(move |leaf| {
+            d.top_visible.send_replace(leaf.into());
         });
-        self.top_visible.send_replace(ui.get_history_top_visible());
-        ui.on_history_zones(|query| strings(history_calendar::zones(query.as_str())));
+        self.top_visible
+            .send_replace(ui.get_history_ranked_leaf().into());
+        ui.on_history_valid_period(|period, latest| {
+            period.len() == latest.len()
+                && period.as_str() != "all"
+                && history_calendar::valid_period(period.as_str())
+                && period.as_str() <= latest.as_str()
+        });
         let (d, w) = (self.clone(), ui.as_weak());
         ui.on_history_command(move |scope, op, value, row| {
             if let Some(ui) = w.upgrade()
@@ -2054,7 +2060,7 @@ impl Browser {
         self.access = access;
         self.scoped_ui(move |ui| {
             if history_account_changed {
-                ui.set_history_top(false);
+                ui.set_history_leaf("recent".into());
                 ui.set_history_top_rows(Default::default());
                 ui.set_history_top_controls(Default::default());
             }
@@ -4840,7 +4846,10 @@ mod tests {
         history_calendar::View {
             scope: "same-bucket".into(),
             kind,
-            data: Some(Arc::new(wire.project("2024-12", k).unwrap())),
+            data: Some(Arc::new(
+                wire.project("2024-12", k, &history_calendar::Zone::parse("UTC").unwrap())
+                    .unwrap(),
+            )),
             ..Default::default()
         }
     }
@@ -6046,29 +6055,14 @@ fn publish_top(
         local_audio: showing.page.local_audio,
         play_failure: play_failure.into(),
         period: view.period.as_str().into(),
-        year: view.year,
+        period_compact: view.period_compact.as_str().into(),
+        period_key: view.period_key.as_str().into(),
+        latest: view.latest.as_str().into(),
+        leaf: view.leaf.into(),
         can_previous: view.can_previous,
         can_next: view.can_next,
         kind: view.kind.into(),
-        zone: view.zone.map_or("", |zone| zone.name()).into(),
-        can_write: view.can_write,
-        saving: view.saving,
         message: view.message.into(),
-        preference_status: if view.changed_elsewhere {
-            "Time zone changed elsewhere"
-        } else if view.write_failed {
-            "Time zone change not confirmed"
-        } else {
-            ""
-        }
-        .into(),
-        total: view
-            .data
-            .as_ref()
-            .filter(|data| data.total > 0)
-            .map_or_else(Default::default, |data| {
-                pages::play_count(data.total).into()
-            }),
     };
     let replacement = replace_rows.then(|| (showing.page.clone(), showing.ids.clone()));
     b.scoped_ui(move |ui| {
@@ -6126,7 +6120,7 @@ pub fn start(
     let (tx, mut inputs) = mpsc::channel(48);
     let (catalog_demand, mut demands) = watch::channel(None);
     let (results, mut updates) = mpsc::channel(8);
-    let (top_visible, mut top_visibility) = watch::channel(false);
+    let (top_visible, mut top_visibility) = watch::channel(String::new());
     let reset_top_visibility = top_visible.clone();
     let shown = Arc::new(AtomicU64::new(0));
     let desk = Desk {
@@ -6159,10 +6153,12 @@ pub fn start(
             let mut top_downloads = TopDownloads::default();
             let mut top_local = TopLocalPlayback::default();
             let mut scan_top = false;
+            let mut zone = history_calendar::Zone::device();
             loop {
-                let top = *top_visibility.borrow_and_update() && b.route == Route::History;
+                let leaf = (b.route == Route::History).then(|| history_calendar::Leaf::parse(&top_visibility.borrow_and_update())).flatten();
+                let top = leaf.is_some();
                 recent.update(b.access.as_ref().filter(|_| b.route == Route::History));
-                let next_top = calendar.sync(b.access.as_ref(), top);
+                let next_top = calendar.sync(b.access.as_ref(), leaf, &zone);
                 let top_access = b.access.as_ref().filter(|_| top);
                 let mode = top_access.map(top_mode);
                 top_local.sync(top_local_binding(top_access, &next_top.scope, b.epoch.load(Ordering::SeqCst)));
@@ -6181,7 +6177,7 @@ pub fn start(
                         if change.is_err(){break;}
                         let next=access.borrow_and_update().clone();
                         if b.access.as_ref().and_then(Access::history_account) != next.as_ref().and_then(Access::history_account) {
-                            reset_top_visibility.send_replace(false);
+                            reset_top_visibility.send_replace(String::new());
                         }
                         if b.access.as_ref().map(|a| a.epoch) != next.as_ref().map(|a| a.epoch) {
                             personal_updates = next.as_ref().map(|a| a.personal.changes());
@@ -6197,24 +6193,30 @@ pub fn start(
                     records=top_downloads.wait()=>top_downloads.complete(records),
                     result=top_local.wait()=>{
                         let live = top_local_binding(
-                            b.access.as_ref().filter(|_| *top_visibility.borrow() && b.route == Route::History),
+                            b.access.as_ref().filter(|_| !top_visibility.borrow().is_empty() && b.route == Route::History),
                             &top_showing.scope, b.epoch.load(Ordering::SeqCst),
                         );
                         if let Some(command) = top_local.finish(result, live, &mut top_downloads, &mut scan_top) {
                             b.playback(command);
                         }
                     },
-                    _=availability.tick()=>{ b.check_availability(); scan_top = true; },
+                    _=availability.tick()=>{
+                        let latest_zone = history_calendar::Zone::device();
+                        if zone != latest_zone && b.route == Route::History && !b.writing {
+                            b.visit(Navigation::Untracked(Route::History));
+                        }
+                        zone = latest_zone;
+                        b.check_availability(); scan_top = true;
+                    },
                     input=inputs.recv()=>{
                         let Some(i)=input else{break;};
                         if let Intent::Calendar { scope, op, value, row } = i.intent {
-                            if *top_visibility.borrow() && b.route == Route::History
+                            if !top_visibility.borrow().is_empty() && b.route == Route::History
                                 && let Some(a) = b.access.clone().filter(|a| a.epoch == i.epoch && a.usable())
-                                && let Some(view) = top_view.as_ref()
+                                && let Some(view) = top_view.as_ref().filter(|view| view.leaf == top_visibility.borrow().as_str())
                             {
                                 if row.is_empty() && view.scope == scope {
-                                    if op == "zone" { calendar.set_zone(&a, &scope, &value); }
-                                    else { calendar.select(&op, &value); }
+                                    calendar.select(&op, &value);
                                 } else if let Some(index) = top_showing.index(&scope, &row) {
                                     if matches!(op.as_str(), "play" | "queue") {
                                         top_play(&mut b, &mut top_local, a, &top_showing, index, op == "queue");

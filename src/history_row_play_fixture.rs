@@ -251,15 +251,23 @@ async fn desktop_history_row_play() {
         assert_eq!(room.confirmed().unwrap().current().unwrap().id, selected);
 
         if std::env::var_os("SPOFIFY_HISTORY_ROW_PLAY_TOP").is_some() {
-            let top = access
+            use crate::history_calendar::{Kind, Zone};
+            let utc = Zone::parse("UTC").unwrap();
+            let offset = Zone::parse("+05:45").unwrap();
+            let all = access
                 .api
-                .history_top(
-                    &access.session,
-                    "2024",
-                    crate::history_calendar::Kind::Tracks,
-                )
+                .history_top(&access.session, "all", Kind::Tracks, &offset)
                 .await
                 .unwrap();
+            assert!(all.bounds.is_none());
+            assert!(all.items.iter().any(|rank| rank.id == selected));
+            let top = access
+                .api
+                .history_top(&access.session, "2024", Kind::Tracks, &utc)
+                .await
+                .unwrap();
+            assert!(top.bounds.is_some());
+            assert!(all.total >= top.total);
             // Tie order is authoritative: compute the expected traversal from the displayed response.
             let mut expected = top
                 .items

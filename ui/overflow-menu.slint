@@ -29,6 +29,9 @@ export component OverflowMenu inherits Rectangle {
     in property <string> text;
     in property <string> label: "More actions";
     in property <string> open-label: label;
+    in property <string> closed-icon: "···";
+    in property <string> open-icon: "×";
+    in property <bool> align-menu-left;
     in property <string> item-context;
     in property <string> context-key;
     in property <length> window-height;
@@ -64,7 +67,7 @@ export component OverflowMenu inherits Rectangle {
         width: parent.width; height: parent.height;
         visible: root.actions.length > 0;
         enabled: self.visible;
-        text: root.text; icon: menu.is-open ? "×" : "···";
+        text: root.text; icon: menu.is-open ? root.open-icon : root.closed-icon;
         quiet: root.text == ""; selected: menu.is-open;
         accessible-label: menu.is-open ? root.open-label : root.label;
         accessible-expanded: menu.is-open;
@@ -87,7 +90,7 @@ export component OverflowMenu inherits Rectangle {
         y: root.wheel-scroll ? -root.anchor-y : panel-y;
         width: root.wheel-scroll ? root.scroll-window-width : root.menu-width;
         height: root.wheel-scroll ? root.window-height : items.preferred-height;
-        property <length> panel-x: root.width - root.menu-width;
+        property <length> panel-x: root.align-menu-left ? 0px : root.width - root.menu-width;
         property <length> panel-y: self.open-above ? -items.preferred-height - 4px : root.height + 4px;
         property <bool> open-above: root.window-height > 0px
             && root.anchor-y + root.height + 4px + items.preferred-height > root.window-height

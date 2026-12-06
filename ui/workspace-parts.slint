@@ -6,6 +6,9 @@ export component WorkspaceRail inherits Rectangle {
     in property <string> account;
     in property <bool> compact;
     in property <bool> locked;
+    in property <string> history-leaf: "recent";
+    property <bool> history-open: root.kind == "history" || root.kind == "recent";
+    callback history-changed(string);
     callback navigate(string);
     public function restore-focus() {
         if root.kind == "offline" || root.kind == "saved-collection" { saved.take-focus(); }
@@ -47,11 +50,36 @@ export component WorkspaceRail inherits Rectangle {
             Rectangle { height: root.short ? 3px : 13px; }
             Eyebrow { text: "YOUR LIBRARY"; color: Theme.muted; height: root.short ? 18px : 22px; }
             history := Action {
-                text: "History"; icon: "◷"; leading: true; quiet: true; min-width: 0px;
-                selected: root.kind == "history" || root.kind == "recent";
-                accessible-description: self.selected ? "Current section" : "Listening history";
+                text: "History"; icon: "◷"; leading: true; quiet: true; min-width: 0px; height: 32px;
+                accessible-expanded: root.history-open;
                 enabled: !root.locked; clicked => { root.navigate("history"); }
                 changed has-focus => { if self.has-focus { scroll.reveal(self.y, self.height); } }
+                Text {
+                    x: parent.width - self.width - 12px; y: 0px; height: parent.height;
+                    text: root.history-open ? "⌄" : "›"; color: Theme.muted;
+                    vertical-alignment: center; accessible-role: none;
+                }
+            }
+            if root.history-open: leaves := Rectangle {
+                height: entries.preferred-height;
+                Divider { x: 14px; y: 0px; width: 1px; height: parent.height; }
+                entries := VerticalLayout {
+                    x: 19px; width: parent.width - self.x; height: parent.height; spacing: 0px;
+                    for leaf in [{ name: "Recent", id: "recent" }, { name: "Top", id: "top" },
+                                 { name: "Year", id: "year" }, { name: "Month", id: "month" }]: Action {
+                        text: leaf.name; quiet: true; leading: true;
+                        leading-inset: 12px; label-min-inset: 0px; min-width: 0px; height: root.short ? 26px : 28px;
+                        selected: root.history-leaf == leaf.id;
+                        accessible-checkable: true; accessible-checked: self.selected;
+                        enabled: !root.locked;
+                        clicked => { root.history-changed(leaf.id); }
+                        changed has-focus => { if self.has-focus { scroll.reveal(leaves.y + self.y, self.height); } }
+                        if self.selected: Rectangle {
+                            x: 0px; y: 4px; width: 2px; height: parent.height - 8px;
+                            background: Theme.primary; border-radius: 1px; accessible-role: none;
+                        }
+                    }
+                }
             }
             playlists := Action {
                 text: "Playlists"; icon: "playlists"; leading: true; quiet: true; min-width: 0px;
