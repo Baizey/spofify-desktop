@@ -2,7 +2,7 @@
 
 ## Publish
 
-On [Baizey/spofify-desktop](https://github.com/Baizey/spofify-desktop), update the desktop package version in `Cargo.toml` and `Cargo.lock` together, then merge to `main`. Run **Actions → Desktop release → Run workflow** on `main` and choose the matching bump. Normal pushes run Native Linux CI and do not publish releases.
+On [Baizey/spofify-desktop](https://github.com/Baizey/spofify-desktop), update the desktop package version in `Cargo.toml` and `Cargo.lock` together, then merge to `main`. Run **Actions → Desktop release → Run workflow** on `main` and choose the matching bump. The workflow publishes after its checks pass, without a separate approval. Normal pushes run Native Linux CI and do not publish releases.
 
 | Choice | Use for | From `1.2.3` | First release |
 | --- | --- | --- | --- |
@@ -18,7 +18,7 @@ The workflow builds and smoke-tests the Linux x86-64 installer on Ubuntu 24.04. 
 
 The canonical repository must be public so users can fetch updates without an account. The workflow checks that it is on `main` in that repository and uses the built-in GitHub Actions token to publish; no PAT, extra repository, or custom signing setup is needed.
 
-1. In **Settings → Environments**, create `desktop-release`. Under **Deployment branches and tags**, select **Selected branches and tags** and allow only the `main` branch. Add required reviewers for an approval before publishing.
+1. In **Settings → Environments**, create `desktop-release`. Under **Deployment branches and tags**, select **Selected branches and tags** and allow only the `main` branch. Do not configure required reviewers or a wait timer.
 2. In **Settings → Rules → Rulesets**, create an active tag ruleset targeting `v*`. Enable **Restrict updates** and **Restrict deletions**, but leave creation unrestricted so the workflow can reserve tags. Limit any bypass to trusted maintainers recovering a failed, never-public release.
 
 If publishing fails after a tag or draft is created, confirm that it belongs to the failed run and the release was never public. Delete that draft (if present) and its exact tag before rerunning. Never reuse a publicly released version. If a release needs to be replaced, publish a corrected build with a higher version; in-app updates do not roll back.
