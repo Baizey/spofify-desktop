@@ -7,8 +7,8 @@ use crate::{
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 
-fn history_snapshot(hub: &PersonalHub) {
-    hub.receive(1, 1, serde_json::from_value(json!({"snapshot":{"playlists":[],"recent":[{
+fn history_snapshot(hub: &PersonalHub, generation: u64) {
+    hub.receive(1, generation, serde_json::from_value(json!({"snapshot":{"playlists":[],"recent":[{
         "id":"legacy-event", "playedAt":"2026-03-15T00:00:00Z", "track":{"kind":"track","id":"legacy-track","name":"Legacy song","hasAudio":false,
         "coverage":{"tracks":1,"inLibrary":0,"albums":0}}
     }]}})).unwrap()).unwrap();
@@ -27,7 +27,7 @@ fn bind(wire: &Wire, hub: &PersonalHub) -> (Access, Arc<AtomicU64>) {
     let epoch = Arc::new(1.into());
     hub.bind_cache(Some(&access), &epoch);
     hub.begin(1, 1);
-    history_snapshot(hub);
+    history_snapshot(hub, 1);
     (access, epoch)
 }
 
@@ -135,6 +135,8 @@ async fn synthetic_history_calendar_reader() {
     assert_eq!(wire.recorded().len(), before);
     calendar.select("unit", "month");
     a.session.set_offline(false);
+    hub.begin(1, 2);
+    history_snapshot(&hub, 2);
     calendar.sync(Some(&a), true);
     advance(&mut calendar, &a).await;
     assert_eq!(advance(&mut calendar, &a).await.data.unwrap().total, 7);
@@ -148,13 +150,20 @@ async fn synthetic_history_calendar_reader() {
     // Observe the existing Recent clear event; Top must drop all retained keys.
     hub.receive(
         1,
-        1,
+        2,
         serde_json::from_value(
             json!({"change":{"recent":{"removed":[{"id":"legacy-event"}],"inserted":[]}}}),
         )
         .unwrap(),
     )
     .unwrap();
+    assert!(
+        a.personal
+            .history_calendar_stamp(&a, *a.session.network_changes().borrow())
+            .unwrap()
+            .0
+            .is_some()
+    );
     a.session.set_offline(true);
     assert!(calendar.sync(Some(&a), true).data.is_none());
     assert!(
