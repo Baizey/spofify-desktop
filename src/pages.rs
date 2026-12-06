@@ -706,7 +706,9 @@ fn offset_next(
 
 pub fn personal_projection(route: &Route, replica: &personal::Replica) -> Option<Page> {
     match route {
-        Route::History => replica.snapshot().map(|s| recent(&s.recent)),
+        Route::History => replica
+            .snapshot()
+            .map(|s| recent(&crate::history_recent::rows(None, &s.recent, &[]))),
         Route::Playlists | Route::Picker(_) => replica
             .snapshot()
             .map(|s| personal_list(route, &s.playlists)),

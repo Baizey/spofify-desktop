@@ -257,6 +257,10 @@ impl Session {
         self.secrets.lifetime.lock().unwrap()
     }
 
+    pub(crate) fn same_grant(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.secrets, &other.secrets)
+    }
+
     pub(crate) fn is_revoked(&self) -> bool {
         self.lifetime().revocation.is_some()
     }
@@ -818,6 +822,39 @@ impl Api {
     ) -> Result<(&'a str, &'s str), ApiError> {
         self.check_session_owner(session)?;
         Ok((self.origin.as_str(), &session.secrets.account_id))
+    }
+
+    pub(crate) async fn history_recent(
+        &self,
+        session: &Session,
+    ) -> Result<Vec<library::HistoryEntry>, ApiError> {
+        self.with_authenticated_network(session, async {
+            let request = self.history_recent_request(session)?;
+            let transport = api_auth::auth_probe_transport;
+            let response = self
+                .send_inner(request, Some(session), false, false, transport, None)
+                .await?;
+            if response.status() != 200 {
+                return Err(INVALID_RESPONSE);
+            }
+            tokio::time::timeout(
+                BODY_STALL,
+                decode_with(response, catalog::CATALOG_BODY, transport),
+            )
+            .await
+            .map_err(|_| api_auth::TRANSIENT_NETWORK)?
+            .and_then(|envelope: crate::history_recent::Envelope| {
+                envelope.project(INVALID_RESPONSE)
+            })
+        })
+        .await
+    }
+
+    fn history_recent_request(&self, session: &Session) -> Result<RequestBuilder, ApiError> {
+        Ok(self
+            .request(self.origin.endpoint(crate::history_recent::PATH))?
+            .header(header::CACHE_CONTROL, "no-cache, no-store")
+            .header(header::COOKIE, session.cookie()?.clone()))
     }
 
     pub(crate) async fn track_resource(
@@ -1755,6 +1792,299 @@ mod tests {
     fn json(body: &str) -> Vec<u8> {
         reply(200, &[("Content-Type", "application/json")], body)
     }
+    #[tokio::test]
+    async fn history_recent_uses_exact_authenticated_get_and_checks_the_complete_envelope() {
+        let missing = serde_json::json!({"id":"missing-event", "playedAt":"2026-06-10T10:00:00.123456789Z",
+            "metadataMissing":true, "track":{"kind":"track","id":"missing-track", "hasAudio":false,
+            "coverage":{"tracks":0,"inLibrary":0,"albums":0}}});
+        let display = serde_json::json!({"id":"display-event", "playedAt":"2026-06-10T10:00:00.123456788Z",
+            "track":{"kind":"track","id":"display-track", "name":"Song", "hasAudio":false,
+            "coverage":{"tracks":0,"inLibrary":0,"albums":0}}});
+        let project = |value| {
+            serde_json::from_value::<crate::history_recent::Envelope>(value)
+                .map_err(|_| INVALID_RESPONSE)?
+                .project(INVALID_RESPONSE)
+        };
+        let origin = Origin::parse("http://127.0.0.1:12345").unwrap();
+        let api = Api::new(origin.clone()).unwrap();
+        let session = api.test_session();
+        let foreign = Api::new(origin.clone()).unwrap().test_session();
+        assert!(api.history_recent(&foreign).await.is_err());
+        session.set_offline(true);
+        assert_eq!(api.history_recent(&session).await.unwrap_err(), OFFLINE);
+        session.set_offline(false);
+        let request = api
+            .history_recent_request(&session)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(request.method(), reqwest::Method::GET);
+        assert_eq!(
+            request.url().as_str(),
+            "http://127.0.0.1:12345/api/me/history/v1/recent"
+        );
+        assert_eq!(request.headers()[header::ORIGIN], origin.as_str());
+        assert_eq!(
+            request.headers()[header::COOKIE],
+            "spofify_session=synthetic"
+        );
+        assert!(request.body().is_none());
+        let entries =
+            project(serde_json::json!({"items":[missing.clone(), display.clone()]})).unwrap();
+        assert_eq!(entries[0].played_at, "2026-06-10T10:00:00.123456789Z");
+        assert_eq!(entries[0].origin, None);
+        assert!(entries[0].metadata_missing);
+        let page = crate::pages::recent(&entries);
+        assert_eq!(page.rows.len(), 2);
+        assert!(page.rows.iter().all(|row| !row.playable));
+        assert_eq!(page.rows[0].title, "Unavailable track");
+        assert_eq!(page.rows[1].title, "Song");
+        for invalid in [
+            serde_json::json!({"items":[display.clone(), missing]}),
+            serde_json::json!({"items":[display.clone(), display.clone()]}),
+            serde_json::json!({"items":vec![display; 101]}),
+            serde_json::json!({"items":[],"more":false}),
+        ] {
+            assert_eq!(project(invalid).unwrap_err(), INVALID_RESPONSE);
+        }
+        assert!(project(serde_json::json!({"items":[]})).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires scripts/acceptance/history_recent.py --synthetic-only disposable profile"]
+    async fn synthetic_history_recent_reader() {
+        use crate::{
+            desk::Access, history_recent::Reader, pages::Route, personal_bridge::PersonalHub,
+        };
+        use serde_json::json;
+        let private = std::env::current_dir().unwrap();
+        assert_eq!(
+            std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap()),
+            private.join("data")
+        );
+        assert_eq!(
+            std::env::var_os("SPOFIFY_HISTORY_RECENT_SYNTHETIC").as_deref(),
+            Some(std::ffi::OsStr::new("1"))
+        );
+        let item = |event, track, nanos: u32| {
+            json!({
+                "id":event,"playedAt":format!("2026-06-10T10:00:00.{nanos:09}Z"),
+                "track":{"kind":"track","id":track,"name":"Song","hasAudio":true,
+                "coverage":{"tracks":1,"inLibrary":1,"albums":0}},
+            })
+        };
+        let first = item("first", "track-a", 8);
+        let second = item("second", "track-a", 9);
+        let distinct = item("third", "track-b", 7);
+        let mut detached = serde_json::from_value::<library::WireHistory>(distinct.clone())
+            .unwrap()
+            .project()
+            .unwrap();
+        detached.origin = Some("online".into());
+        let mut local_only = detached.clone();
+        local_only.origin = Some("offline".into());
+        local_only.track.id = "track-local-only".into();
+        let good = serde_json::from_value::<crate::history_recent::Envelope>(
+            json!({"items":[second.clone(), distinct]}),
+        )
+        .unwrap()
+        .project(INVALID_RESPONSE)
+        .unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let fetch = {
+            let calls = calls.clone();
+            let release = release.clone();
+            move |_: Access| {
+                let request = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let release = release.clone();
+                let good = good.clone();
+                async move {
+                    match request {
+                        1 | 8 => Err(Api::response_error(404, false)),
+                        2 => Ok(Vec::new()),
+                        3 => Ok(good),
+                        4..=6 => Err(Api::response_error(503, false)),
+                        7 => {
+                            release.notified().await;
+                            Ok(good)
+                        }
+                        _ => panic!("unexpected Recent request {request}"),
+                    }
+                }
+            }
+        };
+        let wait_for = async |count| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while calls.load(Ordering::SeqCst) < count {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        let hub = PersonalHub::default();
+        let api = Arc::new(Api::new(Origin::parse("http://127.0.0.1:12345").unwrap()).unwrap());
+        let session = api.test_session();
+        let access = Access {
+            api,
+            session,
+            epoch: 1,
+            offline: false,
+            personal: hub.access(),
+        };
+        let epoch = Arc::new(1.into());
+        hub.bind_cache(Some(&access), &epoch);
+        hub.begin(1, 1);
+        let snapshot = || {
+            hub.receive(
+                1,
+                1,
+                serde_json::from_value(json!({"snapshot":{
+                    "playlists":[], "recent":[second.clone(),first.clone()],
+                }}))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        snapshot();
+        let view = || access.personal.cached_page(1, &Route::History).unwrap();
+        assert_eq!(view().rows.len(), 1);
+        let mut reader = Reader::default();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        reader.update_with(Some(&access), fetch.clone());
+        wait_for(1).await;
+        assert_eq!(view().rows.len(), 1);
+        let before = access.personal.read(|status, _| status);
+        snapshot();
+        wait_for(2).await;
+        assert!(view().rows.is_empty());
+        access
+            .personal
+            .read(|_, replica| assert_eq!(replica.snapshot().unwrap().recent.len(), 2));
+        assert_eq!(
+            access
+                .personal
+                .observed(before, &crate::personal_bridge::Effect::ClearHistory),
+            None
+        );
+        // Neither visit is in the socket tail. They share an event ID and
+        // timestamp, but distinct tracks ensure track dedup cannot conceal
+        // a resurrection. Only the online event is confirmed by REST.
+        hub.record_local(1, detached.clone());
+        hub.record_local(1, local_only);
+        let matched = crate::pages::RowKey::HistoryEvent("online:third".into());
+        let surviving = crate::pages::RowKey::HistoryEvent("offline:third".into());
+        let assert_both_visits = |page: &crate::pages::Page| {
+            assert!(
+                page.rows
+                    .iter()
+                    .any(|row| row.key == matched && row.id == "track-b")
+            );
+            assert!(
+                page.rows
+                    .iter()
+                    .any(|row| row.key == surviving && row.id == "track-local-only")
+            );
+        };
+        let before_fetch = view();
+        assert_eq!(before_fetch.rows.len(), 2);
+        assert_both_visits(&before_fetch);
+        // Coalesce the local and accepted snapshot changes into one fresh read.
+        for _ in 0..5 {
+            snapshot();
+        }
+        wait_for(3).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while view().rows.len() != 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let good_page = view();
+        assert_both_visits(&good_page);
+        hub.record_local(1, detached); // Cannot re-stage a known REST occurrence.
+        hub.flush_cache().await;
+        let offline_hub = PersonalHub::default();
+        let offline_api = Arc::new(Api::new(access.api.origin.clone()).unwrap());
+        let offline_session = offline_api.test_session();
+        offline_session.set_offline(true);
+        let offline_access = Access {
+            epoch: 1,
+            api: offline_api,
+            session: offline_session,
+            offline: true,
+            personal: offline_hub.access(),
+        };
+        offline_hub.bind_cache(Some(&offline_access), &epoch);
+        let cold_page = crate::desk::cached_local_page(&offline_access, &Route::History)
+            .await
+            .unwrap();
+        assert_eq!(
+            cold_page.rows.iter().map(|r| &r.key).collect::<Vec<_>>(),
+            good_page.rows.iter().map(|r| &r.key).collect::<Vec<_>>()
+        );
+        assert!(cold_page.local_audio && cold_page.rows.iter().all(|r| !r.playable));
+        let other_hub = PersonalHub::default();
+        let mut other = offline_access.clone();
+        other.session = other.api.test_session();
+        Arc::get_mut(&mut other.session.secrets).unwrap().account_id = "other-synthetic".into();
+        other.session.set_offline(true);
+        other.personal = other_hub.access();
+        other_hub.bind_cache(Some(&other), &epoch);
+        assert!(other.personal.cached_page(1, &Route::History).is_none());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        snapshot();
+        wait_for(6).await;
+        assert_eq!(view(), good_page);
+        // Do not infer either clear or mutation confirmation from absence.
+        // A known clear arrives as an accepted legacy remove-all delta here.
+        snapshot();
+        wait_for(7).await;
+        hub.receive(
+            1,
+            1,
+            serde_json::from_value(json!({"change":{"recent":{
+                "removed":[{"id":"second"},{"id":"first"}]
+            }}}))
+            .unwrap(),
+        )
+        .unwrap();
+        let assert_local_only = |page: &crate::pages::Page| {
+            assert!(
+                !page.rows.iter().any(|row| row.key == matched),
+                "REST-confirmed detached event resurfaced after clear"
+            );
+            assert_eq!(page.rows.len(), 1);
+            assert_eq!(page.rows[0].key, surviving);
+            assert_eq!(page.rows[0].id, "track-local-only");
+        };
+        assert_local_only(&view());
+        release.notify_one();
+        wait_for(8).await;
+        assert_local_only(&view());
+        access.session.set_offline(true);
+        let mut offline = access.clone();
+        offline.offline = true;
+        reader.update_with(Some(&offline), fetch);
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 8);
+        hub.flush_cache().await;
+        let reopened = PersonalHub::default();
+        let reopened_access = Access {
+            personal: reopened.access(),
+            ..offline_access
+        };
+        reopened.bind_cache(Some(&reopened_access), &epoch);
+        let reopened_page = crate::desk::cached_local_page(&reopened_access, &Route::History)
+            .await
+            .unwrap();
+        assert_local_only(&reopened_page);
+    }
+
     fn login_reply() -> Vec<u8> {
         reply(
             200,
