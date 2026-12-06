@@ -28,9 +28,13 @@ def main():
             if "parity" not in ready:
                 raise Failure("Go readiness descriptor does not contain parity targets")
             env["SPOFIFY_PLAYLIST_PARITY_FIXTURE"] = json.dumps(ready)
-            result = subprocess.run([str(desktop), "--ignored", "--exact",
+            result = subprocess.run([str(desktop), "--ignored", "--exact", "--color", "never",
                                      "playlist_parity_tests::real_go_playlist_parity"],
-                                    cwd=root, env=env, timeout=100)
+                                    cwd=root, env=env, timeout=100,
+                                    stdout=subprocess.PIPE, text=True)
+            print(result.stdout, end="", flush=True)
+        if result.returncode == 0 and result.stdout.splitlines().count("running 1 test") != 1:
+            raise Failure("Desktop executable did not run exactly one parity test")
         return result.returncode
 
 

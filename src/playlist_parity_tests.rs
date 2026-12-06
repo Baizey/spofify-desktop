@@ -214,6 +214,8 @@ async fn real_go_playlist_parity() {
     );
     let hub = PersonalHub::default();
     let access = login(&ready.origin, &ready.account, &hub).await;
+    let epoch = Arc::new(access.epoch.into());
+    hub.bind_cache(Some(&access), &epoch);
     let other = login(&ready.origin, &ready.other_account, &PersonalHub::default()).await;
     let pid = &ready.parity.complete_playlist_id;
     let ids = &ready.parity.complete_track_ids;
@@ -363,7 +365,7 @@ async fn real_go_playlist_parity() {
     }
 
     let (access_out, access_in) = watch::channel(Some(access.clone()));
-    let (controller, mut view) = playlist_pins::start(access_in, Arc::new(access.epoch.into()));
+    let (controller, mut view) = playlist_pins::start(access_in, epoch.clone());
     let key = collections::playlist_key(&access, pid).unwrap();
     controller
         .set(
@@ -440,6 +442,7 @@ async fn real_go_playlist_parity() {
         offline: true,
         ..access.clone()
     };
+    hub.bind_cache(Some(&offline), &epoch);
     access_out.send_replace(Some(offline.clone()));
     assert_eq!(
         access

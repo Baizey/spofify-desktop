@@ -241,6 +241,11 @@ impl Session {
         lifetime.revocation.is_none() && (offline || !lifetime.deadline.elapsed())
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_expire_without_revoking(&self) {
+        self.lifetime().deadline.instant = Instant::now();
+    }
+
     /// A current HTTP 401, not local expiry or an explicit local logout.
     #[cfg(test)]
     pub(crate) fn was_server_revoked(&self) -> bool {
@@ -640,6 +645,7 @@ impl Api {
                     false,
                     false,
                     api_auth::auth_probe_transport,
+                    None,
                 )
                 .await?;
             if response.status() != 200 {
@@ -680,6 +686,7 @@ impl Api {
                     false,
                     true,
                     api_auth::auth_probe_transport,
+                    None,
                 )
                 .await?;
             if response.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS {
@@ -774,9 +781,17 @@ impl Api {
                 accept,
             )?
             .header(header::COOKIE, session.cookie()?.clone());
-        tokio::time::timeout(
-            kind.header_budget(),
-            self.send_inner(request, Some(session), false, false, kind.transport_error()),
+        let deadline = tokio::time::Instant::now() + kind.header_budget();
+        tokio::time::timeout_at(
+            deadline,
+            self.send_inner(
+                request,
+                Some(session),
+                false,
+                false,
+                kind.transport_error(),
+                matches!(kind, AudioRequest::Offline).then_some(deadline),
+            ),
         )
         .await
         .map_err(|_| kind.timeout_error())?
@@ -862,7 +877,7 @@ impl Api {
             network_error
         };
         let response = self
-            .send_inner(request, Some(session), false, false, transport_error)
+            .send_inner(request, Some(session), false, false, transport_error, None)
             .await?;
         if response.status() != 200 {
             return Err(INVALID_RESPONSE);
@@ -1006,6 +1021,7 @@ impl Api {
                 false,
                 false,
                 api_auth::auth_probe_transport,
+                None,
             )
             .await?;
         self.offline_json_body(session, response, bound).await
@@ -1202,7 +1218,7 @@ impl Api {
         session: Option<&Session>,
         login: bool,
     ) -> Result<Response, ApiError> {
-        self.send_inner(request, session, login, false, network_error)
+        self.send_inner(request, session, login, false, network_error, None)
             .await
     }
 
@@ -1213,6 +1229,7 @@ impl Api {
         login: bool,
         upgrading: bool,
         transport_error: fn(reqwest::Error) -> ApiError,
+        offline_header_deadline: Option<tokio::time::Instant>,
     ) -> Result<Response, ApiError> {
         let (client, request) = request.build_split();
         let mut request = request.map_err(transport_error)?;
@@ -1247,12 +1264,18 @@ impl Api {
                 && let Some(delay) =
                     crate::api_transport::busy_retry_delay(response.headers(), attempt, remaining)
             {
+                // An offline header deadline must not cut the 429 sleep and
+                // turn it into a transient timeout the pin worker can retry.
+                let wake = tokio::time::Instant::now() + delay;
+                if offline_header_deadline.is_some_and(|deadline| wake > deadline) {
+                    return Err(Self::response_error(status.as_u16(), login));
+                }
                 // Do not drain an untrusted error body, or hold the response across the wait.
                 drop(response);
                 tokio::select! {
                     biased;
                     _ = fence.changes.changed() => return Err(OFFLINE),
-                    _ = tokio::time::sleep(delay) => (),
+                    _ = tokio::time::sleep_until(wake) => (),
                 }
                 request = next;
                 remaining -= delay;
@@ -2041,6 +2064,38 @@ mod tests {
             assert_eq!(error.can_retry_offline_read(), retryable);
         }
         assert_eq!(wire.recorded().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn offline_header_budget_does_not_cut_a_longer_retry_after() {
+        let wire = Wire::new(vec![reply(429, &[("Retry-After", "3")], "busy")]);
+        let api = wire.api();
+        let session = api.test_session();
+        let request = api
+            .request_with_method(
+                reqwest::Method::GET,
+                api.offline_track_url("track", "media").unwrap(),
+            )
+            .unwrap()
+            .header(header::COOKIE, session.cookie().unwrap().clone());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let result = tokio::time::timeout_at(
+            deadline,
+            api.send_inner(
+                request,
+                Some(&session),
+                false,
+                false,
+                api_auth::auth_probe_transport,
+                Some(deadline),
+            ),
+        )
+        .await
+        .expect("deadline must not interrupt a 429 cooldown");
+        let error = failure(result);
+        assert_eq!(error.status, 429);
+        assert!(!error.can_retry_offline_read());
+        assert_eq!(wire.recorded().len(), 1);
     }
 
     #[tokio::test]
