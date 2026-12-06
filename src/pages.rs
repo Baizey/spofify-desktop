@@ -227,6 +227,8 @@ pub struct Page {
     pub(crate) live_rules: bool,
     pub playlist: Option<PlaylistMetadata>,
     pub playback: Option<PlaybackSelection>,
+    /// A History track showing opts in; entity ranks do not.
+    pub(crate) ordered_track_play: bool,
     /// This page's playable occurrences come from the local download store, not the account.
     pub local_audio: bool,
     /// A local album/artist context resolves to at least one actual track.
@@ -244,6 +246,30 @@ pub struct Page {
     pub(crate) saved_pin: Option<crate::playlist_pin_store::Target>,
     #[doc(hidden)]
     pub state: PageState,
+}
+
+impl Page {
+    /// Keep visible order, retaining the exact clicked row if a track is repeated.
+    /// The caller decides which candidates are available in its playback mode.
+    pub(crate) fn ordered_track_rows(
+        &self,
+        selected: usize,
+        eligible: impl Fn(&Row) -> bool,
+    ) -> Option<Vec<usize>> {
+        use crate::socket::{MAX_ORDERED_TRACK_IDS, catalog_id};
+        let eligible = |row: &Row| row.kind == "track" && catalog_id(&row.id) && eligible(row);
+        let clicked = self.rows.get(selected).filter(|row| eligible(row))?;
+        let mut seen = HashSet::from([clicked.id.as_str()]);
+        let mut order = Vec::new();
+        for (index, row) in self.rows.iter().enumerate() {
+            if index == selected
+                || (seen.len() < MAX_ORDERED_TRACK_IDS && eligible(row) && seen.insert(&row.id))
+            {
+                order.push(index);
+            }
+        }
+        Some(order)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,6 +384,7 @@ impl From<PlaybackSelection> for player::Selection {
                     selection_token: track.selection_token,
                 },
                 context: context.as_deref().map(PlaybackContext::player_context),
+                ordered_track_ids: None,
             },
             PlaybackSelection::Collection { context } => Self::collection(context.player_context()),
         }
@@ -728,12 +755,18 @@ pub fn personal_projection(route: &Route, replica: &personal::Replica) -> Option
 }
 
 pub(crate) fn recent(entries: &[library::HistoryEntry]) -> Page {
+    let zone = crate::history_calendar::Zone::device();
     Page {
         kind: "history".into(),
         title: "History".into(),
         subtitle: "Recent plays".into(),
+        ordered_track_play: true,
         total: Some(entries.len() as u64),
-        rows: entries.iter().cloned().map(history_row).collect(),
+        rows: entries
+            .iter()
+            .cloned()
+            .map(|entry| history_row(entry, &zone))
+            .collect(),
         ..Page::default()
     }
 }
@@ -992,8 +1025,12 @@ fn catalog_row(item: CatalogItem, context: Option<&Arc<PlaybackContext>>) -> Row
     row
 }
 
-/// Rankings reuse catalog labels and metadata links, not playback grants.
+/// Entity rankings navigate; only a Top Tracks showing can issue track Play.
 pub(crate) fn calendar_row(rank: &crate::history_calendar::Rank) -> Row {
+    calendar_rank(rank, false)
+}
+
+pub(crate) fn calendar_rank(rank: &crate::history_calendar::Rank, track_play: bool) -> Row {
     let mut row = rank
         .item
         .clone()
@@ -1006,9 +1043,11 @@ pub(crate) fn calendar_row(rank: &crate::history_calendar::Rank) -> Row {
     } else if row.title.is_empty() {
         row.title = "Unknown title".into();
     }
-    row.playable = false;
-    row.playback = None;
-    row.item = None;
+    if !track_play || row.kind != "track" || rank.metadata_missing {
+        row.playable = false;
+        row.playback = None;
+        row.item = None;
+    }
     row.detail = play_count(rank.plays);
     row
 }
@@ -1017,7 +1056,7 @@ pub(crate) fn play_count(plays: u64) -> String {
     format!("{plays} {}", if plays == 1 { "play" } else { "plays" })
 }
 
-fn history_row(entry: library::HistoryEntry) -> Row {
+fn history_row(entry: library::HistoryEntry, zone: &crate::history_calendar::Zone) -> Row {
     let mut row = catalog_row(entry.track, None);
     let origin = if entry.origin.as_deref() == Some("offline") {
         "offline"
@@ -1036,12 +1075,8 @@ fn history_row(entry: library::HistoryEntry) -> Row {
         row.item = None;
         row.route = None;
     }
-    if let Some(date) = entry
-        .played_at
-        .get(..10)
-        .filter(|d| d.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
-    {
-        row.detail = join_labels(date, &row.detail);
+    if let Some(date) = zone.played_date(&entry.played_at) {
+        row.detail = join_labels(&date, &row.detail);
     }
     row
 }
@@ -1842,19 +1877,34 @@ mod tests {
 
     #[test]
     fn history_distinguishes_repeated_plays_and_never_opens_missing_tracks() {
-        let online = history_row(history_entry("event", false));
+        let zone = crate::history_calendar::Zone::parse("UTC").unwrap();
+        let online = history_row(history_entry("event", false), &zone);
         assert_eq!(online.key, RowKey::HistoryEvent("online:event".into()));
         assert!(selection(&online).get("context").is_none());
         let mut offline = history_entry("event", false);
         offline.origin = Some("offline".into());
-        let offline = history_row(offline);
-        let repeated = history_row(history_entry("another-event", false));
+        let offline = history_row(offline, &zone);
+        let repeated = history_row(history_entry("another-event", false), &zone);
         assert_eq!(offline.id, online.id);
         assert_eq!(repeated.id, online.id);
         assert_ne!(offline.key, online.key);
         assert_ne!(repeated.key, online.key);
-        let missing = history_row(history_entry("old-event", true));
+        let missing = history_row(history_entry("old-event", true), &zone);
         assert!(!missing.playable && missing.item.is_none() && missing.route.is_none());
+    }
+
+    #[test]
+    fn history_dates_use_the_device_zone_without_a_new_column() {
+        let west = crate::history_calendar::Zone::parse("America/Los_Angeles").unwrap();
+        let mut entry = history_entry("near-midnight", false);
+        entry.played_at = "2026-03-01T00:02:00Z".into();
+        assert!(
+            history_row(entry.clone(), &west)
+                .detail
+                .starts_with("2026-02-28")
+        );
+        entry.played_at = "2026-02-99-invalid".into();
+        assert!(!history_row(entry, &west).detail.contains("2026-02-99"));
     }
 
     #[test]

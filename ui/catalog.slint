@@ -177,6 +177,7 @@ export component MediaLine inherits Rectangle {
     in property <string> subtitle;
     in property <string> detail;
     in property <bool> trailing-detail;
+    in property <length> trailing-detail-max: 110px;
     in property <string> kind;
     in property <image> artwork;
     in property <bool> playable;
@@ -545,7 +546,7 @@ export component MediaLine inherits Rectangle {
             }
             if (root.trailing-detail || root.availability-status || !root.compact || root.sequence > 0) && root.detail != "": Caption {
                 property <length> column-width: root.sequence > 0 ? (root.compact ? 42px : 64px) : 126px;
-                width: root.trailing-detail ? min(110px, self.preferred-width) : root.availability-status ? self.preferred-width
+                width: root.trailing-detail ? min(root.trailing-detail-max, self.preferred-width) : root.availability-status ? self.preferred-width
                     : root.playlist-track-row && !root.playable ? max(self.column-width, min(180px, self.preferred-width)) : self.column-width;
                 text: root.detail; horizontal-alignment: root.trailing-detail || root.availability-status || root.sequence > 0 ? right : left;
             }

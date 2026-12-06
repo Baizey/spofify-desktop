@@ -1,220 +1,168 @@
-use std::{path::PathBuf, sync::atomic::AtomicU64};
-
-use serde_json::json;
-
 use super::*;
-use crate::{
-    api::{Api, Origin},
-    personal_bridge::PersonalHub,
-};
+use crate::api::{Api, Origin};
+use serde_json::{Value, json};
 
-fn at(value: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(value).unwrap().to_utc()
+fn now(value: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(value)
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+fn envelope(period: &str, zone: &str) -> Value {
+    let mut value = json!({"period":period,"kind":"tracks","timeZone":zone,
+    "asOf":"2026-03-01T04:31:00Z","totalPlays":5,"items":[
+        {"id":"first","name":"Same title","plays":2,"metadataMissing":true},
+        {"id":"second","name":"Same title","plays":2,"metadataMissing":true}
+    ]});
+    if period != "all" {
+        value["startAt"] = "2026-02-01T05:00:00Z".into();
+        value["endAt"] = "2026-03-01T05:00:00Z".into();
+    }
+    value
+}
+
+fn project(value: Value, period: &str, zone: &Zone) -> Option<Snapshot> {
+    serde_json::from_value::<WireTop>(value)
+        .ok()?
+        .project(period, Kind::Tracks, zone)
 }
 
 #[test]
-fn exact_month_and_year_use_account_zone_not_utc_or_device_time() {
-    let ny = chrono_tz::America::New_York;
-    let utc = chrono_tz::UTC;
-    let month = Selection::default();
-    let year = Selection {
-        year: true,
-        ..month
-    };
-    let bucket = |selection: Selection, instant, zone| {
-        selection.bucket(at(instant), zone, Locale::fr_FR).unwrap()
-    };
-    let before = "2024-04-01T03:59:59.999999999Z";
-    let boundary = "2024-04-01T04:00:00Z";
-    let after = "2024-04-01T04:00:00.000000001Z";
-    assert_eq!(bucket(month, before, utc).0.period, "2024-04");
-    assert_eq!(bucket(month, before, ny).0.period, "2024-03");
-    assert_eq!(bucket(month, before, ny).1, "mars 2024");
-    assert_eq!(bucket(month, boundary, ny).0.period, "2024-04");
-    assert_eq!(bucket(month, after, ny).0.period, "2024-04");
-    let instant = "2025-01-01T02:00:00Z";
-    assert_eq!(bucket(year, instant, utc).0.period, "2025");
-    assert_eq!(bucket(year, instant, ny).0.period, "2024");
-}
-
-#[test]
-fn previous_and_next_span_arbitrary_periods_without_entering_the_future() {
-    let zone = chrono_tz::America::New_York;
-    // UTC has reached February; the account is still in January.
-    let now = at("2025-02-01T04:59:59Z");
-    let period =
-        |selection: Selection| selection.bucket(now, zone, Locale::en_US).unwrap().0.period;
-    let mut selection = Selection::default();
-    selection.step(now, zone, 1);
-    assert_eq!(period(selection), "2025-01");
-    for expected in ["2024-12", "2024-11", "2024-10"] {
-        selection.step(now, zone, -1);
-        assert_eq!(period(selection), expected);
-    }
-    selection.set_unit(true, now, Some(zone));
-    assert_eq!(period(selection), "2024");
-    selection.step(now, zone, -1);
-    assert_eq!(period(selection), "2023");
-    selection.set_unit(false, now, Some(zone));
-    assert_eq!(period(selection), "2023-12");
-    selection.set_unit(true, now, Some(zone));
-    for expected in ["2024", "2025", "2025"] {
-        selection.step(now, zone, 1);
-        assert_eq!(period(selection), expected);
-    }
-    selection.set_unit(false, now, Some(zone));
-    assert_eq!(period(selection), "2025-01");
-    for _ in 0..10 {
-        selection.step(now, zone, -1);
-    }
-    assert_eq!(period(selection), "2024-03");
-    let rolled = at("2025-02-01T05:00:00Z");
+fn exact_zone_and_all_time_envelope_preserve_rank_order() {
+    let utc = Zone::parse("UTC").unwrap();
+    let fixed = Zone::parse("+05:45").unwrap();
+    let all = project(envelope("all", "+05:45"), "all", &fixed).unwrap();
+    assert!(all.bounds.is_none());
+    assert_eq!(all.total, 5);
     assert_eq!(
-        selection
-            .bucket(rolled, zone, Locale::en_US)
-            .unwrap()
-            .0
-            .period,
-        "2024-03"
-    );
-    assert_eq!(
-        selection
-            .bucket(rolled, chrono_tz::UTC, Locale::en_US)
-            .unwrap()
-            .0
-            .period,
-        "2024-03"
-    );
-    assert_eq!(
-        Selection::default()
-            .bucket(rolled, zone, Locale::en_US)
-            .unwrap()
-            .0
-            .period,
-        "2025-02"
-    );
-    let first = at("0001-01-02T00:00:00Z");
-    let mut selection = Selection::default();
-    selection.step(first, zone, -1);
-    assert_eq!(
-        selection
-            .bucket(first, zone, Locale::en_US)
-            .unwrap()
-            .0
-            .period,
-        "0001-01"
-    );
-}
-
-#[test]
-fn periods_and_zone_picker_only_accept_contract_values() {
-    for value in ["0001", "9998", "0001-01", "9998-12"] {
-        assert!(valid_period(value));
-    }
-    for value in [
-        "0000",
-        "9999-01",
-        "2026-1",
-        "2026-00",
-        "2026-13",
-        "2026-11-02",
-        " 2026",
-        "２０２６",
-    ] {
-        assert!(!valid_period(value));
-    }
-    assert_eq!(zones("UTC")[0], "UTC");
-    assert_eq!(zones("new york")[0], "America/New_York");
-    assert_eq!(zones("etc/gmt+11")[0], "Etc/GMT+11");
-    assert!(zones("not/a/valid/name").is_empty());
-    assert!(zones("").len() <= 6);
-    assert!(zones("").iter().all(|zone| zone.parse::<Tz>().is_ok()));
-}
-
-fn envelope(items: serde_json::Value, total: u64) -> serde_json::Value {
-    json!({"period":"2024-03", "kind":"tracks", "timeZone":"America/New_York",
-        "startAt":"2024-03-01T05:00:00Z", "endAt":"2024-04-01T04:00:00Z",
-        "asOf":"2024-04-01T07:00:00.123456789Z", "totalPlays":total, "items":items})
-}
-
-#[test]
-fn envelope_keeps_exact_ids_and_valid_partial_or_empty_results() {
-    let row = |id| {
-        json!({"id":id,"name":"Same title","plays":2,"item":{
-            "id":id,"kind":"track","name":"Same title","hasAudio":true,
-            "albumId":"release","albumName":"Release","coverage":{"tracks":1,"inLibrary":1,"albums":1}
-        }})
-    };
-    let missing = json!({"id":"missing","name":"","plays":1,"metadataMissing":true});
-    let project = |value| {
-        serde_json::from_value::<WireTop>(value)
-            .ok()?
-            .project("2024-03", Kind::Tracks)
-    };
-    let data = project(envelope(json!([row("a"), row("b"), missing]), 5)).unwrap();
-    assert_eq!(
-        data.items
+        all.items
             .iter()
             .map(|rank| rank.id.as_str())
             .collect::<Vec<_>>(),
-        ["a", "b", "missing"]
+        ["first", "second"]
     );
-    let rendered = crate::pages::calendar_row(&data.items[0]);
-    assert!(!rendered.playable && rendered.playback.is_none() && rendered.item.is_none());
-    assert_eq!(
-        rendered.music.album.unwrap().target,
-        Some(crate::pages::Route::Album("release".into()))
+    assert!(project(envelope("all", "+05:45"), "all", &utc).is_none());
+    let mut invalid = envelope("all", "UTC");
+    invalid["startAt"] = Value::Null;
+    assert!(project(invalid, "all", &utc).is_none());
+    let mut invalid = envelope("all", "UTC");
+    invalid["endAt"] = "2026-03-01T00:00:00Z".into();
+    assert!(project(invalid, "all", &utc).is_none());
+    let cal = envelope("2026-02", "UTC");
+    assert!(
+        project(cal.clone(), "2026-02", &utc)
+            .unwrap()
+            .bounds
+            .is_some()
     );
-    let missing = crate::pages::calendar_row(&data.items[2]);
-    assert_eq!(missing.title, "Unavailable track");
-    assert!(!missing.playable && missing.route.is_none() && missing.music.credits.is_empty());
-    assert_eq!(project(envelope(json!([]), 5)).unwrap().total, 5);
-    assert_eq!(project(envelope(json!([]), 0)).unwrap().total, 0);
-    assert!(project(envelope(json!([row("a"), row("a")]), 5)).is_none());
-    assert!(project(envelope(json!([row("a")]), 0)).is_none());
-    assert!(project(envelope(json!(vec![row("a"); 101]), 5)).is_none());
-    let mut invalid = envelope(json!([row("a")]), 5);
-    invalid["items"][0]["item"]["id"] = json!("b");
-    assert!(project(invalid).is_none());
-    let mut invalid = envelope(json!([]), 0);
-    invalid["startAt"] = json!("2024-03-01T00:00:00-05:00");
-    assert!(project(invalid).is_none());
+    let mut invalid = cal.clone();
+    invalid.as_object_mut().unwrap().remove("endAt");
+    assert!(project(invalid, "2026-02", &utc).is_none());
+    let mut invalid = cal;
+    invalid["asOf"] = "2026-03-01T04:31:00+05:45".into();
+    assert!(project(invalid, "2026-02", &utc).is_none());
 }
 
 #[test]
-fn last_good_is_bounded_and_exact_and_successful_empty_replaces_it() {
-    let key = |year, kind, zone| Key {
-        period: format!("{year:04}"),
-        kind,
-        zone,
-    };
-    let tracks = |year| key(year, Kind::Tracks, chrono_tz::UTC);
-    let data = |total| Snapshot {
-        zone: chrono_tz::UTC,
-        start: OffsetDateTime::UNIX_EPOCH,
-        end: OffsetDateTime::UNIX_EPOCH,
-        total,
-        items: Vec::new(),
-    };
-    let mut cache = Cache::default();
-    for year in 2020..=2028 {
-        cache.put(tracks(year), data(57));
+fn period_and_zone_boundaries_are_exact() {
+    for value in ["all", "0001", "9998", "2026-01", "2026-12"] {
+        assert!(valid_period(value));
     }
-    assert_eq!(cache.0.len(), CACHE_BUCKETS);
-    assert!(cache.get(&tracks(2020)).is_none());
-    assert!(
-        cache
-            .get(&key(2028, Kind::Genres, chrono_tz::UTC))
-            .is_none()
+    for value in [
+        "",
+        "ALL",
+        "0000",
+        "9999",
+        "2026-1",
+        "2026-00",
+        "2026-13",
+        "2026-12-01",
+    ] {
+        assert!(!valid_period(value));
+    }
+    for value in ["UTC", "US/Pacific", "+14:00", "-14:00", "+05:45", "+00:00"] {
+        assert_eq!(Zone::parse(value).unwrap().as_str(), value);
+    }
+    for value in [
+        "+14:01", "-14:30", "+00:60", "+2:00", "03:00", "+03.00", " Mars ",
+    ] {
+        assert!(Zone::parse(value).is_none(), "{value}");
+    }
+}
+
+#[test]
+fn explicit_calendar_jumps_are_pinned_and_direct_unit_switches_keep_the_anchor() {
+    let zone = Zone::parse("America/Los_Angeles").unwrap();
+    let mut cal = Calendar::default();
+    let midnight = now("2026-03-01T00:04:00Z");
+    assert_eq!(
+        cal.sync_at(None, Some(Leaf::Month), &zone, midnight)
+            .period_key,
+        "2026-02"
     );
-    assert!(
-        cache
-            .get(&key(2028, Kind::Tracks, chrono_tz::America::New_York))
-            .is_none()
+    cal.select_at("jump", "2026-03", midnight); // future in device zone
+    assert_eq!(
+        cal.sync_at(None, Some(Leaf::Month), &zone, midnight)
+            .period_key,
+        "2026-02"
     );
-    assert_eq!(cache.get(&tracks(2028)).unwrap().total, 57);
-    cache.put(tracks(2028), data(0));
-    assert_eq!(cache.get(&tracks(2028)).unwrap().total, 0);
+    cal.select_at("jump", "2019-04", midnight);
+    cal.select_at("kind", "albums", midnight);
+    let past = cal.sync_at(None, Some(Leaf::Month), &zone, midnight);
+    assert_eq!(past.period_key, "2019-04");
+    let top = cal.sync_at(None, Some(Leaf::Top), &zone, midnight);
+    assert_eq!((top.period_key.as_str(), top.kind), ("all", "albums"));
+    cal.sync_at(None, None, &zone, midnight);
+    assert_eq!(
+        cal.sync_at(None, Some(Leaf::Month), &zone, midnight)
+            .period_key,
+        "2019-04"
+    );
+    assert_eq!(
+        cal.sync_at(None, Some(Leaf::Year), &zone, midnight)
+            .period_key,
+        "2019"
+    );
+    assert_eq!(
+        cal.sync_at(None, Some(Leaf::Month), &zone, midnight)
+            .period_key,
+        "2019-12"
+    );
+    cal.sync_at(None, Some(Leaf::Year), &zone, midnight);
+    cal.select_at("jump", "2026", midnight);
+    assert_eq!(
+        cal.sync_at(None, Some(Leaf::Month), &zone, midnight)
+            .period_key,
+        "2026-02"
+    );
+    let after = now("2026-03-01T09:00:00Z");
+    assert_eq!(
+        cal.sync_at(None, Some(Leaf::Month), &zone, after)
+            .period_key,
+        "2026-03"
+    );
+}
+
+#[tokio::test]
+async fn timezone_change_discards_a_ready_obsolete_fetch_and_does_not_read_its_cache_key() {
+    let utc = Zone::parse("UTC").unwrap();
+    let west = Zone::parse("America/Los_Angeles").unwrap();
+    let instant = now("2026-03-01T04:30:00Z");
+    let mut cal = Calendar::default();
+    let before = cal.sync_at(None, Some(Leaf::Month), &utc, instant);
+    let obsolete = cal.key.clone().unwrap();
+    cal.task = Some((obsolete.clone(), 1, tokio::spawn(std::future::pending())));
+    cal.complete(Some(Ok(project(
+        envelope("2026-03", "UTC"),
+        "2026-03",
+        &utc,
+    )
+    .unwrap())));
+    let after = cal.sync_at(None, Some(Leaf::Month), &west, instant);
+    assert_eq!(after.period_key, "2026-02");
+    assert_ne!(before.scope, after.scope);
+    assert!(cal.cache.get(&obsolete).is_none());
+    assert!(cal.task.is_none() && cal.done.is_none());
 }
 
 #[derive(Deserialize)]
@@ -227,45 +175,77 @@ struct AccountLogin {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Bucket {
-    period: String,
-    start_at: String,
-    end_at: String,
-    total_plays: u64,
-    rankings: std::collections::BTreeMap<String, Vec<ExpectedRank>>,
+struct Ready {
+    origin: String,
+    #[serde(flatten)]
+    account: AccountLogin,
+    other_account: AccountLogin,
+    history_device_top: DeviceTop,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeviceTop {
+    top_path: String,
+    month: Bucket,
+    year: Bucket,
+    all: Bucket,
+    utc_month: Bucket,
+    fixed_offset_month: Bucket,
+    other_month: Bucket,
+    other_year: Bucket,
+    other_all: Bucket,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Bucket {
+    period: String,
+    time_zone: String,
+    start_at: Option<String>,
+    end_at: Option<String>,
+    total_plays: u64,
+    rankings: std::collections::HashMap<String, Vec<ExpectedRank>>,
+}
 #[derive(Deserialize)]
 struct ExpectedRank {
     id: String,
     plays: u64,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Description {
-    top_path: String,
-    preferences_path: String,
-    time_zone: String,
-    default_preferences: WirePreferences,
-    month: Bucket,
-    year: Bucket,
-    other_month: Bucket,
-    other_year: Bucket,
+async fn check_bucket(api: &Api, session: &Session, expected: &Bucket) {
+    let zone = Zone::parse(&expected.time_zone).unwrap();
+    let bounds = expected
+        .start_at
+        .as_deref()
+        .zip(expected.end_at.as_deref())
+        .map(|(start, end)| {
+            (
+                OffsetDateTime::parse(start, &Rfc3339).unwrap(),
+                OffsetDateTime::parse(end, &Rfc3339).unwrap(),
+            )
+        });
+    for kind in [Kind::Tracks, Kind::Artists, Kind::Albums, Kind::Genres] {
+        let data = api
+            .history_top(session, &expected.period, kind, &zone)
+            .await
+            .unwrap();
+        assert_eq!(data.bounds, bounds);
+        assert_eq!(data.total, expected.total_plays);
+        assert_eq!(
+            data.items
+                .iter()
+                .map(|rank| (rank.id.as_str(), rank.plays))
+                .collect::<Vec<_>>(),
+            expected.rankings[kind.as_str()]
+                .iter()
+                .map(|rank| (rank.id.as_str(), rank.plays))
+                .collect::<Vec<_>>()
+        );
+    }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Ready {
-    origin: String,
-    #[serde(flatten)]
-    account: AccountLogin,
-    other_account: AccountLogin,
-    history_calendar: Description,
-}
-
-async fn login(origin: &Origin, account: &AccountLogin, hub: &PersonalHub) -> Access {
-    let api = Arc::new(Api::new(origin.clone()).unwrap());
+async fn login(api: &Api, account: &AccountLogin) -> Session {
     let session = api
         .login_remembered(&account.username, &account.password)
         .await
@@ -274,69 +254,11 @@ async fn login(origin: &Origin, account: &AccountLogin, hub: &PersonalHub) -> Ac
         api.authenticated_account(&session).unwrap().1,
         account.user_id
     );
-    Access {
-        api,
-        session,
-        epoch: 1,
-        offline: false,
-        personal: hub.access(),
-    }
-}
-
-async fn expect_bucket(a: &Access, expected: &Bucket, zone: Tz) -> Snapshot {
-    let parse = |s| OffsetDateTime::parse(s, &Rfc3339).unwrap();
-    let mut tracks = None;
-    for kind in [Kind::Tracks, Kind::Artists, Kind::Albums, Kind::Genres] {
-        let data = a
-            .api
-            .history_top(&a.session, &expected.period, kind)
-            .await
-            .unwrap();
-        assert_eq!(
-            (data.zone, data.start, data.end, data.total),
-            (
-                zone,
-                parse(&expected.start_at),
-                parse(&expected.end_at),
-                expected.total_plays
-            )
-        );
-        assert_eq!(
-            data.items
-                .iter()
-                .map(|r| (r.id.as_str(), r.plays))
-                .collect::<Vec<_>>(),
-            expected.rankings[kind.as_str()]
-                .iter()
-                .map(|r| (r.id.as_str(), r.plays))
-                .collect::<Vec<_>>()
-        );
-        assert!(
-            data.items
-                .iter()
-                .all(|r| !crate::pages::calendar_row(r).playable)
-        );
-        if kind == Kind::Genres {
-            assert!(data.items.iter().all(|r| r.item.is_none()));
-        }
-        if kind == Kind::Tracks {
-            tracks = Some(data);
-        }
-    }
-    tracks.unwrap()
-}
-
-async fn finish(calendar: &mut Calendar, a: &Access, instant: DateTime<Utc>) -> View {
-    let result = tokio::time::timeout(Duration::from_secs(8), calendar.wait())
-        .await
-        .unwrap();
-    assert!(result.is_some());
-    calendar.complete(result);
-    calendar.sync_at(Some(a), true, instant)
+    session
 }
 
 #[tokio::test]
-#[ignore = "requires scripts/acceptance/history_calendar.py and exact Go --history-calendar fixture"]
+#[ignore = "requires scripts/acceptance/history_calendar.py and exact Go --history-device-top fixture"]
 async fn real_go_history_calendar() {
     let ready: Ready =
         serde_json::from_str(&std::env::var("SPOFIFY_HISTORY_CALENDAR_FIXTURE").unwrap()).unwrap();
@@ -347,155 +269,35 @@ async fn real_go_history_calendar() {
             .and_then(|p| p.parse::<u16>().ok())
             .is_some_and(|p| p != 0)
     );
-    assert_eq!(
-        PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap()),
-        std::env::current_dir().unwrap().join("data")
-    );
-    let fixture = ready.history_calendar;
+    let api = Api::new(Origin::parse(&ready.origin).unwrap()).unwrap();
+    let primary = login(&api, &ready.account).await;
+    let other = login(&api, &ready.other_account).await;
+    let fixture = ready.history_device_top;
     assert_eq!(fixture.top_path, TOP_PATH);
-    assert_eq!(fixture.preferences_path, PREFERENCES_PATH);
-    let zone = fixture.time_zone.parse::<Tz>().unwrap();
-    let defaults = fixture.default_preferences.project().unwrap();
     assert_eq!(
-        defaults,
-        Preferences {
-            zone: chrono_tz::UTC,
-            revision: 1
-        }
+        [
+            fixture.month.total_plays,
+            fixture.year.total_plays,
+            fixture.all.total_plays,
+            fixture.utc_month.total_plays,
+            fixture.fixed_offset_month.total_plays
+        ],
+        [6, 11, 15, 7, 7]
     );
-    let origin = Origin::parse(&ready.origin).unwrap();
-    let hub = PersonalHub::default();
-    let access = login(&origin, &ready.account, &hub).await;
-    let epoch = Arc::new(AtomicU64::new(1));
-    hub.bind_cache(Some(&access), &epoch);
-    hub.begin(1, 1);
-    assert_eq!(
-        access
-            .api
-            .history_preferences(&access.session)
-            .await
-            .unwrap(),
-        defaults
-    );
-    assert_eq!(
-        access
-            .api
-            .set_history_time_zone(&access.session, defaults.zone, 1)
-            .await
-            .unwrap(),
-        defaults
-    );
-    let before = at("2024-03-01T04:59:59.999999999Z");
-    let boundary = at("2024-03-01T05:00:00Z");
-    let mut calendar = Calendar::default();
-    assert!(
-        calendar
-            .sync_at(Some(&access), false, before)
-            .data
-            .is_none()
-    );
-    calendar.sync_at(Some(&access), true, before);
-    let view = finish(&mut calendar, &access, before).await;
-    assert_eq!(view.zone, Some(defaults.zone));
-    assert_eq!(calendar.key.as_ref().unwrap().period, "2024-03");
-    let initial = finish(&mut calendar, &access, before).await;
-    let utc = initial.data.unwrap();
-    assert_eq!(
-        utc.start,
-        OffsetDateTime::parse("2024-03-01T00:00:00Z", &Rfc3339).unwrap()
-    );
-
-    // Another writer moves the account zone. A stale desktop write must read
-    // the new state, never replay its proposed zone over the new revision.
-    let changed = access
-        .api
-        .set_history_time_zone(&access.session, zone, 1)
-        .await
-        .unwrap();
-    assert_eq!(changed, Preferences { zone, revision: 2 });
-    calendar.set_zone(&access, &initial.scope, "America/Los_Angeles");
-    assert!(calendar.sync_at(Some(&access), true, before).saving);
-    let conflict = finish(&mut calendar, &access, before).await;
-    assert!(conflict.changed_elsewhere && conflict.data.is_none());
-    assert_eq!(conflict.zone, Some(zone));
-    assert_eq!(calendar.key.as_ref().unwrap().period, "2024-02");
-    calendar.sync_at(Some(&access), true, boundary);
-    assert_eq!(calendar.key.as_ref().unwrap().period, "2024-03");
-    let march = finish(&mut calendar, &access, boundary).await;
-    let tracks = expect_bucket(&access, &fixture.month, zone).await;
-    assert_eq!(march.data.as_deref(), Some(&tracks));
-    assert_ne!(utc.end, tracks.end);
-    assert_ne!(utc.items, tracks.items);
-    assert_eq!(tracks.total, 6);
-    assert!(
-        tracks
-            .items
-            .iter()
-            .any(|r| r.metadata_missing && r.item.is_none())
-    );
-    let named: Vec<_> = tracks.items.iter().filter(|r| r.item.is_some()).collect();
-    assert!(
-        named
-            .iter()
-            .any(|a| named.iter().any(|b| a.id != b.id && a.name == b.name))
-    );
-    assert!(
-        named
-            .iter()
-            .any(|r| r.item.as_ref().is_some_and(|item| !item.has_audio))
-    );
-    assert_eq!(expect_bucket(&access, &fixture.year, zone).await.total, 11);
-    assert_eq!(
-        access
-            .api
-            .history_preferences(&access.session)
-            .await
-            .unwrap(),
-        changed
-    );
-    assert!(
-        !access
-            .api
-            .history_recent(&access.session)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-
-    // Same process, distinct account: the memory result is not inherited even
-    // before the replacement account has issued any Top request.
-    let other_hub = PersonalHub::default();
-    let other = login(&origin, &ready.other_account, &other_hub).await;
-    other_hub.bind_cache(Some(&other), &epoch);
-    other_hub.begin(1, 1);
-    assert!(
-        calendar
-            .sync_at(Some(&other), false, boundary)
-            .data
-            .is_none()
-    );
-    assert_eq!(
-        other.api.history_preferences(&other.session).await.unwrap(),
-        defaults
-    );
-    assert_eq!(
-        expect_bucket(&other, &fixture.other_month, defaults.zone)
-            .await
-            .total,
-        2
-    );
-    assert_eq!(
-        expect_bucket(&other, &fixture.other_year, defaults.zone)
-            .await
-            .total,
-        2
-    );
-    assert_eq!(
-        access
-            .api
-            .history_preferences(&access.session)
-            .await
-            .unwrap(),
-        changed
-    );
+    for expected in [
+        &fixture.month,
+        &fixture.year,
+        &fixture.all,
+        &fixture.utc_month,
+        &fixture.fixed_offset_month,
+    ] {
+        check_bucket(&api, &primary, expected).await;
+    }
+    for expected in [
+        &fixture.other_month,
+        &fixture.other_year,
+        &fixture.other_all,
+    ] {
+        check_bucket(&api, &other, expected).await;
+    }
 }

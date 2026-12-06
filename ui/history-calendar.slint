@@ -1,125 +1,90 @@
-import { Action, Caption, Field, Theme } from "theme.slint";
+import { Action, Caption, Divider, Field, Theme } from "theme.slint";
+import { OverflowMenu } from "overflow-menu.slint";
 
 export struct HistoryTopControls {
-    scope: string, period: string, year: bool, can-previous: bool, can-next: bool, kind: string,
-    zone: string, can-write: bool, saving: bool, message: string, preference-status: string, total: string,
-}
-
-component Choice inherits Action {
-    height: 34px;
-    label-min-inset: 14px;
-    accessible-checkable: true;
-    accessible-checked: self.selected;
+    scope: string, row-scope: string, leaf: string, period: string, period-compact: string, period-key: string, latest: string,
+    can-previous: bool, can-next: bool, kind: string, local-audio: bool, play-failure: string, message: string,
 }
 
 export component HistoryCalendar inherits VerticalLayout {
     in property <HistoryTopControls> state;
+    in property <length> window-height;
     callback command(string, string, string);
-    pure callback zones(string) -> [string];
+    pure callback valid-period(string, string) -> bool;
     callback focused(length, length);
-    property <bool> editing;
-    property <string> edit-scope: root.state.scope;
-    changed edit-scope => { editing = false; }
-    property <bool> can-edit: root.state.can-write;
-    changed can-edit => { if !can-edit { editing = false; } }
-    spacing: 6px;
-    alignment: start;
+    property <bool> calendar: root.state.leaf == "year" || root.state.leaf == "month";
+    property <string> rank-label: root.state.kind == "artists" ? "Artists" : root.state.kind == "albums" ? "Albums" : root.state.kind == "genres" ? "Genres" : "Tracks";
+    property <string> scope: root.state.scope;
+    changed scope => { jump.close(); }
+    spacing: 5px;
 
-    FlexboxLayout {
-        flex-wrap: wrap;
-        spacing: 5px;
-        period-unit := HorizontalLayout {
-            spacing: 4px;
-            month := Choice {
-                text: "Month"; selected: !root.state.year;
-                keyboard-focus-changed(focused) => { if focused { root.focused(self.y, self.height); } }
-                clicked => { root.command(root.state.scope, "unit", "month"); }
-            }
-            Choice {
-                text: "Year"; selected: root.state.year;
-                keyboard-focus-changed(focused) => { if focused { root.focused(self.y, self.height); } }
-                clicked => { root.command(root.state.scope, "unit", "year"); }
+    bar := HorizontalLayout {
+        height: 34px; spacing: 4px;
+        if root.calendar: previous := Action {
+            text: "‹"; height: 34px; width: 23px; quiet: true;
+            enabled: root.state.can-previous;
+            accessible-label: root.state.leaf == "year" ? "Previous year" : "Previous month";
+            keyboard-focus-changed(owns) => { if owns { root.focused(bar.y, bar.height); } }
+            clicked => { root.command(root.state.scope, "period", "previous"); }
+        }
+        if root.calendar: date := Action {
+            text: root.width < 400px ? root.state.period-compact : root.state.period;
+            height: 34px; width: min(130px, root.width * 0.46);
+            quiet: true;
+            accessible-label: "Choose period: " + self.text;
+            accessible-expanded: jump.is-open;
+            keyboard-focus-changed(owns) => { if owns { root.focused(bar.y, bar.height); } }
+            clicked => {
+                if jump.is-open { jump.close(); }
+                else { self.take-focus(); jump.show(); }
             }
         }
-        period-nav := HorizontalLayout {
-            spacing: 4px;
-            Action {
-                text: "‹"; height: 34px; min-width: 26px; quiet: true;
-                accessible-label: root.state.year ? "Previous year" : "Previous month";
-                enabled: root.state.can-previous;
-                keyboard-focus-changed(focused) => { if focused { root.focused(self.y, self.height); } }
-                clicked => { root.command(root.state.scope, "period", "previous"); }
-            }
-            Caption {
-                min-width: 110px;
-                text: root.state.period != "" ? root.state.period : root.state.year ? "Current year" : "Current month";
-                font-weight: 650; color: Theme.text; font-size: 13px * Theme.density;
-                horizontal-alignment: center;
-            }
-            Action {
-                text: "›"; height: 34px; min-width: 26px; quiet: true;
-                accessible-label: root.state.year ? "Next year" : "Next month";
-                enabled: root.state.can-next;
-                keyboard-focus-changed(focused) => { if focused { root.focused(self.y, self.height); } }
-                clicked => { root.command(root.state.scope, "period", "next"); }
+        if root.calendar: next := Action {
+            text: "›"; height: 34px; width: 23px; quiet: true;
+            enabled: root.state.can-next;
+            accessible-label: root.state.leaf == "year" ? "Next year" : "Next month";
+            keyboard-focus-changed(owns) => { if owns { root.focused(bar.y, bar.height); } }
+            clicked => { root.command(root.state.scope, "period", "next"); }
+        }
+        if root.calendar: Rectangle {
+            width: 4px; height: 32px;
+            Divider { y: 4px; width: 1px; height: parent.height - 8px; }
+        }
+        OverflowMenu {
+            text: root.rank-label + "  ⌄"; closed-icon: ""; open-icon: ""; height: 34px;
+            align-menu-left: !root.calendar;
+            label: "Rank by " + root.rank-label; actions: ["Tracks", "Artists", "Albums", "Genres"];
+            context-key: root.scope; window-height: root.window-height;
+            focused => { root.focused(bar.y, bar.height); }
+            action(kind) => {
+                root.command(root.state.scope, "kind", kind == "Artists" ? "artists" : kind == "Albums" ? "albums" : kind == "Genres" ? "genres" : "tracks");
             }
         }
+        Rectangle { horizontal-stretch: 1; }
     }
-
-    FlexboxLayout {
-        flex-wrap: wrap;
-        spacing: 6px;
-        for kind in [{ key: "tracks", title: "Tracks" }, { key: "artists", title: "Artists" },
-                     { key: "albums", title: "Albums" }, { key: "genres", title: "Genres" }]: Choice {
-            text: kind.title; selected: root.state.kind == kind.key;
-            keyboard-focus-changed(focused) => { if focused { root.focused(self.y, self.height); } }
-            clicked => { root.command(root.state.scope, "kind", kind.key); }
-        }
-    }
-
-    if root.state.zone != "" || root.state.total != "": summary := HorizontalLayout {
-        spacing: 8px;
-        Caption {
-            text: root.state.total;
-            min-width: 0px; horizontal-stretch: 1;
-        }
-        if root.state.zone != "": zone := Action {
-            text: root.state.zone + (root.editing ? " ▴" : " ▾");
-            height: 32px; label-min-inset: 14px; leading: true; leading-inset: 8px;
-            width: min(parent.width * 0.70, 216px);
-            enabled: root.state.can-write;
-            accessible-label: "Account time zone: " + root.state.zone;
-            accessible-description: root.editing ? "Expanded" : "Collapsed";
-            clicked => { root.editing = !root.editing; }
-            keyboard-focus-changed(focused) => { if focused { root.focused(summary.y, summary.height); } }
-        }
-    }
+    Divider { }
     if root.state.message != "": Caption { text: root.state.message; min-height: 26px; wrap: word-wrap; }
 
-    if root.editing: form := VerticalLayout {
-        spacing: 4px;
-        property <[string]> matches: root.zones(query.text);
-        property <string> selected: self.matches.length > 0 ? self.matches[0] : "";
-        function choose(zone: string) {
-            root.command(root.state.scope, "zone", zone);
-            root.editing = false;
-            month.take-focus();
+    jump := PopupWindow {
+        x: 23px; y: bar.height + 4px; width: min(230px, root.width - 26px); height: 85px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            width: parent.width; height: parent.height; border-radius: Theme.container-radius;
+            background: Theme.panel; border-color: Theme.line; border-width: 1px;
+            VerticalLayout {
+                padding: 8px; spacing: 4px;
+                input := Field {
+                    height: 34px;
+                    text: root.state.period-key;
+                    field-label: root.state.leaf == "year" ? "Choose a year (YYYY)" : "Choose a month (YYYY-MM)";
+                    init => { self.take-focus(); }
+                    accepted => { if root.valid-period(self.text, root.state.latest) { root.command(root.state.scope, "jump", self.text); jump.close(); } }
+                }
+                Caption {
+                    min-height: 20px;
+                    text: root.valid-period(input.text, root.state.latest) ? "" : "Enter " + (root.state.leaf == "year" ? "YYYY" : "YYYY-MM") + " up to " + root.state.latest;
+                }
+            }
         }
-        query := Field {
-            placeholder-text: "Find a time zone";
-            field-label: "Find an account time zone";
-            init => { self.take-focus(); root.focused(form.y + self.y, self.height); }
-            accepted => { if form.selected != "" { form.choose(form.selected); } }
-        }
-        for name in form.matches: Action {
-            text: name; height: 32px; quiet: true; leading: true;
-            min-width: 0px;
-            clicked => { form.choose(name); }
-            keyboard-focus-changed(focused) => { if focused { root.focused(form.y + self.y, self.height); } }
-        }
-        if form.matches.length == 0: Caption { text: "No matching time zones"; }
-    }
-    if root.state.saving || root.state.preference-status != "": Caption {
-        text: root.state.saving ? "Saving time zone…" : root.state.preference-status;
     }
 }

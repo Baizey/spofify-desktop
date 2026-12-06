@@ -105,6 +105,8 @@ pub(crate) fn project(
         total: Some(rows.len() as u64),
         rows,
         music,
+        ordered_track_play: *route == Route::History
+            && recent.is_some_and(|page| page.ordered_track_play),
         local_audio: true,
         local_collection_playable,
         ..Page::default()
@@ -1318,7 +1320,7 @@ mod tests {
             ..known_track(id, None, None)
         };
         let route = Route::History;
-        let recent = accepted(
+        let mut recent = accepted(
             &route,
             "History",
             vec![
@@ -1328,10 +1330,13 @@ mod tests {
                 known_track("not-an-event", None, None),
             ],
         );
+        recent.ordered_track_play = true;
         let a = recording("a", 1);
         let verified = verified([a.clone(), recording("not-an-event", 1)]);
         let page = project(&route, &verified, &[], Some(&recent)).unwrap();
         assert_eq!(ids(&page), ["a", "a"]);
+        assert!(page.ordered_track_play);
+        assert_eq!(page.ordered_track_rows(1, |_| true), Some(vec![1]));
         assert_eq!(page.rows[0].key, RowKey::HistoryEvent("online:two".into()));
         assert_eq!(page.rows[1].key, RowKey::HistoryEvent("offline:two".into()));
         assert_eq!(page.rows[0].detail, "2026-10-02 · 1:04");

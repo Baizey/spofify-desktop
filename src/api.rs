@@ -862,87 +862,39 @@ impl Api {
         session: &Session,
         period: &str,
         kind: crate::history_calendar::Kind,
+        zone: &crate::history_calendar::Zone,
     ) -> Result<crate::history_calendar::Snapshot, ApiError> {
-        use crate::history_calendar::{TOP_PATH, WireTop, valid_period};
-        if !valid_period(period) {
-            return Err(INVALID_INPUT);
-        }
+        use crate::history_calendar::WireTop;
         self.with_authenticated_network(session, async {
-            let request = self
-                .calendar_request(session, reqwest::Method::GET, TOP_PATH)?
-                .query(&[("period", period), ("kind", kind.as_str())]);
+            let request = self.history_top_request(session, period, kind, zone)?;
             self.calendar_send::<WireTop>(session, request)
                 .await?
-                .project(period, kind)
+                .project(period, kind, zone)
                 .ok_or(INVALID_RESPONSE)
         })
         .await
     }
 
-    pub(crate) async fn history_preferences(
+    fn history_top_request(
         &self,
         session: &Session,
-    ) -> Result<crate::history_calendar::Preferences, ApiError> {
-        self.read_or_write_history_preferences(session, None).await
-    }
-
-    pub(crate) async fn set_history_time_zone(
-        &self,
-        session: &Session,
-        zone: chrono_tz::Tz,
-        expected: u64,
-    ) -> Result<crate::history_calendar::Preferences, ApiError> {
-        self.read_or_write_history_preferences(session, Some((zone, expected)))
-            .await
-    }
-
-    async fn read_or_write_history_preferences(
-        &self,
-        session: &Session,
-        write: Option<(chrono_tz::Tz, u64)>,
-    ) -> Result<crate::history_calendar::Preferences, ApiError> {
-        use crate::history_calendar::{PREFERENCES_PATH, WirePreferences};
-        self.with_authenticated_network(session, async {
-            let method = if write.is_some() {
-                reqwest::Method::PUT
-            } else {
-                reqwest::Method::GET
-            };
-            let mut request = self.calendar_request(session, method, PREFERENCES_PATH)?;
-            if let Some((zone, revision)) = write {
-                request = request
-                    .header("X-CSRF-Token", session.csrf()?.clone())
-                    .json(
-                        &serde_json::json!({"timeZone": zone.name(), "expectedRevision": revision}),
-                    );
-            }
-            let prefs = self
-                .calendar_send::<WirePreferences>(session, request)
-                .await?
-                .project()
-                .ok_or(INVALID_RESPONSE)?;
-            if write.is_some_and(|(zone, expected)| {
-                prefs.zone != zone
-                    || prefs.revision < expected
-                    || prefs.revision > expected.saturating_add(1)
-            }) {
-                return Err(INVALID_RESPONSE);
-            }
-            Ok(prefs)
-        })
-        .await
-    }
-
-    fn calendar_request(
-        &self,
-        session: &Session,
-        method: reqwest::Method,
-        path: &str,
+        period: &str,
+        kind: crate::history_calendar::Kind,
+        zone: &crate::history_calendar::Zone,
     ) -> Result<RequestBuilder, ApiError> {
+        use crate::history_calendar::{TOP_PATH, valid_period};
+        if !valid_period(period) {
+            return Err(INVALID_INPUT);
+        }
         Ok(self
-            .request_with_method(method, self.origin.endpoint(path))?
+            .request(self.origin.endpoint(TOP_PATH))?
             .header(header::CACHE_CONTROL, "no-cache, no-store")
-            .header(header::COOKIE, session.cookie()?.clone()))
+            .header(header::COOKIE, session.cookie()?.clone())
+            .query(&[
+                ("period", period),
+                ("kind", kind.as_str()),
+                ("timeZone", zone.as_str()),
+            ]))
     }
 
     async fn calendar_send<T: serde::de::DeserializeOwned>(

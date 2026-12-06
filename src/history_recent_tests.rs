@@ -5,6 +5,9 @@ use serde_json::json;
 use tokio::time::timeout;
 
 use super::{Reader, rows};
+
+#[path = "history_row_play_fixture.rs"]
+mod history_row_play_fixture;
 use crate::{
     api::{Api, Origin, RememberedLogin, library::HistoryEntry},
     desk::{Access, cached_local_page},
