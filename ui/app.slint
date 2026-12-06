@@ -11,6 +11,8 @@ import { DeviceRow } from "output-picker.slint";
 import { NowPlaying, TimedLyricLine } from "now-playing.slint";
 import { Settings } from "settings.slint";
 import { WorkspaceRail } from "workspace-parts.slint";
+import { HistoryCalendar, HistoryTopControls } from "history-calendar.slint";
+export { HistoryTopControls }
 import { SearchAddChoice, SearchAddPicker, SearchAddProgress, SearchAddRow } from "search-add.slint";
 import "../assets/JetBrainsMono-v2.304-wght.ttf";
 export { ArtistCredit, DeviceRow, ReorderRow, SearchAddChoice, PlaylistListOffline, PlaylistOfflineMark }
@@ -283,6 +285,15 @@ export component AppWindow inherits Window {
     property <bool> is-search: page-kind == "search";
     property <bool> show-search-add: root.signed-in && root.is-search && !root.editor-open;
     property <bool> is-history: page-kind == "history" || page-kind == "recent";
+    in-out property <bool> history-top;
+    property <bool> history-show-top: root.is-history && root.history-top;
+    out property <bool> history-top-visible: root.signed-in && root.history-show-top && !root.editor-open && !root.compact-queue-open;
+    in property <HistoryTopControls> history-top-controls;
+    in property <[BrowseRow]> history-top-rows;
+    callback history-top-visibility(bool);
+    callback history-command(string, string, string, string);
+    pure callback history-zones(string) -> [string];
+    changed history-top-visible => { root.history-top-visibility(root.history-top-visible); }
     property <bool> is-playlist: page-kind == "playlist" || page-kind == "playlist-manual" || page-kind == "playlist-rules";
     property <bool> playlist-detail: self.is-playlist || self.page-kind == "saved-collection";
     property <bool> is-settings: page-kind == "appearance" || page-kind == "settings" || page-kind == "account";
@@ -303,6 +314,7 @@ export component AppWindow inherits Window {
         if !root.signed-in {
             root.compact-queue-open = false;
             root.wide-queue-open = true;
+            root.history-top = false;
             root.form-return = "";
         }
     }
@@ -823,6 +835,8 @@ export component AppWindow inherits Window {
                         property <string> scroll-key: root.page-key != "" ? root.page-key
                             : root.page-kind + "|" + (root.is-search ? root.query : root.catalog-title);
                         property <bool> catalog-results-route: root.is-search || root.page-kind == "album" || root.page-kind == "artist";
+                        property <string> history-scroll-key: root.is-history ? (root.history-show-top ? "top|" + root.history-top-controls.scope : "recent") : "";
+                        changed history-scroll-key => { if self.history-scroll-key != "" { self.set-scroll(0px); } }
                         property <length> scroll-position: self.content-y;
                         changed scroll-position => { root.catalog-scroll-y = self.content-y / 1px; }
                         changed scroll-key => {
@@ -898,7 +912,7 @@ export component AppWindow inherits Window {
                                         padding: detail-hero.with-art ? (main.narrow ? 12px : 20px) : 0px;
                                         Hero {
                                             title: root.is-settings ? "Settings" : root.catalog-title;
-                                            subtitle: root.is-settings ? "" : root.page-kind == "offline" ? "Music saved on this device" + (root.page-subtitle == "" ? "" : " · " + root.page-subtitle) : root.page-subtitle;
+                                            subtitle: root.is-settings || root.is-history ? "" : root.page-kind == "offline" ? "Music saved on this device" + (root.page-subtitle == "" ? "" : " · " + root.page-subtitle) : root.page-subtitle;
                                             section: root.saved-view ? "ON THIS DEVICE" : root.page-kind == "album" ? "ALBUM" : root.page-kind == "artist" ? "ARTIST" : "";
                                             glyph: Copy.mark(root.page-kind);
                                             artwork: root.page-artwork; compact: main.narrow; show-art: detail-hero.with-art;
@@ -937,7 +951,50 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
-                            if root.page-actions.length > 0: FlexboxLayout {
+                            if root.is-history: HorizontalLayout {
+                                spacing: 4px;
+                                Action {
+                                    text: "Recent"; height: 34px; quiet: true; selected: !root.history-show-top;
+                                    accessible-checkable: true; accessible-checked: self.selected;
+                                    clicked => { root.history-top = false; }
+                                }
+                                Action {
+                                    text: "Top"; height: 34px; quiet: true; selected: root.history-show-top;
+                                    accessible-checkable: true; accessible-checked: self.selected;
+                                    clicked => { root.history-top = true; }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            if root.history-show-top: HistoryCalendar {
+                                state: root.history-top-controls;
+                                command(scope, op, value) => { root.history-command(scope, op, value, ""); }
+                                zones(query) => { return root.history-zones(query); }
+                                focused(y, h) => { catalog-scroll.reveal(catalog.y + self.y + y, h); }
+                            }
+                            if root.history-show-top && root.history-top-rows.length > 0: top-list := VerticalLayout {
+                                spacing: 2px;
+                                accessible-role: list;
+                                accessible-label: "Top " + root.history-top-controls.kind;
+                                accessible-item-count: root.history-top-rows.length;
+                                accessible-orientation: vertical;
+                                for row[i] in root.history-top-rows: BrowseLine {
+                                    entry: row; index: i; page-kind: "history-top";
+                                    title-opens-album: self.entry.kind == "track";
+                                    trailing-detail: true;
+                                    align-credit-fallback: true;
+                                    selectable: false;
+                                    paint-left: main.inset; paint-right: main.inset;
+                                    compact: main.width < 435px;
+                                    window-height: root.height;
+                                    menu-key: root.history-top-controls.scope + "|" + row.occurrence-key;
+                                    focused => { catalog-scroll.reveal(catalog.y + top-list.y + self.y, self.height); }
+                                    action(op) => {
+                                        if op == "open" { root.history-command(root.history-top-controls.scope, op, "", row.occurrence-key); }
+                                    }
+                                    page-action(op, id) => { root.history-command(root.history-top-controls.scope, op, id, row.occurrence-key); }
+                                }
+                            }
+                            if !root.history-show-top && root.page-actions.length > 0: FlexboxLayout {
                                 flex-wrap: wrap; spacing: 6px;
                                 for action in root.page-actions: Action {
                                     text: Copy.action-label(action); icon: Copy.action-mark(action); primary: action == "play" || action == "new-manual";
@@ -948,8 +1005,8 @@ export component AppWindow inherits Window {
                                     clicked => { root.catalog-action(action); }
                                 }
                             }
-                            if !root.playlist-detail && root.page-status != "": Notice { text: root.page-status; error: root.page-error; }
-                            if !root.playlist-detail && root.page-busy && root.page-status == "": Caption { text: "Loading…"; }
+                            if !root.history-show-top && !root.playlist-detail && root.page-status != "": Notice { text: root.page-status; error: root.page-error; }
+                            if !root.history-show-top && !root.playlist-detail && root.page-busy && root.page-status == "": Caption { text: "Loading…"; }
                             if root.is-settings: Settings {
                                 account: root.account-label;
                                 version: root.build-version;
@@ -964,7 +1021,7 @@ export component AppWindow inherits Window {
                                 density-changed(scale) => { root.density-changed(scale); }
                                 focused(y, h) => { catalog-scroll.reveal(catalog.y + self.y + y, h); }
                             }
-                            if root.is-history && root.browse-rows.length == 0 && !root.page-busy && !root.page-error: VerticalLayout {
+                            if root.is-history && !root.history-show-top && root.browse-rows.length == 0 && !root.page-busy && !root.page-error: VerticalLayout {
                                 spacing: 12px;
                                 Caption { text: "No recent plays"; font-size: 14px * Theme.density; wrap: word-wrap; }
                                 HorizontalLayout {
@@ -995,14 +1052,14 @@ export component AppWindow inherits Window {
                                     clicked => { root.query = root.catalog-title; shell.edited-search(); search.take-focus(); }
                                 }
                             }
-                            if root.browse-rows.length > 0 && root.page-kind != "playlists" && !root.playlist-detail: Eyebrow {
+                            if !root.history-show-top && root.browse-rows.length > 0 && root.page-kind != "playlists" && !root.playlist-detail: Eyebrow {
                                 height: 30px; color: Theme.muted;
                                 text: root.is-search ? "RESULTS" : root.is-history ? "RECENTLY PLAYED" : root.page-kind == "artist" ? "DISCOGRAPHY"
                                     : root.page-kind == "album" ? "TRACKS" : root.page-kind == "picker" ? "MANUAL PLAYLISTS"
                                     : root.saved-view ? "DOWNLOADED MUSIC" : "";
                             }
                             catalog-list := FocusScope {
-                                visible: !catalog-scroll.catalog-results-route;
+                                visible: !root.history-show-top && !catalog-scroll.catalog-results-route;
                                 min-height: root.playlist-detail ? root.browse-rows.length * self.pitch : other-rows.preferred-height;
                                 focus-on-click: false;
                                 focus-on-tab-navigation: root.playlist-detail && root.browse-rows.length > 0;
@@ -1175,7 +1232,7 @@ export component AppWindow inherits Window {
                                 }
                                 other-rows := VerticalLayout {
                                     x: 0px; y: 0px; width: parent.width; height: self.preferred-height; spacing: 2px;
-                                    for i in (root.playlist-detail || catalog-scroll.catalog-results-route) ? 0 : root.browse-rows.length: shelf-row := VerticalLayout {
+                                    for i in (root.history-show-top || root.playlist-detail || catalog-scroll.catalog-results-route) ? 0 : root.browse-rows.length: shelf-row := VerticalLayout {
                                         property <BrowseRow> entry: root.browse-rows[i];
                                         spacing: 4px;
                                         if shelf-row.entry.section != "": Eyebrow { text: shelf-row.entry.section; height: 27px; }

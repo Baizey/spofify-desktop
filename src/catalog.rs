@@ -341,7 +341,7 @@ impl WireSearchPage {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct WireItem {
+pub(crate) struct WireItem {
     kind: CatalogKind,
     id: String,
     name: Option<String>,
@@ -378,7 +378,7 @@ fn recorded_path<'de, D: serde::Deserializer<'de>>(de: D) -> Result<bool, D::Err
 }
 
 impl WireItem {
-    pub(super) fn project(
+    pub(crate) fn project(
         mut self,
         expected: Option<CatalogKind>,
         legacy_admin: bool,

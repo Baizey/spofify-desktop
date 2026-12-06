@@ -1,11 +1,12 @@
 //! Desktop browsing controller. A single owner accepts navigation and writes;
 //! cancellable reads populate bounded account-scoped snapshots off the UI thread.
 use crate::{
-    AppWindow, ArtistCredit, BrowseRow, PlaylistActions, PlaylistListOffline, PlaylistOfflineMark,
-    PlaylistOfflineState, PlaylistSourceRestore, ReorderRow, SearchAddChoice, SearchAddRow,
-    SearchAddSelection, actions,
+    AppWindow, ArtistCredit, BrowseRow, HistoryTopControls, PlaylistActions, PlaylistListOffline,
+    PlaylistOfflineMark, PlaylistOfflineState, PlaylistSourceRestore, ReorderRow, SearchAddChoice,
+    SearchAddRow, SearchAddSelection, actions,
     api::{Api, ApiError, Session, library::PlaylistKind},
     engine::Command,
+    history_calendar::{self, Calendar},
     pages::{self, Page, Route, RowKey},
     personal::PersonalCommand,
     personal_bridge::{Effect, Link, Mutation, PersonalAccess, Status},
@@ -46,6 +47,11 @@ impl Access {
         self.offline || self.session.is_offline()
     }
 
+    fn history_account(&self) -> Option<(u64, &str, &str)> {
+        let (origin, id) = self.api.bound_account(&self.session).ok()?;
+        Some((self.epoch, origin, id))
+    }
+
     fn same_browse_account(&self, next: &Self) -> bool {
         self.epoch == next.epoch
             && (Arc::ptr_eq(&self.api, &next.api)
@@ -65,6 +71,12 @@ enum Intent {
     Search(String),
     Row(String, usize),
     Page(String, String),
+    Calendar {
+        scope: String,
+        op: String,
+        value: String,
+        row: String,
+    },
     ChooseQuickTarget {
         scope: String,
         id: String,
@@ -346,6 +358,7 @@ struct Stamp {
 pub struct Desk {
     tx: mpsc::Sender<Input>,
     catalog_demand: watch::Sender<Option<CatalogDemand>>,
+    top_visible: watch::Sender<bool>,
     stamp: Arc<Stamp>,
 }
 impl Desk {
@@ -471,6 +484,28 @@ impl Desk {
                 && i >= 0
             {
                 d.submit(&ui, Intent::Row(op.into(), i as usize));
+            }
+        });
+        let d = self.clone();
+        ui.on_history_top_visibility(move |visible| {
+            d.top_visible.send_replace(visible);
+        });
+        self.top_visible.send_replace(ui.get_history_top_visible());
+        ui.on_history_zones(|query| strings(history_calendar::zones(query.as_str())));
+        let (d, w) = (self.clone(), ui.as_weak());
+        ui.on_history_command(move |scope, op, value, row| {
+            if let Some(ui) = w.upgrade()
+                && ui.get_history_top_visible()
+            {
+                d.submit(
+                    &ui,
+                    Intent::Calendar {
+                        scope: scope.into(),
+                        op: op.into(),
+                        value: value.into(),
+                        row: row.into(),
+                    },
+                );
             }
         });
         let d = self.clone();
@@ -2014,8 +2049,15 @@ impl Browser {
         self.page = Arc::default();
         self.message.clear();
         self.error = false;
+        let history_account_changed = self.access.as_ref().and_then(Access::history_account)
+            != access.as_ref().and_then(Access::history_account);
         self.access = access;
-        self.scoped_ui(|ui| {
+        self.scoped_ui(move |ui| {
+            if history_account_changed {
+                ui.set_history_top(false);
+                ui.set_history_top_rows(Default::default());
+                ui.set_history_top_controls(Default::default());
+            }
             ui.set_query("".into());
             clear_form(&ui);
         });
@@ -5336,6 +5378,98 @@ pub(crate) mod playback_fixture {
     }
 }
 
+fn top_route(view: &history_calendar::View, op: &str, value: &str, id: &str) -> Option<Route> {
+    if !matches!(op, "open" | "artist" | "album") {
+        return None;
+    }
+    let rank = view.data.as_ref()?.items.iter().find(|row| row.id == id)?;
+    let row = pages::calendar_row(rank);
+    if op == "open" {
+        return row_open_target(&Route::History, &row).cloned();
+    }
+    let target = pages::music_route(op, value)?;
+    row.music
+        .credits
+        .iter()
+        .chain(row.music.album.iter())
+        .find(|credit| credit.target.as_ref() == Some(&target))?;
+    Some(target)
+}
+
+fn publish_top(b: &Browser, view: &history_calendar::View, prior: Option<&history_calendar::View>) {
+    let controls = HistoryTopControls {
+        scope: view.scope.as_str().into(),
+        period: view.period.as_str().into(),
+        year: view.year,
+        can_previous: view.can_previous,
+        can_next: view.can_next,
+        kind: view.kind.into(),
+        zone: view.zone.map_or("", |zone| zone.name()).into(),
+        can_write: view.can_write,
+        saving: view.saving,
+        message: view.message.into(),
+        preference_status: if view.changed_elsewhere {
+            "Time zone changed elsewhere"
+        } else if view.write_failed {
+            "Time zone change not confirmed"
+        } else {
+            ""
+        }
+        .into(),
+        total: view
+            .data
+            .as_ref()
+            .filter(|data| data.total > 0)
+            .map_or_else(Default::default, |data| {
+                pages::play_count(data.total).into()
+            }),
+    };
+    let replacement = prior
+        .is_none_or(|old| old.data != view.data)
+        .then(|| view.data.clone());
+    b.scoped_ui(move |ui| {
+        if let Some(data) = replacement {
+            let rows = data
+                .iter()
+                .flat_map(|data| &data.items)
+                .map(|rank| {
+                    let row = pages::calendar_row(rank);
+                    let (album_id, album_name) = track_album(&row);
+                    BrowseRow {
+                        occurrence_key: rank.id.as_str().into(),
+                        can_open: row_open_target(&Route::History, &row).is_some(),
+                        kind: row.kind.as_str().into(),
+                        title: row.title.as_str().into(),
+                        subtitle: row.subtitle.as_str().into(),
+                        detail: row.detail.as_str().into(),
+                        credits: artist_credits(&row.music, ""),
+                        album_id: album_id.into(),
+                        album_name: album_name.into(),
+                        ..BrowseRow::default()
+                    }
+                })
+                .collect::<Vec<_>>();
+            let shown = ui.get_history_top_rows();
+            // Count and metadata refreshes should not remount focused rows
+            // when the same exact identities are still in the same order.
+            if ui.get_history_top_controls().scope == controls.scope
+                && shown.row_count() == rows.len()
+                && shown
+                    .iter()
+                    .zip(&rows)
+                    .all(|(old, new)| old.occurrence_key == new.occurrence_key)
+            {
+                for (i, row) in rows.into_iter().enumerate() {
+                    shown.set_row_data(i, row);
+                }
+            } else {
+                ui.set_history_top_rows(ModelRc::new(VecModel::from(rows)));
+            }
+        }
+        ui.set_history_top_controls(controls);
+    });
+}
+
 pub fn start(
     ui: &AppWindow,
     epoch: Arc<AtomicU64>,
@@ -5346,10 +5480,13 @@ pub fn start(
     let (tx, mut inputs) = mpsc::channel(48);
     let (catalog_demand, mut demands) = watch::channel(None);
     let (results, mut updates) = mpsc::channel(8);
+    let (top_visible, mut top_visibility) = watch::channel(false);
+    let reset_top_visibility = top_visible.clone();
     let shown = Arc::new(AtomicU64::new(0));
     let desk = Desk {
         tx,
         catalog_demand,
+        top_visible,
         stamp: Arc::new(Stamp {
             epoch: epoch.clone(),
             shown: shown.clone(),
@@ -5370,14 +5507,25 @@ pub fn start(
             let mut availability = tokio::time::interval(Duration::from_secs(2));
             availability.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut recent = crate::history_recent::Reader::default();
+            let mut calendar = Calendar::default();
+            let mut top_view = None;
             loop {
+                let top = *top_visibility.borrow_and_update() && b.route == Route::History;
                 recent.update(b.access.as_ref().filter(|_| b.route == Route::History));
+                let next_top = calendar.sync(b.access.as_ref(), top);
+                if top_view.as_ref() != Some(&next_top) {
+                    publish_top(&b, &next_top, top_view.as_ref());
+                    top_view = Some(next_top);
+                }
                 let quick_due = b.access.as_ref().and_then(|a| a.personal.quick_view(a.epoch, |view| view.due));
                 let due=b.personal_due.into_iter().chain(b.pending.as_ref().map(|p| p.due)).chain(quick_due).min();
                 tokio::select! { biased;
                     change=access.changed()=>{
                         if change.is_err(){break;}
                         let next=access.borrow_and_update().clone();
+                        if b.access.as_ref().and_then(Access::history_account) != next.as_ref().and_then(Access::history_account) {
+                            reset_top_visibility.send_replace(false);
+                        }
                         if b.access.as_ref().map(|a| a.epoch) != next.as_ref().map(|a| a.epoch) {
                             personal_updates = next.as_ref().map(|a| a.personal.changes());
                         }
@@ -5387,8 +5535,23 @@ pub fn start(
                     _=async { match &mut personal_updates { Some(w) => { let _ = w.changed().await; }, None => std::future::pending().await } }=>b.personal_changed(false),
                     Ok(())=pin_updates.changed()=>b.pins_changed(pin_updates.borrow_and_update().clone()),
                     Some(u)=updates.recv()=>b.result(u),
+                    Ok(())=top_visibility.changed()=>{},
+                    result=calendar.wait()=>calendar.complete(result),
                     _=availability.tick()=>b.check_availability(),
-                    input=inputs.recv()=>{let Some(i)=input else{break;};b.input(i);},
+                    input=inputs.recv()=>{
+                        let Some(i)=input else{break;};
+                        if let Intent::Calendar { scope, op, value, row } = i.intent {
+                            if *top_visibility.borrow() && b.route == Route::History
+                                && let Some(a) = b.access.as_ref().filter(|a| a.epoch == i.epoch && a.usable())
+                                && let Some(view) = top_view.as_ref().filter(|view| view.scope == scope)
+                            {
+                                if op == "zone" { calendar.set_zone(a, &scope, &value); }
+                                else if let Some(target) = top_route(view, &op, &value, &row) {
+                                    b.visit(Navigation::Follow(target));
+                                } else { calendar.select(&op, &value); }
+                            }
+                        } else { b.input(i); }
+                    },
                     Ok(())=demands.changed()=>{
                         let demand = demands.borrow_and_update().clone();
                         if let Some(demand) = demand { b.demand_catalog(demand); }

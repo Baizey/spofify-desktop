@@ -25,6 +25,8 @@ mod collections;
 mod desk;
 #[path = "../src/engine.rs"]
 mod engine;
+#[path = "../src/history_calendar.rs"]
+mod history_calendar;
 #[path = "../src/history_recent.rs"]
 mod history_recent;
 #[path = "../src/local_catalog.rs"]

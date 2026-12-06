@@ -1,0 +1,214 @@
+//! Render the production History UI at a short and a full desktop size.
+//! Run under a private headless compositor; takes an output directory, width, and height.
+use slint::{
+    ComponentHandle, LogicalPosition, Model, ModelRc, Timer, VecModel,
+    platform::{Key, PointerEventButton, WindowEvent},
+};
+use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
+
+fn click(ui: &AppWindow, x: f32, y: f32) {
+    let position = LogicalPosition::new(x, y);
+    let button = PointerEventButton::Left;
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    ui.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    ui.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+}
+
+fn key(ui: &AppWindow, text: slint::SharedString) {
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+slint::include_modules!();
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    let dir = PathBuf::from(args.next().unwrap());
+    let width: u32 = args.next().unwrap().parse()?;
+    let height: u32 = args.next().unwrap().parse()?;
+    let ui = AppWindow::new()?;
+    ui.set_inspection_width(width as f32);
+    ui.set_inspection_height(height as f32);
+    ui.set_signed_in(true);
+    ui.set_page_kind("history".into());
+    ui.set_page_title("History".into());
+    ui.set_browse_rows(ModelRc::new(VecModel::from(vec![BrowseRow {
+        title: "A recent song".into(),
+        kind: "track".into(),
+        detail: "2026-03-01".into(),
+        ..Default::default()
+    }])));
+    ui.set_history_top_controls(HistoryTopControls {
+        scope: "preview".into(),
+        period: "March 2026".into(),
+        kind: "tracks".into(),
+        zone: "America/Los_Angeles".into(),
+        total: "12 plays".into(),
+        can_write: true,
+        can_previous: true,
+        ..Default::default()
+    });
+    ui.set_history_top_rows(ModelRc::new(VecModel::from(vec![
+        BrowseRow {
+            title: "Title linked to its album".into(),
+            kind: "track".into(),
+            detail: "7 plays".into(),
+            album_id: "release".into(),
+            album_name: "The release".into(),
+            credits: ModelRc::new(VecModel::from(vec![ArtistCredit {
+                id: "artist".into(),
+                name: "An artist".into(),
+            }])),
+            ..Default::default()
+        },
+        BrowseRow {
+            title: "Unavailable track".into(),
+            kind: "track".into(),
+            detail: "3 plays".into(),
+            ..Default::default()
+        },
+        BrowseRow {
+            title: "Another song".into(),
+            kind: "track".into(),
+            subtitle: "Another artist".into(),
+            detail: "2 plays".into(),
+            ..Default::default()
+        },
+    ])));
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let received = events.clone();
+    ui.on_history_command(move |scope, op, value, _| {
+        assert_eq!(scope, "preview");
+        received
+            .borrow_mut()
+            .push((op.to_string(), value.to_string()));
+    });
+    ui.on_history_zones(|query| {
+        let values = if query == "ny" {
+            vec!["America/New_York".into()]
+        } else if query.is_empty() {
+            vec!["UTC".into(), "America/Los_Angeles".into()]
+        } else {
+            Vec::new()
+        };
+        ModelRc::new(VecModel::from(values))
+    });
+    let wide = width == 1280;
+    assert!(matches!(width, 480 | 560 | 1280), "use a reviewed width");
+    let weak = ui.as_weak();
+    let timer = Timer::default();
+    let step = std::cell::Cell::new(0);
+    timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_millis(300),
+        move || {
+            let ui = weak.unwrap();
+            let capture = |name| {
+                let pixels = ui.window().take_snapshot().expect("native render");
+                assert_eq!((pixels.width(), pixels.height()), (width, height));
+                image::save_buffer(
+                    dir.join(format!("{width}x{height}-{name}.png")),
+                    pixels.as_bytes(),
+                    width,
+                    height,
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+            };
+            match step.get() {
+                0 => {
+                    capture("recent");
+                    let (x, y) = if wide { (326.0, 183.0) } else { (280.0, 157.0) };
+                    click(&ui, x, y);
+                }
+                1 => {
+                    assert!(ui.get_history_top_visible());
+                    capture("tracks");
+                    let y = if wide { 225.0 } else { 200.0 };
+                    click(&ui, if wide { 494.0 } else { 448.0 }, y);
+                    assert!(events.borrow().is_empty(), "current period cannot advance");
+                    click(&ui, if wide { 350.0 } else { 304.0 }, y);
+                    assert_eq!(
+                        events.borrow_mut().pop(),
+                        Some(("period".into(), "previous".into()))
+                    );
+                    let mut controls = ui.get_history_top_controls();
+                    controls.period = "March 2024".into();
+                    controls.total = "13 plays".into();
+                    controls.can_next = true;
+                    ui.set_history_top_controls(controls);
+                    let mut row = ui.get_history_top_rows().row_data(0).unwrap();
+                    row.detail = "8 plays".into();
+                    ui.get_history_top_rows().set_row_data(0, row);
+                }
+                2 => {
+                    capture("past-refresh");
+                    let (x, y) = if wide { (830.0, 304.0) } else { (382.0, 278.0) };
+                    click(&ui, x, y);
+                }
+                3 => {
+                    key(&ui, "n".into());
+                    key(&ui, "y".into());
+                }
+                4 => {
+                    capture("zone-search");
+                    key(&ui, Key::Return.into());
+                    assert_eq!(
+                        events.borrow_mut().pop(),
+                        Some(("zone".into(), "America/New_York".into()))
+                    );
+                }
+                5 => {
+                    if !wide {
+                        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+                            position: LogicalPosition::new(320.0, 320.0),
+                            delta_x: 0.0,
+                            delta_y: -185.0,
+                        });
+                    }
+                }
+                6 => {
+                    if !wide {
+                        assert!(ui.get_catalog_scroll_y() < -20.0);
+                        capture("scrolled");
+                    }
+                    ui.set_page_kind("album".into());
+                }
+                7 => {
+                    assert!(!ui.get_history_top_visible());
+                    ui.set_page_kind("history".into());
+                    let mut controls = ui.get_history_top_controls();
+                    controls.total = "".into();
+                    controls.message = "No plays in this period".into();
+                    controls.year = true;
+                    controls.can_next = true;
+                    controls.period = "2025".into();
+                    controls.kind = "genres".into();
+                    ui.set_history_top_controls(controls);
+                    ui.set_history_top_rows(ModelRc::default());
+                }
+                8 => {
+                    assert!(ui.get_history_top_visible());
+                    capture("empty");
+                    let mut controls = ui.get_history_top_controls();
+                    controls.can_write = false;
+                    controls.zone = "".into();
+                    controls.message = "Top history unavailable".into();
+                    ui.set_history_top_controls(controls);
+                }
+                _ => {
+                    capture("unavailable");
+                    slint::quit_event_loop().unwrap();
+                }
+            }
+            step.set(step.get() + 1);
+        },
+    );
+    ui.run()?;
+    Ok(())
+}

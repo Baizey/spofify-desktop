@@ -857,6 +857,114 @@ impl Api {
             .header(header::COOKIE, session.cookie()?.clone()))
     }
 
+    pub(crate) async fn history_top(
+        &self,
+        session: &Session,
+        period: &str,
+        kind: crate::history_calendar::Kind,
+    ) -> Result<crate::history_calendar::Snapshot, ApiError> {
+        use crate::history_calendar::{TOP_PATH, WireTop, valid_period};
+        if !valid_period(period) {
+            return Err(INVALID_INPUT);
+        }
+        self.with_authenticated_network(session, async {
+            let request = self
+                .calendar_request(session, reqwest::Method::GET, TOP_PATH)?
+                .query(&[("period", period), ("kind", kind.as_str())]);
+            self.calendar_send::<WireTop>(session, request)
+                .await?
+                .project(period, kind)
+                .ok_or(INVALID_RESPONSE)
+        })
+        .await
+    }
+
+    pub(crate) async fn history_preferences(
+        &self,
+        session: &Session,
+    ) -> Result<crate::history_calendar::Preferences, ApiError> {
+        self.read_or_write_history_preferences(session, None).await
+    }
+
+    pub(crate) async fn set_history_time_zone(
+        &self,
+        session: &Session,
+        zone: chrono_tz::Tz,
+        expected: u64,
+    ) -> Result<crate::history_calendar::Preferences, ApiError> {
+        self.read_or_write_history_preferences(session, Some((zone, expected)))
+            .await
+    }
+
+    async fn read_or_write_history_preferences(
+        &self,
+        session: &Session,
+        write: Option<(chrono_tz::Tz, u64)>,
+    ) -> Result<crate::history_calendar::Preferences, ApiError> {
+        use crate::history_calendar::{PREFERENCES_PATH, WirePreferences};
+        self.with_authenticated_network(session, async {
+            let method = if write.is_some() {
+                reqwest::Method::PUT
+            } else {
+                reqwest::Method::GET
+            };
+            let mut request = self.calendar_request(session, method, PREFERENCES_PATH)?;
+            if let Some((zone, revision)) = write {
+                request = request
+                    .header("X-CSRF-Token", session.csrf()?.clone())
+                    .json(
+                        &serde_json::json!({"timeZone": zone.name(), "expectedRevision": revision}),
+                    );
+            }
+            let prefs = self
+                .calendar_send::<WirePreferences>(session, request)
+                .await?
+                .project()
+                .ok_or(INVALID_RESPONSE)?;
+            if write.is_some_and(|(zone, expected)| {
+                prefs.zone != zone
+                    || prefs.revision < expected
+                    || prefs.revision > expected.saturating_add(1)
+            }) {
+                return Err(INVALID_RESPONSE);
+            }
+            Ok(prefs)
+        })
+        .await
+    }
+
+    fn calendar_request(
+        &self,
+        session: &Session,
+        method: reqwest::Method,
+        path: &str,
+    ) -> Result<RequestBuilder, ApiError> {
+        Ok(self
+            .request_with_method(method, self.origin.endpoint(path))?
+            .header(header::CACHE_CONTROL, "no-cache, no-store")
+            .header(header::COOKIE, session.cookie()?.clone()))
+    }
+
+    async fn calendar_send<T: serde::de::DeserializeOwned>(
+        &self,
+        session: &Session,
+        request: RequestBuilder,
+    ) -> Result<T, ApiError> {
+        let transport = api_auth::auth_probe_transport;
+        let response = self
+            .send_inner(request, Some(session), false, false, transport, None)
+            .await?;
+        if response.status() != 200 {
+            return Err(INVALID_RESPONSE);
+        }
+        tokio::time::timeout(
+            BODY_STALL,
+            decode_with(response, catalog::CATALOG_BODY, transport),
+        )
+        .await
+        .map_err(|_| api_auth::TRANSIENT_NETWORK)?
+    }
+
     pub(crate) async fn track_resource(
         &self,
         session: &Session,
@@ -1623,6 +1731,11 @@ mod tests {
 
     mod auth {
         include!("api_auth_tests.rs");
+    }
+
+    mod calendar {
+        use super::*;
+        include!("api_history_calendar_tests.rs");
     }
 
     const SUMMARY: &str = r#"{"accountId":"a1","username":"listener","role":"user","csrfToken":"csrf-secret","futureField":true}"#;

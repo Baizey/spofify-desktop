@@ -992,6 +992,31 @@ fn catalog_row(item: CatalogItem, context: Option<&Arc<PlaybackContext>>) -> Row
     row
 }
 
+/// Rankings reuse catalog labels and metadata links, not playback grants.
+pub(crate) fn calendar_row(rank: &crate::history_calendar::Rank) -> Row {
+    let mut row = rank
+        .item
+        .clone()
+        .map_or_else(Row::default, |item| catalog_row(item, None));
+    if rank.metadata_missing {
+        row.title = "Unavailable track".into();
+        row.kind = "track".into();
+    } else if !rank.name.is_empty() {
+        row.title = ui_text(&rank.name);
+    } else if row.title.is_empty() {
+        row.title = "Unknown title".into();
+    }
+    row.playable = false;
+    row.playback = None;
+    row.item = None;
+    row.detail = play_count(rank.plays);
+    row
+}
+
+pub(crate) fn play_count(plays: u64) -> String {
+    format!("{plays} {}", if plays == 1 { "play" } else { "plays" })
+}
+
 fn history_row(entry: library::HistoryEntry) -> Row {
     let mut row = catalog_row(entry.track, None);
     let origin = if entry.origin.as_deref() == Some("offline") {
