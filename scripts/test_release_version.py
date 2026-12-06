@@ -119,7 +119,8 @@ class ReleaseVersion(unittest.TestCase):
         tip = self.commit("some change")
         planned = self.plan(tip)
         git(self.root, "tag", "v3.0.1")
-        with (patch.object(workflow, "ROOT", self.root), patch.object(workflow, "upstream", return_value=(17, tip)),
+        with (patch.dict("os.environ", {"GITHUB_SHA": tip}),
+              patch.object(workflow, "ROOT", self.root), patch.object(workflow, "upstream", return_value=(17, tip)),
               patch.object(workflow, "canonical_public_repo"), patch.object(workflow, "main_sha", return_value=tip),
               patch.object(workflow, "read_manifest", return_value=(planned, {})),
               patch.object(workflow, "current_plan", side_effect=lambda sha: self.plan(sha, [release("v3.0.1")])),
@@ -137,19 +138,24 @@ class ReleaseVersion(unittest.TestCase):
         staged = draft | {"assets": [dict(name=asset, digest=f"sha256:{digest}", state="uploaded")]}
         ref = dict(ref="refs/tags/v3.0.1", object=dict(type="commit", sha=candidate))
         complete = staged | dict(draft=False, published_at="2026-01-02T00:00:00Z", html_url="release URL")
-        for stale in (False, True):
-            with (self.subTest(stale=stale), patch.object(workflow, "ROOT", self.root),
-                  patch.object(workflow, "upstream", return_value=(17, candidate)),
+        for stale in (None, "main", "baseline"):
+            with (self.subTest(stale=stale), patch.dict("os.environ", {"GITHUB_SHA": candidate}),
+                  patch.object(workflow, "ROOT", self.root),
+                  patch.object(workflow, "upstream", return_value=(17, self.base)),
                   patch.object(workflow, "canonical_public_repo"),
                   patch.object(workflow, "main_sha", side_effect=[candidate, candidate,
-                                                                 self.base if stale else candidate]),
+                                                                 self.base if stale == "main" else candidate]),
+                  patch.object(workflow, "exact_merged_pr", return_value={"number": 1}) as merged_pr,
                   patch.object(workflow, "read_manifest", return_value=(planned, {asset: digest})),
-                  patch.object(workflow, "current_plan", return_value=planned),
+                  patch.object(workflow, "current_plan", side_effect=[planned, None if stale == "baseline"
+                                                                     else planned]) as plan,
                   patch.object(workflow, "upload_asset") as upload,
                   patch.object(workflow, "api", side_effect=[[], draft, staged] + (
-                      [None] if stale else [ref, staged, complete])) as api):
+                      [staged, None] if stale else [ref, staged, complete])) as api):
                 workflow.publish(self.root)
                 upload.assert_called_once_with(path, self.root / asset)
+                merged_pr.assert_called_once_with(candidate)
+                self.assertEqual(plan.call_args_list, [call(candidate), call(candidate, own_draft_id=43)])
                 if stale:
                     self.assertEqual(api.call_args_list[-1], call(path, "--method", "DELETE"))
                 else:

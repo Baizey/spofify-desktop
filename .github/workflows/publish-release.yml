@@ -24,6 +24,7 @@ jobs:
     permissions:
       actions: read
       contents: write
+      pull-requests: read
     concurrency:
       group: spofify-desktop-release-state-main
       queue: max
@@ -32,7 +33,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: Baizey/spofify-desktop
-          ref: ${{ github.event.workflow_run.head_sha }}
+          # The upstream run selects the artifact, never the privileged code.
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Verify the upstream run and package job

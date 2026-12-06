@@ -79,8 +79,12 @@ def exact_merged_pr(candidate):
     return None
 
 
-def current_plan(candidate):
-    return plan_release(ROOT, candidate, paged("/releases?per_page=100"), resolve_tag)
+def current_plan(candidate, *, own_draft_id=None):
+    releases = paged("/releases?per_page=100")
+    if own_draft_id is not None:
+        releases = [release for release in releases
+                    if not (release["id"] == own_draft_id and release["draft"] is True)]
+    return plan_release(ROOT, candidate, releases, resolve_tag)
 
 
 def output(**values):
@@ -239,14 +243,18 @@ def upload_asset(release_path, path):
 def publish(directory):
     run_id, head = upstream()
     canonical_public_repo()
-    if git(ROOT, "rev-parse", "HEAD").strip() != head:
-        raise ValueError("Publisher is not running from the trusted upstream checkout")
+    publisher = sha(os.environ["GITHUB_SHA"])
+    if git(ROOT, "rev-parse", "HEAD").strip() != publisher:
+        raise ValueError("Publisher is not running from its canonical main snapshot")
+    assert_ancestor(ROOT, head, publisher)
     planned, digests = read_manifest(directory, run_id)
     candidate, version = planned["sha"], planned["version"]
     assert_ancestor(ROOT, head, candidate)
     if not require_current(candidate, planned, replan=True):
         print("Package was superseded; nothing to publish.")
         return
+    if not exact_merged_pr(candidate):
+        raise ValueError("Packaged commit is not the exact merge commit of a main PR")
     tag = f"v{version}"
     if any(ref["ref"] == f"refs/tags/{tag}" for ref in api(f"/git/matching-refs/tags/{tag}")):
         raise ValueError(f"Tag {tag} already exists; do not reuse it")
@@ -277,10 +285,11 @@ def publish(directory):
             raise ValueError("GitHub draft assets do not match the verified package digests")
 
     check_staged()
-    if main_sha() != candidate:
+    if current_plan(candidate, own_draft_id=release_id) != planned or main_sha() != candidate:
         # No public tag exists yet; remove only the very draft we just created and verified.
+        check_staged()
         api(release_path, "--method", "DELETE")
-        print("Main advanced while staging; discarded the never-public draft.")
+        print("Main or the stable release baseline changed; discarded the never-public draft.")
         return
     ref = api("/git/refs", "--method", "POST", "-f", f"ref=refs/tags/{tag}", "-f", f"sha={candidate}")
     if ref["ref"] != f"refs/tags/{tag}" or ref["object"]["type"] != "commit" or ref["object"]["sha"] != candidate:
