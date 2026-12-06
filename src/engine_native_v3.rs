@@ -2960,7 +2960,8 @@ mod tests {
             assert_ne!(repeated.occurrence, state.cursor.occurrence);
             let request = primary(&work);
             native.complete(&state, cx, &mut audio, &request, Some(wav().into()));
-            assert_ne!(audio.run_identity(), Some(first_run));
+            let second_run = audio.run_identity().unwrap();
+            assert_ne!(second_run, first_run);
             consume_eof(&mut output, &audio);
             let before_echo = native.tick(&state, cx, &mut audio);
             if enqueued {
@@ -2993,6 +2994,25 @@ mod tests {
             assert_eq!(advance.to_key, if distinct_row { 3 } else { 1 });
             assert_ne!(advance.to_occurrence, state.cursor.occurrence);
             assert!(native.cursor().unwrap().desired_playing);
+
+            native.report_sent(successor);
+            let third = primary(&work);
+            let next_visit = native.cursor().unwrap().clone();
+            native.complete(
+                &state,
+                Context { revision: 11, ..cx },
+                &mut audio,
+                &third,
+                Some(wav().into()),
+            );
+            let third_run = audio.run_identity().unwrap();
+            assert_ne!(third_run, second_run);
+            assert_ne!(third_run, first_run);
+            state.cursor = next_visit;
+            native.reconcile(&state, Context { revision: 12, ..cx }, &mut audio);
+            assert_eq!(audio.run_identity(), Some(third_run));
+            assert_eq!(native.cursor(), Some(&state.cursor));
+            assert!(output.by_ref().take(40).any(|sample| sample != 0.0));
         }
     }
 
