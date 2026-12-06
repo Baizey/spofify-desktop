@@ -5334,6 +5334,16 @@ pub(crate) mod playback_fixture {
 
     impl DeskHarness {
         pub(crate) async fn on_downloads(access: Access, pins: playlist_pins::Controller) -> Self {
+            let page = downloads_page(&access).await.unwrap();
+            Self::on_page(access, pins, Route::Offline, page)
+        }
+
+        pub(crate) fn on_page(
+            access: Access,
+            pins: playlist_pins::Controller,
+            route: Route,
+            page: Page,
+        ) -> Self {
             let epoch = Arc::new(access.epoch.into());
             let (engine, commands) = mpsc::channel(16);
             let (results, updates) = mpsc::channel(8);
@@ -5347,9 +5357,10 @@ pub(crate) mod playback_fixture {
                 art,
                 pins,
             );
-            browser.page = Arc::new(downloads_page(&access).await.unwrap());
+            browser.page = Arc::new(page);
             browser.access = Some(access);
-            browser.route = Route::Offline;
+            browser.personal_ready = route == Route::History;
+            browser.route = route;
             Self {
                 browser,
                 updates,
