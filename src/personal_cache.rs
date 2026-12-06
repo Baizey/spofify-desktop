@@ -24,6 +24,7 @@ use tokio::sync::watch;
 use crate::{
     api::library::{HistoryEntry, PlaylistSummary},
     desk::Access,
+    history_recent,
     pages::{self, Page, Route},
     personal::{AcceptedPlaylist, Playlist, Snapshot, sort_summaries},
     playlist_pin_store::PUBLICATION_GATE,
@@ -99,6 +100,8 @@ pub(crate) struct Cache {
     pub snapshot_at: u64,
     pub details: HashMap<String, Detail>,
     pub local_recent: Arc<Vec<HistoryEntry>>,
+    #[serde(default)]
+    pub history_recent: history_recent::Retained,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -129,9 +132,17 @@ impl Cache {
 
     pub fn projection(&self, route: &Route) -> Option<Page> {
         match route {
-            Route::History if self.snapshot.is_some() || !self.local_recent.is_empty() => Some(
-                pages::recent(&self.recent(self.snapshot.as_ref().map_or(&[], |s| &s.recent))),
-            ),
+            Route::History
+                if self.history_recent.items.is_some()
+                    || self.snapshot.is_some()
+                    || !self.local_recent.is_empty() =>
+            {
+                Some(pages::recent(&history_recent::rows(
+                    self.history_recent.items.as_deref().map(Vec::as_slice),
+                    self.snapshot.as_ref().map_or(&[], |s| s.recent.as_slice()),
+                    &self.local_recent,
+                )))
+            }
             Route::Playlists | Route::Picker(_) => Some(pages::personal_list(
                 route,
                 &self.snapshot.as_ref()?.playlists,
@@ -277,18 +288,14 @@ impl Cache {
         true
     }
 
-    pub fn recent(&self, online: &[HistoryEntry]) -> Vec<HistoryEntry> {
-        use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-        let mut entries: Vec<_> = self
-            .local_recent
-            .iter()
-            .filter(|local| !online.iter().any(|entry| same_event(entry, local)))
-            .chain(online)
-            .collect();
-        let timestamp =
-            |entry: &HistoryEntry| OffsetDateTime::parse(&entry.played_at, &Rfc3339).ok();
-        entries.sort_by_cached_key(|entry| std::cmp::Reverse(timestamp(entry)));
-        entries.into_iter().take(40).cloned().collect()
+    fn fence_history(&mut self, clear: Option<String>) {
+        if self.history_recent.clear != clear {
+            self.history_recent.items = None;
+            if let Some(snapshot) = &mut self.snapshot {
+                Arc::make_mut(snapshot).recent.clear();
+            }
+            self.history_recent.clear = clear;
+        }
     }
 }
 
@@ -313,7 +320,7 @@ impl Scope {
     pub fn load(&self) -> Cache {
         let result = storage::open_default_existing(ROOT)
             .map_err(io::Error::from)
-            .and_then(|root| self.read(&root));
+            .map(|root| self.load_from(&root));
         match result {
             Ok(cache) => cache,
             Err(error) => {
@@ -325,8 +332,49 @@ impl Scope {
         }
     }
 
-    fn read(&self, root: &OwnedFd) -> io::Result<Cache> {
-        let fd = fs::openat(root, &self.0, FLAGS | OFlags::RDONLY, Mode::empty())?;
+    fn load_from(&self, root: &OwnedFd) -> Cache {
+        let mut cache = match Self::read_value(root, &self.0) {
+            Ok(cache) => cache,
+            Err(error) => {
+                if error.kind() != io::ErrorKind::NotFound {
+                    eprintln!("Unable to read the account library cache: {error}");
+                }
+                Cache::default()
+            }
+        };
+        let clear = match Self::read_value(root, &self.clear_name()) {
+            Ok(clear) => Some(clear),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            // Fail closed on a malformed or inaccessible privacy marker.
+            Err(error) => {
+                eprintln!("Unable to read the account History clear marker: {error}");
+                Some(uuid::Uuid::new_v4().to_string())
+            }
+        };
+        cache.fence_history(clear);
+        cache
+    }
+
+    fn clear_name(&self) -> String {
+        format!("{}.history-clear", self.0)
+    }
+
+    /// Caller holds PUBLICATION_GATE. A separate, small durable fence means
+    /// neither a staged pre-clear cache write nor immediate logout can bring
+    /// the pre-clear server history back from disk.
+    pub fn mark_history_cleared(&self, clear: &str) -> io::Result<()> {
+        self.mark_history_cleared_at(&storage::open_default(ROOT)?, clear)
+    }
+
+    fn mark_history_cleared_at(&self, root: &OwnedFd, clear: &str) -> io::Result<()> {
+        Self::write_value(root, &clear, |stage| {
+            fs::renameat(root, stage, root, self.clear_name())?;
+            Ok(())
+        })
+    }
+
+    fn read_value<T: serde::de::DeserializeOwned>(root: &OwnedFd, name: &str) -> io::Result<T> {
+        let fd = fs::openat(root, name, FLAGS | OFlags::RDONLY, Mode::empty())?;
         let stat = fs::fstat(&fd)?;
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
             || stat.st_uid != geteuid().as_raw()
@@ -341,6 +389,20 @@ impl Scope {
         if !live() {
             return Ok(());
         }
+        Self::write_value(root, cache, |stage| {
+            let _publication = PUBLICATION_GATE.lock().unwrap();
+            if live() {
+                fs::renameat(root, stage, root, &self.0)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn write_value<T: Serialize>(
+        root: &OwnedFd,
+        value: &T,
+        publish: impl FnOnce(&str) -> io::Result<()>,
+    ) -> io::Result<()> {
         let stage = format!(".{}", uuid::Uuid::new_v4());
         let fd = fs::openat(
             root,
@@ -350,16 +412,10 @@ impl Scope {
         )?;
         let result = (|| {
             let mut file = BufWriter::new(File::from(fd));
-            serde_json::to_writer(&mut file, cache)?;
+            serde_json::to_writer(&mut file, value)?;
             file.flush()?;
             file.get_ref().sync_all()?;
-            {
-                let _publication = PUBLICATION_GATE.lock().unwrap();
-                if !live() {
-                    return Ok(());
-                }
-                fs::renameat(root, &stage, root, &self.0)?;
-            }
+            publish(&stage)?;
             fs::fsync(root)?;
             Ok(())
         })();
@@ -487,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn history_matches_event_identity_not_track_identity() {
+    fn history_projection_collapses_repeated_track_after_event_reconciliation() {
         let first = play("event-1", "2026-06-10T10:00:00Z");
         let second = play("event-2", "2026-06-10T10:01:00.001Z");
         let cache = Cache {
@@ -495,8 +551,8 @@ mod tests {
             ..Cache::default()
         };
         assert_eq!(
-            cache.recent(std::slice::from_ref(&first)),
-            vec![second, first]
+            history_recent::rows(None, std::slice::from_ref(&first), &cache.local_recent),
+            vec![second]
         );
     }
 
@@ -512,15 +568,83 @@ mod tests {
         cache.sync_recent(std::slice::from_ref(&server));
         assert!(!cache.record(server.clone()));
         assert_eq!(
-            cache.recent(std::slice::from_ref(&server)),
-            vec![distinct.clone(), server]
+            cache.local_recent.as_slice(),
+            std::slice::from_ref(&distinct)
         );
         cache.sync_recent(&[]);
-        assert_eq!(cache.recent(&[]), vec![distinct]);
+        assert_eq!(cache.local_recent.as_slice(), [distinct]);
 
         let mut local_only = play("v3:shared-visit", "2026-06-10T10:03:00Z");
         local_only.origin = Some("offline".into());
         assert!(cache.record(local_only));
+    }
+
+    #[test]
+    fn recent_scope_uses_the_exact_origin_and_immutable_principal() {
+        use crate::{
+            api::{Api, Origin},
+            personal_bridge::PersonalHub,
+        };
+        let access = |port| {
+            let api = Arc::new(
+                Api::new(Origin::parse(&format!("http://127.0.0.1:{port}")).unwrap()).unwrap(),
+            );
+            Access {
+                epoch: 1,
+                session: api.test_session(),
+                api,
+                offline: false,
+                personal: PersonalHub::default().access(),
+            }
+        };
+        let mut a = access(8081);
+        let first = Scope::new(&a);
+        assert!(first.is_some());
+        a.session.account_id = "other mutable summary".into();
+        assert!(first == Scope::new(&a));
+        assert!(first != Scope::new(&access(8082)));
+    }
+
+    #[test]
+    fn recent_clear_fences_an_old_disk_write_without_dropping_other_local_state() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(uuid::Uuid::new_v4().to_string());
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let dir = storage::open_private(&root).unwrap();
+        let scope = Scope("clear-account".into());
+        let server = play("server-event", "2026-06-10T10:00:00Z");
+        let local = play("unsynced-event", "2026-06-10T10:01:00Z");
+        let mut cache = Cache::default();
+        cache.sync_recent(std::slice::from_ref(&server));
+        assert!(cache.record(local.clone()));
+        cache.history_recent.items = Some(Arc::new(vec![server]));
+        scope.write(&dir, &cache, || true).unwrap();
+        assert!(scope.load_from(&dir).history_recent.items.is_some());
+        scope.mark_history_cleared_at(&dir, "new-clear").unwrap();
+        scope.write(&dir, &cache, || true).unwrap(); // Older writer won its rename after clear.
+        let mut restored = scope.load_from(&dir);
+        assert!(restored.history_recent.items.is_none());
+        assert!(restored.snapshot.as_ref().unwrap().recent.is_empty());
+        assert_eq!(restored.local_recent.as_slice(), [local]);
+        let fresh = play("post-clear", "2026-06-10T10:02:00Z");
+        restored.history_recent.items = Some(Arc::new(vec![fresh.clone()]));
+        scope.write(&dir, &restored, || true).unwrap();
+        assert_eq!(
+            scope
+                .load_from(&dir)
+                .history_recent
+                .items
+                .unwrap()
+                .as_slice(),
+            [fresh]
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -547,11 +671,8 @@ mod tests {
         scope
             .write(&dir, &cache, || !checked.replace(true))
             .unwrap();
-        assert_eq!(scope.read(&dir).unwrap().snapshot_at, 42);
-        assert_eq!(
-            other.read(&dir).err().unwrap().kind(),
-            io::ErrorKind::NotFound
-        );
+        assert_eq!(scope.load_from(&dir).snapshot_at, 42);
+        assert_eq!(other.load_from(&dir).snapshot_at, 0);
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }

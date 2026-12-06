@@ -158,6 +158,7 @@ struct State {
     account_attempt: Option<Attempt>,
     detail_visible: bool,
     cache: Cache,
+    history_revision: u64,
     cache_binding: Option<CacheBinding>,
     replica: Replica,
     quick: QuickAdd,
@@ -177,6 +178,7 @@ impl Default for State {
                 sequence: 0,
             },
             cache: Cache::default(),
+            history_revision: 0,
             cache_binding: None,
             detail_attempts: HashMap::new(),
             account_attempt: None,
@@ -188,6 +190,18 @@ impl Default for State {
     }
 }
 impl State {
+    fn history_access(&self, access: &Access, mode: u64) -> bool {
+        !access.offline
+            && mode & 1 == 0
+            && self.status.epoch == access.epoch
+            && self.cache_binding.as_ref().is_some_and(|binding| {
+                binding.local(access.epoch)
+                    && binding.session.same_grant(&access.session)
+                    && !binding.session.is_expired()
+                    && *binding.session.network_changes().borrow() == mode
+            })
+    }
+
     fn scoped(&self, epoch: u64, generation: u64) -> bool {
         self.status.epoch == epoch && self.status.generation == generation
     }
@@ -443,6 +457,45 @@ impl PersonalAccess {
         }
         let state = self.state.lock().expect("personal state");
         state.status.generation == generation && state.download_basis(epoch, id) == Some(&basis)
+    }
+
+    pub(crate) fn history_stamp(
+        &self,
+        access: &Access,
+        mode: u64,
+    ) -> Option<(u64, Option<String>)> {
+        let state = self.state.lock().expect("personal state");
+        state.history_access(access, mode).then(|| {
+            (
+                state.history_revision,
+                state.cache.history_recent.clear.clone(),
+            )
+        })
+    }
+
+    pub(crate) fn publish_history(
+        &self,
+        access: &Access,
+        mode: u64,
+        clear: Option<&str>,
+        items: Vec<crate::api::library::HistoryEntry>,
+    ) {
+        let _publication = PUBLICATION_GATE.lock().unwrap();
+        let mut state = self.state.lock().expect("personal state");
+        if !state.history_access(access, mode)
+            || state.cache.history_recent.clear.as_deref() != clear
+            || state.cache.history_recent.items.as_deref() == Some(&items)
+        {
+            return;
+        }
+        state.cache.history_recent.items = Some(Arc::new(items));
+        state
+            .cache_binding
+            .as_ref()
+            .unwrap()
+            .writer
+            .publish(&state.cache);
+        self.signal();
     }
 
     pub(crate) fn changes(&self) -> watch::Receiver<u64> {
@@ -1252,6 +1305,8 @@ impl PersonalHub {
             return Ok(None);
         }
         let snapshot = matches!(&update, PersonalUpdate::Snapshot(_));
+        let recent_delta =
+            matches!(&update, PersonalUpdate::Change(change) if change.recent.is_some());
         if !snapshot && state.status.link == Link::Unavailable {
             return Ok(None); // A delta cannot restore personal authority.
         }
@@ -1404,6 +1459,29 @@ impl PersonalHub {
                     if attempt.until <= now {
                         attempt.start(now);
                     }
+                }
+                let known_clear = observation
+                    .as_ref()
+                    .is_some_and(|change| change.emptied_recent);
+                if known_clear {
+                    let clear = uuid::Uuid::new_v4().to_string();
+                    if let Some(binding) = &state.cache_binding
+                        && let Err(error) = binding.scope.mark_history_cleared(&clear)
+                    {
+                        eprintln!("Unable to persist the account History clear marker: {error}");
+                    }
+                    state.cache.history_recent.clear = Some(clear);
+                    state.cache.history_recent.items = None;
+                }
+                if snapshot
+                    || recent_delta
+                        && state
+                            .replica
+                            .snapshot()
+                            .zip(state.cache.snapshot.as_ref())
+                            .is_some_and(|(current, cached)| current.recent != cached.recent)
+                {
+                    state.history_revision = state.history_revision.wrapping_add(1);
                 }
                 if cache_changed || observation.is_some() {
                     let State {

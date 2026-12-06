@@ -3821,7 +3821,7 @@ fn retained_history(access: &Access) -> Option<Page> {
     access.personal.cached_page(access.epoch, &Route::History)
 }
 
-async fn cached_local_page(access: &Access, route: &Route) -> Result<Page, ApiError> {
+pub(crate) async fn cached_local_page(access: &Access, route: &Route) -> Result<Page, ApiError> {
     let page = access
         .personal
         .cached_page(access.epoch, route)
@@ -5369,7 +5369,9 @@ pub fn start(
             b.access_changed(initial);
             let mut availability = tokio::time::interval(Duration::from_secs(2));
             availability.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut recent = crate::history_recent::Reader::default();
             loop {
+                recent.update(b.access.as_ref().filter(|_| b.route == Route::History));
                 let quick_due = b.access.as_ref().and_then(|a| a.personal.quick_view(a.epoch, |view| view.due));
                 let due=b.personal_due.into_iter().chain(b.pending.as_ref().map(|p| p.due)).chain(quick_due).min();
                 tokio::select! { biased;
