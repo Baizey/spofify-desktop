@@ -2511,6 +2511,7 @@ impl Browser {
         let back = matches!(navigation, Navigation::Back);
         let follow = matches!(navigation, Navigation::Follow(_));
         let add_songs = matches!(navigation, Navigation::AddSongs);
+        let online_pin_redirect = matches!(navigation, Navigation::OnlinePin { .. });
         let previous_top = self.trail.top_id();
         let search_title = self.route.is_search()
             && matches!(&navigation, Navigation::Follow(Route::Album(id))
@@ -2599,7 +2600,9 @@ impl Browser {
             self.title_restore = previous_top.and_then(|id| self.title_visits.remove(&id));
             self.add_songs_restore =
                 previous_top.is_some_and(|id| self.add_songs_visits.remove(&id));
-        } else if changed {
+        } else if changed && !online_pin_redirect {
+            // Resolving a Saved pin is part of the same navigation. A Back
+            // restore belongs to the canonical rows, not the Saved shell.
             self.title_restore = None;
             self.add_songs_restore = false;
         }
@@ -5249,6 +5252,39 @@ pub(crate) mod playback_fixture {
         pub(crate) async fn back(&mut self) {
             self.browser.visit(Navigation::Back);
             self.finish_read().await;
+        }
+
+        /// Exercise a Back handoff while the canonical playlist is still
+        /// waiting for its rows, so rendering cannot consume the return yet.
+        pub(crate) async fn check_pin_back_restore(&mut self, row: Option<&pages::Row>) {
+            let playlist = self.browser.route.clone();
+            let title = row.map(|row| TitleOrigin {
+                source: TitleSource::Playlist,
+                key: playlist_occurrence_key(row, &playlist).into_owned(),
+                album: track_album(row).0.into(),
+            });
+            if let Some(title) = &title {
+                assert!(!title.album.is_empty());
+                let album = Route::Album(title.album.clone());
+                self.browser.cache.put(album.clone(), Arc::default());
+                self.browser.visit_from(
+                    Navigation::Follow(album),
+                    Some(TitleOrigin {
+                        source: TitleSource::Playlist,
+                        key: title.key.clone(),
+                        album: title.album.clone(),
+                    }),
+                );
+                assert!(matches!(self.browser.route, Route::Album(_)));
+            } else {
+                self.browser.visit(Navigation::AddSongs);
+                assert!(self.browser.route.is_search());
+            }
+            self.back().await;
+            assert_eq!(self.browser.route, playlist);
+            assert!(self.browser.busy);
+            assert_eq!(self.browser.add_songs_restore, title.is_none());
+            assert_eq!(self.browser.title_restore, title);
         }
 
         pub(crate) fn cache_saved_detail(&mut self, route: Route, page: Page) {

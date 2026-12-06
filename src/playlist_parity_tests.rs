@@ -363,11 +363,13 @@ async fn real_go_playlist_parity() {
         desk.open(&key).await;
         assert_eq!(desk.route(), &Route::Playlist(pid.clone()));
         assert!(matches!(desk.command(), Some(Command::Personal { .. })));
+        desk.check_pin_back_restore(Some(&online.rows[1])).await;
         desk.back().await;
         assert_eq!(desk.route(), &Route::Offline);
         desk.cache_saved_detail(Route::SavedCollection(key.clone()), saved_detail);
         desk.open(&key).await;
         assert_eq!(desk.route(), &Route::Playlist(pid.clone()));
+        desk.check_pin_back_restore(None).await;
         while desk.command().is_some() {}
 
         // Keep the same destination through Work offline and reconnect. With A
