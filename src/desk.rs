@@ -5280,11 +5280,23 @@ pub(crate) mod playback_fixture {
                 self.browser.visit(Navigation::AddSongs);
                 assert!(self.browser.route.is_search());
             }
+            // An admitted playlist summary is enough to hand the Add Songs
+            // restore to Slint. Delay that summary to inspect the pending
+            // return rather than mistaking a delivered event for a lost one.
+            let prior_personal = title.is_none().then(|| {
+                let access = self.browser.access.as_mut().unwrap();
+                let waiting = crate::personal_bridge::PersonalHub::default();
+                waiting.begin(access.epoch, 1);
+                std::mem::replace(&mut access.personal, waiting.access())
+            });
             self.back().await;
             assert_eq!(self.browser.route, playlist);
             assert!(self.browser.busy);
             assert_eq!(self.browser.add_songs_restore, title.is_none());
             assert_eq!(self.browser.title_restore, title);
+            if let Some(personal) = prior_personal {
+                self.browser.access.as_mut().unwrap().personal = personal;
+            }
         }
 
         pub(crate) fn cache_saved_detail(&mut self, route: Route, page: Page) {
