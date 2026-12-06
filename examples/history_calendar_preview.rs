@@ -45,6 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }])));
     ui.set_history_top_controls(HistoryTopControls {
         scope: "preview".into(),
+        row_scope: "showing-1".into(),
         period: "March 2026".into(),
         kind: "tracks".into(),
         zone: "America/Los_Angeles".into(),
@@ -57,6 +58,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         BrowseRow {
             title: "Title linked to its album".into(),
             kind: "track".into(),
+            occurrence_key: "top-first".into(),
+            playable: true,
+            actions: ModelRc::new(VecModel::from(vec!["play".into(), "queue".into()])),
             detail: "7 plays".into(),
             album_id: "release".into(),
             album_name: "The release".into(),
@@ -69,12 +73,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         BrowseRow {
             title: "Unavailable track".into(),
             kind: "track".into(),
+            occurrence_key: "missing".into(),
             detail: "3 plays".into(),
             ..Default::default()
         },
         BrowseRow {
             title: "Another song".into(),
             kind: "track".into(),
+            occurrence_key: "top-last".into(),
+            playable: true,
+            actions: ModelRc::new(VecModel::from(vec!["play".into(), "queue".into()])),
             subtitle: "Another artist".into(),
             detail: "2 plays".into(),
             ..Default::default()
@@ -82,8 +90,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ])));
     let events = Rc::new(RefCell::new(Vec::new()));
     let received = events.clone();
-    ui.on_history_command(move |scope, op, value, _| {
-        assert_eq!(scope, "preview");
+    ui.on_history_command(move |scope, op, value, row| {
+        if row.is_empty() {
+            assert_eq!(scope, "preview");
+        } else {
+            assert_eq!(scope, "showing-1");
+            assert_ne!(row, "missing");
+            if op == "play" || op == "queue" {
+                assert_eq!(row, "top-first");
+            }
+        }
         received
             .borrow_mut()
             .push((op.to_string(), value.to_string()));
@@ -148,6 +164,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 2 => {
                     capture("past-refresh");
+                    if wide {
+                        // Double-click the row body, then Play through the same row's menu.
+                        click(&ui, 535.0, 356.0);
+                        click(&ui, 535.0, 356.0);
+                        assert_eq!(events.borrow_mut().pop(), Some(("play".into(), "".into())));
+                        click(&ui, 928.0, 356.0);
+                        capture("track-menu");
+                        key(&ui, Key::Return.into());
+                        assert_eq!(events.borrow_mut().pop(), Some(("play".into(), "".into())));
+                        click(&ui, 928.0, 356.0);
+                        key(&ui, Key::DownArrow.into());
+                        key(&ui, Key::Return.into());
+                        assert_eq!(events.borrow_mut().pop(), Some(("queue".into(), "".into())));
+                        click(&ui, 535.0, 415.0);
+                        click(&ui, 535.0, 415.0);
+                        assert!(events.borrow().is_empty(), "unavailable row cannot Play");
+                    }
                     let (x, y) = if wide { (830.0, 304.0) } else { (382.0, 278.0) };
                     click(&ui, x, y);
                 }

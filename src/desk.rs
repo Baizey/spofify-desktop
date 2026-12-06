@@ -3360,27 +3360,10 @@ impl Browser {
                 }),
                 None => page.playback.clone(),
             };
-            if let Some(s) = selection {
-                let mut selection = player::Selection::from(s);
-                self.playback(Command::Playback(if op == "play" {
-                    if page.ordered_track_play
-                        && let Some(index) = idx
-                    {
-                        // Both row activation and menu Play resolve against this same showing.
-                        let Some(order) = page.ordered_track_rows(index, |_| true) else {
-                            return;
-                        };
-                        selection = selection.with_ordered_track_ids(
-                            order.into_iter().map(|i| page.rows[i].id.clone()).collect(),
-                        );
-                    }
-                    player::Action::Play {
-                        selection,
-                        shuffle: false,
-                    }
-                } else {
-                    player::Action::Enqueue { selection }
-                }));
+            if let Some(selection) = selection
+                && let Some(action) = showing_action(&page, idx, selection, op == "queue")
+            {
+                self.playback(Command::Playback(action));
             }
             return;
         }
@@ -4829,6 +4812,132 @@ mod tests {
         }
     }
 
+    fn ranked_view(ids: &[&str], kind: history_calendar::Kind) -> history_calendar::View {
+        use serde_json::json;
+        let kind = kind.as_str();
+        let item_kind = match kind {
+            "albums" => "album",
+            "artists" => "artist",
+            _ => "track",
+        };
+        let items: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                json!({
+                    "id":id,"name":"Same title","plays":1,"item":{
+                        "id":id,"kind":item_kind,"name":"Same title","hasAudio":*id != "missing",
+                        "coverage":{"tracks":1,"inLibrary":1,"albums":1}
+                    }
+                })
+            })
+            .collect();
+        let wire: history_calendar::WireTop = serde_json::from_value(json!({
+            "period":"2024-12", "kind":kind, "timeZone":"UTC",
+            "startAt":"2024-12-01T00:00:00Z", "endAt":"2025-01-01T00:00:00Z", "asOf":"2025-01-01T00:00:00Z",
+            "totalPlays": ids.len(), "items":items,
+        })).unwrap();
+        let k = serde_json::from_value(json!(kind)).unwrap();
+        history_calendar::View {
+            scope: "same-bucket".into(),
+            kind,
+            data: Some(Arc::new(wire.project("2024-12", k).unwrap())),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn top_track_click_and_menu_use_showing_order_and_reject_a_refresh_race() {
+        use serde_json::{json, to_value};
+        let mut showing = TopShowing::default();
+        let online = Some((0, false, true));
+        let view = ranked_view(&["A", "missing", "B", "C"], history_calendar::Kind::Tracks);
+        assert!(showing.update(&view, online, None));
+        let token = showing.token();
+        let action = |showing: &TopShowing, token: &str, enqueue| {
+            let index = showing.index(token, "B")?;
+            Some(to_value(showing.online_action(index, enqueue)?.wire().unwrap()).unwrap())
+        };
+        assert_eq!(top_actions(&showing.page.rows[2]), ["play", "queue"]);
+        let expected = json!({"type":"play","shuffle":false,"selection":{
+            "kind":"track","track":{"id":"B"},"orderedTrackIds":["A","missing","B","C"]
+        }});
+        // Body/keyboard Play and menu Play enter the same scoped row action.
+        for _ in 0..2 {
+            assert_eq!(action(&showing, &token, false), Some(expected.clone()));
+        }
+        assert_eq!(
+            action(&showing, &token, true).unwrap()["selection"],
+            json!({"kind":"track","track":{"id":"B"}})
+        );
+        assert!(showing.online_action(1, false).is_none());
+        assert!(!showing.update(&view, online, None));
+        assert_eq!(showing.token(), token);
+        let refreshed = ranked_view(&["C", "B", "A"], history_calendar::Kind::Tracks);
+        assert!(showing.update(&refreshed, online, None));
+        assert!(action(&showing, &token, false).is_none());
+        assert_eq!(
+            action(&showing, &showing.token(), false).unwrap()["selection"]["orderedTrackIds"],
+            json!(["C", "B", "A"])
+        );
+
+        let albums = ranked_view(&["record"], history_calendar::Kind::Albums);
+        showing.update(&albums, online, None);
+        assert!(top_actions(&showing.page.rows[0]).is_empty());
+        assert_eq!(
+            top_route(&albums, "open", "", "record"),
+            Some(Route::Album("record".into()))
+        );
+    }
+
+    #[test]
+    fn retained_top_tracks_only_enable_confirmed_local_rows_and_badges() {
+        let ranked = ranked_view(&["A", "B", "C"], history_calendar::Kind::Tracks);
+        let mut showing = TopShowing::default();
+        showing.update(&ranked, Some((0, false, true)), None);
+        let online = showing.token();
+        let downloads: TopRecords = [0, 1]
+            .into_iter()
+            .map(|i| {
+                let item = showing.page.rows[i].item.clone().unwrap();
+                (
+                    item.id.clone(),
+                    crate::offline::Download {
+                        item,
+                        bytes: 42,
+                        recording: crate::offline::Recording::fixture(),
+                    },
+                )
+            })
+            .collect();
+        let mode = Some((1, true, false));
+        showing.update(&ranked, mode, None);
+        assert!(showing.index(&online, "B").is_none());
+        assert!(
+            showing
+                .page
+                .rows
+                .iter()
+                .all(|row| !row.playable && row.detail == "1 play")
+        );
+        let unknown = showing.token();
+        showing.update(&ranked, mode, Some(&downloads));
+        assert!(showing.index(&unknown, "B").is_none());
+        assert_eq!(
+            showing
+                .page
+                .ordered_track_rows(1, |row| row.local_recording.is_some()),
+            Some(vec![0, 1])
+        );
+        assert!(
+            showing
+                .page
+                .ordered_track_rows(2, |row| row.local_recording.is_some())
+                .is_none()
+        );
+        assert!(showing.page.rows.iter().all(|row| row.playback.is_none()));
+        assert_eq!(showing.page.rows[2].detail, "1 play · Not downloaded");
+    }
+
     #[tokio::test]
     async fn history_row_play_uses_current_showing_and_queue_uses_only_clicked_track() {
         use serde_json::json;
@@ -5477,6 +5586,44 @@ pub(crate) mod playback_fixture {
             self.commands.try_recv().ok()
         }
     }
+
+    pub(crate) fn top_fixture_play(
+        snapshot: history_calendar::Snapshot,
+        selected: &str,
+    ) -> player::Action {
+        let mut showing = TopShowing::default();
+        let view = history_calendar::View {
+            kind: "tracks",
+            data: Some(Arc::new(snapshot)),
+            ..Default::default()
+        };
+        showing.update(&view, Some((0, false, true)), None);
+        let index = showing.index(&showing.token(), selected).unwrap();
+        showing.online_action(index, false).unwrap()
+    }
+}
+
+fn showing_action(
+    page: &Page,
+    index: Option<usize>,
+    selection: pages::PlaybackSelection,
+    enqueue: bool,
+) -> Option<player::Action> {
+    let mut selection = player::Selection::from(selection);
+    if enqueue {
+        return Some(player::Action::Enqueue { selection });
+    }
+    if page.ordered_track_play
+        && let Some(index) = index
+    {
+        let order = page.ordered_track_rows(index, |_| true)?;
+        selection = selection
+            .with_ordered_track_ids(order.into_iter().map(|i| page.rows[i].id.clone()).collect());
+    }
+    Some(player::Action::Play {
+        selection,
+        shuffle: false,
+    })
 }
 
 fn top_route(view: &history_calendar::View, op: &str, value: &str, id: &str) -> Option<Route> {
@@ -5497,9 +5644,220 @@ fn top_route(view: &history_calendar::View, op: &str, value: &str, id: &str) -> 
     Some(target)
 }
 
-fn publish_top(b: &Browser, view: &history_calendar::View, prior: Option<&history_calendar::View>) {
+type TopRecords = HashMap<String, crate::offline::Download>;
+
+#[derive(Default)]
+struct TopDownloads {
+    key: Option<(String, u64, HashSet<String>)>,
+    records: Option<TopRecords>,
+    task: Option<JoinHandle<Result<TopRecords, ApiError>>>,
+    changed: bool,
+}
+
+impl TopDownloads {
+    fn sync(&mut self, access: Option<&Access>, view: &history_calendar::View, refresh: bool) {
+        let key = access.filter(|a| a.local()).and_then(|a| {
+            let data = view.data.as_ref().filter(|_| view.kind == "tracks")?;
+            let ids: HashSet<_> = data
+                .items
+                .iter()
+                .filter(|rank| rank.item.is_some())
+                .map(|rank| rank.id.clone())
+                .collect();
+            (!ids.is_empty()).then(|| {
+                (
+                    view.scope.clone(),
+                    *a.session.network_changes().borrow(),
+                    ids,
+                )
+            })
+        });
+        let new_key = self.key != key;
+        if new_key {
+            if let Some(task) = self.task.take() {
+                task.abort();
+            }
+            self.changed |= self.records.take().is_some();
+            self.key = key;
+        }
+        if (new_key || refresh)
+            && self.task.is_none()
+            && let (Some(a), Some((_, _, ids))) = (access, self.key.as_ref())
+        {
+            let (a, ids) = (a.clone(), ids.clone());
+            self.task = Some(tokio::spawn(async move {
+                crate::collections::browse_tracks(&a, ids).await
+            }));
+        }
+    }
+
+    async fn wait(&mut self) -> Option<TopRecords> {
+        match self.task.as_mut() {
+            Some(task) => task.await.ok().and_then(Result::ok),
+            None => std::future::pending().await,
+        }
+    }
+
+    fn complete(&mut self, records: Option<TopRecords>) {
+        self.task = None;
+        self.changed |= self.records != records;
+        self.records = records;
+    }
+}
+
+impl Drop for TopDownloads {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+#[derive(Default)]
+struct TopShowing {
+    scope: String,
+    serial: u64,
+    mode: Option<(u64, bool, bool)>, // network stamp, local, online playback ready
+    ids: Vec<String>,
+    page: Arc<Page>,
+}
+
+impl TopShowing {
+    fn token(&self) -> String {
+        self.serial.to_string()
+    }
+
+    fn update(
+        &mut self,
+        view: &history_calendar::View,
+        mode: Option<(u64, bool, bool)>,
+        records: Option<&TopRecords>,
+    ) -> bool {
+        let (_, local, online) = mode.unwrap_or_default();
+        let tracks = view.kind == "tracks";
+        let mut ids = Vec::new();
+        let rows: Vec<_> = view
+            .data
+            .iter()
+            .flat_map(|data| &data.items)
+            .map(|rank| {
+                ids.push(rank.id.clone());
+                let mut row = pages::calendar_rank(rank, tracks);
+                let record = (tracks && local && row.kind == "track" && rank.item.is_some())
+                    .then(|| records.and_then(|rows| rows.get(&row.id)))
+                    .flatten();
+                if let Some(record) = record {
+                    row.local_recording = Some(record.recording);
+                    row.item = Some(record.item.clone());
+                    row.playable = true;
+                } else if local || !online {
+                    row.playable = false;
+                }
+                if local {
+                    row.playback = None;
+                    if tracks && rank.item.is_some() && records.is_some() && record.is_none() {
+                        row.detail = pages::join_labels(&row.detail, "Not downloaded");
+                    }
+                }
+                row
+            })
+            .collect();
+        let changed = self.scope != view.scope
+            || self.mode != mode
+            || ids != self.ids
+            || self.page.rows != rows;
+        if self.scope != view.scope
+            || self.mode != mode
+            || ids != self.ids
+            || self.page.ordered_track_play != tracks
+            || self.page.rows.iter().zip(&rows).any(|(old, new)| {
+                old.playable != new.playable
+                    || old.local_recording != new.local_recording
+                    || old.playback != new.playback
+            })
+        {
+            self.serial = self.serial.wrapping_add(1);
+        }
+        self.scope.clone_from(&view.scope);
+        self.mode = mode;
+        self.ids = ids;
+        self.page = Arc::new(Page {
+            rows,
+            ordered_track_play: tracks,
+            local_audio: local,
+            ..Page::default()
+        });
+        changed
+    }
+
+    fn index(&self, token: &str, id: &str) -> Option<usize> {
+        (token == self.token())
+            .then(|| self.ids.iter().position(|row| row == id))
+            .flatten()
+    }
+
+    fn online_action(&self, index: usize, enqueue: bool) -> Option<player::Action> {
+        let row = self.page.rows.get(index).filter(|row| row.playable)?;
+        showing_action(&self.page, Some(index), row.playback.clone()?, enqueue)
+    }
+}
+
+fn top_mode(access: &Access) -> (u64, bool, bool) {
+    let mode = *access.session.network_changes().borrow();
+    let local = access.local();
+    let online = !local
+        && access
+            .personal
+            .history_calendar_stamp(access, mode)
+            .is_some_and(|(_, revision)| revision.is_some());
+    (mode, local, online)
+}
+
+fn top_play(b: &mut Browser, access: Access, showing: &TopShowing, index: usize, enqueue: bool) {
+    if b.writing || showing.mode != Some(top_mode(&access)) || !showing.page.rows[index].playable {
+        return;
+    }
+    let page = showing.page.clone();
+    if !page.local_audio {
+        if let Some(action) = showing.online_action(index, enqueue) {
+            b.playback(Command::Playback(action));
+        }
+        return;
+    }
+    let id = page.rows[index].id.clone();
+    b.cancel();
+    b.writing = true;
+    b.silent_read = true;
+    b.busy = true;
+    let (tx, serial) = (b.results.clone(), b.serial);
+    b.task = Some(tokio::spawn(async move {
+        let result = saved::play(&access, &Route::History, &page, Some(index), enqueue).await;
+        let _ = tx
+            .send(Delivery {
+                serial,
+                result: Update::Local(id, result),
+            })
+            .await;
+    }));
+}
+
+fn top_actions(row: &pages::Row) -> Vec<&'static str> {
+    if row.playable {
+        vec!["play", "queue"]
+    } else {
+        Vec::new()
+    }
+}
+
+fn publish_top(
+    b: &Browser,
+    view: &history_calendar::View,
+    showing: &TopShowing,
+    replace_rows: bool,
+) {
     let controls = HistoryTopControls {
         scope: view.scope.as_str().into(),
+        row_scope: showing.token().into(),
         period: view.period.as_str().into(),
         year: view.year,
         can_previous: view.can_previous,
@@ -5525,20 +5883,20 @@ fn publish_top(b: &Browser, view: &history_calendar::View, prior: Option<&histor
                 pages::play_count(data.total).into()
             }),
     };
-    let replacement = prior
-        .is_none_or(|old| old.data != view.data)
-        .then(|| view.data.clone());
+    let replacement = replace_rows.then(|| (showing.page.clone(), showing.ids.clone()));
     b.scoped_ui(move |ui| {
-        if let Some(data) = replacement {
-            let rows = data
+        if let Some((page, ids)) = replacement {
+            let rows = page
+                .rows
                 .iter()
-                .flat_map(|data| &data.items)
-                .map(|rank| {
-                    let row = pages::calendar_row(rank);
-                    let (album_id, album_name) = track_album(&row);
+                .zip(&ids)
+                .map(|(row, id)| {
+                    let (album_id, album_name) = track_album(row);
                     BrowseRow {
-                        occurrence_key: rank.id.as_str().into(),
-                        can_open: row_open_target(&Route::History, &row).is_some(),
+                        occurrence_key: id.as_str().into(),
+                        playable: row.playable,
+                        actions: strings(top_actions(row)),
+                        can_open: row_open_target(&Route::History, row).is_some(),
                         kind: row.kind.as_str().into(),
                         title: row.title.as_str().into(),
                         subtitle: row.subtitle.as_str().into(),
@@ -5610,12 +5968,20 @@ pub fn start(
             let mut recent = crate::history_recent::Reader::default();
             let mut calendar = Calendar::default();
             let mut top_view = None;
+            let mut top_showing = TopShowing::default();
+            let mut top_downloads = TopDownloads::default();
+            let mut scan_top = false;
             loop {
                 let top = *top_visibility.borrow_and_update() && b.route == Route::History;
                 recent.update(b.access.as_ref().filter(|_| b.route == Route::History));
                 let next_top = calendar.sync(b.access.as_ref(), top);
-                if top_view.as_ref() != Some(&next_top) {
-                    publish_top(&b, &next_top, top_view.as_ref());
+                let top_access = b.access.as_ref().filter(|_| top);
+                let mode = top_access.map(top_mode);
+                top_downloads.sync(top_access, &next_top, std::mem::take(&mut scan_top));
+                let availability_changed = std::mem::take(&mut top_downloads.changed);
+                if top_view.as_ref() != Some(&next_top) || top_showing.mode != mode || availability_changed {
+                    let replace_rows = top_showing.update(&next_top, mode, top_downloads.records.as_ref());
+                    publish_top(&b, &next_top, &top_showing, replace_rows);
                     top_view = Some(next_top);
                 }
                 let quick_due = b.access.as_ref().and_then(|a| a.personal.quick_view(a.epoch, |view| view.due));
@@ -5638,18 +6004,25 @@ pub fn start(
                     Some(u)=updates.recv()=>b.result(u),
                     Ok(())=top_visibility.changed()=>{},
                     result=calendar.wait()=>calendar.complete(result),
-                    _=availability.tick()=>b.check_availability(),
+                    records=top_downloads.wait()=>top_downloads.complete(records),
+                    _=availability.tick()=>{ b.check_availability(); scan_top = true; },
                     input=inputs.recv()=>{
                         let Some(i)=input else{break;};
                         if let Intent::Calendar { scope, op, value, row } = i.intent {
                             if *top_visibility.borrow() && b.route == Route::History
-                                && let Some(a) = b.access.as_ref().filter(|a| a.epoch == i.epoch && a.usable())
-                                && let Some(view) = top_view.as_ref().filter(|view| view.scope == scope)
+                                && let Some(a) = b.access.clone().filter(|a| a.epoch == i.epoch && a.usable())
+                                && let Some(view) = top_view.as_ref()
                             {
-                                if op == "zone" { calendar.set_zone(a, &scope, &value); }
-                                else if let Some(target) = top_route(view, &op, &value, &row) {
-                                    b.visit(Navigation::Follow(target));
-                                } else { calendar.select(&op, &value); }
+                                if row.is_empty() && view.scope == scope {
+                                    if op == "zone" { calendar.set_zone(&a, &scope, &value); }
+                                    else { calendar.select(&op, &value); }
+                                } else if let Some(index) = top_showing.index(&scope, &row) {
+                                    if matches!(op.as_str(), "play" | "queue") {
+                                        top_play(&mut b, a, &top_showing, index, op == "queue");
+                                    } else if let Some(target) = top_route(view, &op, &value, &row) {
+                                        b.visit(Navigation::Follow(target));
+                                    }
+                                }
                             }
                         } else { b.input(i); }
                     },

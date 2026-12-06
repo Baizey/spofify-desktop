@@ -1020,8 +1020,12 @@ fn catalog_row(item: CatalogItem, context: Option<&Arc<PlaybackContext>>) -> Row
     row
 }
 
-/// Rankings reuse catalog labels and metadata links, not playback grants.
+/// Entity rankings navigate; only a Top Tracks showing can issue track Play.
 pub(crate) fn calendar_row(rank: &crate::history_calendar::Rank) -> Row {
+    calendar_rank(rank, false)
+}
+
+pub(crate) fn calendar_rank(rank: &crate::history_calendar::Rank, track_play: bool) -> Row {
     let mut row = rank
         .item
         .clone()
@@ -1034,9 +1038,11 @@ pub(crate) fn calendar_row(rank: &crate::history_calendar::Rank) -> Row {
     } else if row.title.is_empty() {
         row.title = "Unknown title".into();
     }
-    row.playable = false;
-    row.playback = None;
-    row.item = None;
+    if !track_play || row.kind != "track" || rank.metadata_missing {
+        row.playable = false;
+        row.playback = None;
+        row.item = None;
+    }
     row.detail = play_count(rank.plays);
     row
 }

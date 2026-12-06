@@ -3,7 +3,10 @@
 use super::{Account, Description, login, visible_ids};
 use crate::{
     api::Origin,
-    desk::{Access, playback_fixture::DeskHarness},
+    desk::{
+        Access,
+        playback_fixture::{DeskHarness, top_fixture_play},
+    },
     engine::Command,
     history_recent::PATH,
     pages::{self, Route},
@@ -246,6 +249,48 @@ async fn desktop_history_row_play() {
         .await
         .expect("Go fixture rejects unavailable selected track");
         assert_eq!(room.confirmed().unwrap().current().unwrap().id, selected);
+
+        if std::env::var_os("SPOFIFY_HISTORY_ROW_PLAY_TOP").is_some() {
+            let top = access
+                .api
+                .history_top(
+                    &access.session,
+                    "2024",
+                    crate::history_calendar::Kind::Tracks,
+                )
+                .await
+                .unwrap();
+            // Tie order is authoritative: compute the expected traversal from the displayed response.
+            let mut expected = top
+                .items
+                .iter()
+                .filter(|rank| rank.item.as_ref().is_some_and(|item| item.has_audio))
+                .map(|rank| rank.id.clone())
+                .collect::<Vec<_>>();
+            assert!(top.items.len() >= 3 && expected.len() >= 2);
+            let offset = expected.iter().position(|id| id == &selected).unwrap();
+            expected.rotate_left(offset);
+            let play = top_fixture_play(top, &selected).wire().unwrap();
+            let basis = room.basis(&play).unwrap();
+            let id = controller
+                .command(generation, basis.clone(), play.clone())
+                .unwrap();
+            assert!(room.register(id.clone(), basis, play));
+            for (peer, room) in [(&mut owner, &mut owner_room), (&mut controller, &mut room)] {
+                replacement(peer, room, &id, &selected).await;
+                let state = room.confirmed().unwrap();
+                assert_eq!(state.current().unwrap().id, selected);
+                assert_eq!(
+                    state
+                        .queue
+                        .iter()
+                        .map(|r| r.id.as_str())
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+                assert_eq!(state.collection_first, 0);
+            }
+        }
 
         // In the private profile, download the real fixture recordings, then gate all HTTP.
         for row in page.rows.iter().filter(|row| row.playable) {

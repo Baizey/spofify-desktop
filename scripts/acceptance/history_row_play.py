@@ -20,6 +20,7 @@ def main():
     parser.add_argument("--desktop-test-binary", type=Path, required=True,
                         help="spofify_desktop-* executable from cargo test --bin spofify-desktop --no-run")
     parser.add_argument("--temp-parent", type=Path, help="directory supporting SQLite and hard links (e.g. /dev/shm)")
+    parser.add_argument("--verify-top", action="store_true", help="also play Top Tracks using the combined Go Calendar fixture")
     args = parser.parse_args()
     desktop = args.desktop_test_binary.resolve(strict=True)
     for binary, revision, flag, field in (
@@ -36,6 +37,8 @@ def main():
                 if field not in ready:
                     raise Failure(f"Go readiness descriptor does not contain {field}")
                 env["SPOFIFY_HISTORY_ROW_PLAY_FIXTURE"] = json.dumps(ready)
+                if args.verify_top and field == "historyRowPlay":
+                    env["SPOFIFY_HISTORY_ROW_PLAY_TOP"] = "1"
                 name = "history_recent::tests::history_row_play_fixture::desktop_history_row_play"
                 result = subprocess.run([str(desktop), "--ignored", "--exact", "--color", "never", name],
                                         cwd=root, env=env, timeout=60, stdout=subprocess.PIPE, text=True)

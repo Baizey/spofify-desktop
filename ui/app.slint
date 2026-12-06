@@ -982,16 +982,14 @@ export component AppWindow inherits Window {
                                     title-opens-album: self.entry.kind == "track";
                                     trailing-detail: true;
                                     align-credit-fallback: true;
-                                    selectable: false;
+                                    selectable: self.entry.playable;
                                     paint-left: main.inset; paint-right: main.inset;
                                     compact: main.width < 435px;
                                     window-height: root.height;
-                                    menu-key: root.history-top-controls.scope + "|" + row.occurrence-key;
+                                    menu-key: root.history-top-controls.row-scope + "|" + row.occurrence-key;
                                     focused => { catalog-scroll.reveal(catalog.y + top-list.y + self.y, self.height); }
-                                    action(op) => {
-                                        if op == "open" { root.history-command(root.history-top-controls.scope, op, "", row.occurrence-key); }
-                                    }
-                                    page-action(op, id) => { root.history-command(root.history-top-controls.scope, op, id, row.occurrence-key); }
+                                    action(op) => { root.history-command(root.history-top-controls.row-scope, op, "", row.occurrence-key); }
+                                    page-action(op, id) => { root.history-command(root.history-top-controls.row-scope, op, id, row.occurrence-key); }
                                 }
                             }
                             if !root.history-show-top && root.page-actions.length > 0: FlexboxLayout {
