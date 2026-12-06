@@ -88,6 +88,15 @@ pub(crate) async fn saved_rows(access: &Access) -> Result<(Vec<Row>, Option<ApiE
     Ok((rows, warning))
 }
 
+/// Resolve the owner of a Saved playlist without consulting local audio.
+/// Legacy Saved catalog collections do not have a playlist target.
+pub(crate) async fn online_target(access: &Access, id: &str) -> Result<Option<Target>, ApiError> {
+    Ok(record(access, id)
+        .await?
+        .filter(|r| r.wanted)
+        .map(|r| r.target))
+}
+
 pub(crate) async fn detail(access: &Access, id: &str) -> Result<Page, ApiError> {
     let Some(record) = record(access, id).await? else {
         return collections::detail(access, id).await;

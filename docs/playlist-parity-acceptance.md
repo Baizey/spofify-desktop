@@ -24,10 +24,13 @@ require a private tmpfs for `TMPDIR` so strict file mode and mmap checks work.
 
 The case checks the full fenced manual/derived order, duplicate identities,
 metadata-only exclusion, missing published audio, stale cursor and media version
-rejection, and both remote and local account isolation. Production socket playback
-selects the second copy of A; production pinning saves A,A,B and preserves B's
-display-only artist label. A socket edit then adds a published track with no
-file to that same playlist. Reconnect triggers the real refresh, which must not
+rejection, and both remote and local account isolation. Production pinning saves
+A,A,B and preserves B's display-only artist label. After removing A's download,
+the Desktop browse controller opens the live playlist from Saved, including on
+Back/revisit with a cached Saved projection. Work offline admits only B. After
+reconnect, the controller sends live Play and Queue selections and Go selects
+the second A; Desktop opens its stream without a local copy. A socket edit then
+adds a published track with no file to that same playlist. Reconnect triggers the real refresh, which must not
 replace the prior membership or provenance. In Work offline the pin is reopened
 from disk and local playback admission verifies and selects the original second A.
 Offline sign-out revokes further local admission.
