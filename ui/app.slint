@@ -700,7 +700,10 @@ export component AppWindow inherits Window {
                 kind: root.page-kind; account: root.account-label; compact: root.compact;
                 locked: root.editor-open;
                 history-leaf: root.history-leaf;
-                history-changed(leaf) => { root.history-leaf = leaf; }
+                history-changed(leaf) => {
+                    if root.compact-queue-open { shell.hide-queue(false); }
+                    root.history-leaf = leaf;
+                }
                 navigate(target) => { shell.route(target); }
             }
             main := Rectangle {

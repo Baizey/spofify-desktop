@@ -205,6 +205,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         events.borrow_mut().pop(),
                         Some(("kind".into(), "tracks".into(), "".into()))
                     );
+                    if narrow {
+                        click(&ui, width as f32 - 175.0, height as f32 - 119.0);
+                        assert!(!ui.get_history_top_visible(), "compact Queue covers Top");
+                        capture("compact-queue");
+                        click(&ui, 65.0, 190.0);
+                        assert!(
+                            ui.get_history_top_visible(),
+                            "sidebar Month dismisses Queue"
+                        );
+                        assert_eq!(ui.get_history_ranked_leaf(), "month");
+                        assert_eq!(ui.get_history_top_controls().period_key, "2026-12");
+                        capture("month-from-queue");
+                        click(&ui, 65.0, 137.0);
+                        assert_eq!(ui.get_history_ranked_leaf(), "top");
+                    }
                 }
                 5 => {
                     let (x, y) = (if narrow { 330.0 } else { 520.0 }, 145.0);

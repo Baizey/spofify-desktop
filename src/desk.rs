@@ -4950,6 +4950,45 @@ mod tests {
     }
 
     #[test]
+    fn ready_local_top_play_cannot_dispatch_after_switching_ranked_leaves() {
+        let api =
+            Arc::new(Api::new(crate::api::Origin::parse("http://127.0.0.1:1").unwrap()).unwrap());
+        let session = api.test_session();
+        session.set_offline(true);
+        let access = Access {
+            epoch: 7,
+            api,
+            session,
+            offline: true,
+            personal: crate::personal_bridge::PersonalHub::default().access(),
+        };
+        let accepted = history_calendar::View {
+            scope: "top-showing".into(),
+            leaf: "top",
+            ..Default::default()
+        };
+        let mut local = TopLocalPlayback::default();
+        let live =
+            |leaf| top_local_live_binding(Some(&access), Some(&accepted), leaf, access.epoch);
+        local.sync(live("top"));
+        assert!(local.binding.is_some());
+        let result = || Some(("B".into(), Ok(Command::Playback(player::Action::Next))));
+        let mut downloads = TopDownloads::default();
+        let mut refresh = false;
+        // The visibility watch has changed, but Desk has not applied the new view yet.
+        assert!(
+            local
+                .finish(result(), live("month"), &mut downloads, &mut refresh)
+                .is_none()
+        );
+        assert!(!refresh && local.notice().is_empty());
+        assert!(matches!(
+            local.finish(result(), live("top"), &mut downloads, &mut refresh),
+            Some(Command::Playback(player::Action::Next))
+        ));
+    }
+
+    #[test]
     fn disappeared_top_recording_notices_and_rechecks_only_its_live_showing() {
         let ranked = ranked_view(&["A", "B"], history_calendar::Kind::Tracks);
         let mut showing = TopShowing::default();
@@ -5934,6 +5973,16 @@ fn top_local_binding(access: Option<&Access>, scope: &str, epoch: u64) -> Option
     })
 }
 
+fn top_local_live_binding(
+    access: Option<&Access>,
+    accepted: Option<&history_calendar::View>,
+    visible_leaf: &str,
+    epoch: u64,
+) -> Option<TopLocalBinding> {
+    let accepted = accepted.filter(|view| !visible_leaf.is_empty() && view.leaf == visible_leaf)?;
+    top_local_binding(access, &accepted.scope, epoch)
+}
+
 #[derive(Default)]
 struct TopLocalPlayback {
     binding: Option<TopLocalBinding>,
@@ -6192,9 +6241,12 @@ pub fn start(
                     result=calendar.wait()=>calendar.complete(result),
                     records=top_downloads.wait()=>top_downloads.complete(records),
                     result=top_local.wait()=>{
-                        let live = top_local_binding(
-                            b.access.as_ref().filter(|_| !top_visibility.borrow().is_empty() && b.route == Route::History),
-                            &top_showing.scope, b.epoch.load(Ordering::SeqCst),
+                        // A UI leaf change can arrive after this select polled the visibility
+                        // watch. Hold the live leaf through final synchronous command admission.
+                        let visible_leaf = top_visibility.borrow();
+                        let live = top_local_live_binding(
+                            b.access.as_ref().filter(|_| b.route == Route::History),
+                            top_view.as_ref(), &visible_leaf, b.epoch.load(Ordering::SeqCst),
                         );
                         if let Some(command) = top_local.finish(result, live, &mut top_downloads, &mut scan_top) {
                             b.playback(command);
