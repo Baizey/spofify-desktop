@@ -27,6 +27,7 @@ use crate::{
 };
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
+const MAX_PIN_ATTEMPTS: u8 = 3;
 const STALE: ApiError = error("The account or connection changed. Try again.");
 const OFFLINE: ApiError = error("Saving this playlist requires a connection.");
 const DETAIL_CHANGED: ApiError = error("This playlist is still updating.");
@@ -143,13 +144,17 @@ impl Status {
     }
 }
 
-// A durable save stays pending under first-party backpressure. Its existing
-// reconciliation schedule can try again without putting a rate error in the UI.
-fn retry_feedback(error: ApiError) -> (Phase, Option<&'static str>) {
-    if error.status == 429 {
-        return (Phase::Pending, None);
-    }
-    let hint = (!error.expired && !matches!(error.status, 401 | 403)).then_some(error.message);
+fn retry_feedback(error: ApiError, retrying: bool) -> (Phase, Option<&'static str>) {
+    let hint = if retrying {
+        Some(error.message)
+    } else {
+        Some(match error.status {
+            404 => "A song or playlist is no longer available.",
+            409 => "The playlist or its audio changed.",
+            429 => "The server is busy.",
+            _ => "Download interrupted",
+        })
+    };
     (Phase::Retry, hint)
 }
 
@@ -252,6 +257,29 @@ fn start_with(
         },
         updates,
     )
+}
+
+/// Non-authorizing identity for retaining in-memory retry state. Never use
+/// this in place of `Scope` for a transfer, store read, or publication.
+#[derive(PartialEq, Eq)]
+struct SchedulerOwner {
+    epoch: u64,
+    origin: String,
+    account: String,
+}
+
+impl SchedulerOwner {
+    fn capture(access: &Access, epoch: &AtomicU64) -> Option<Self> {
+        if access.epoch != epoch.load(Ordering::SeqCst) || access.session.is_revoked() {
+            return None;
+        }
+        let (origin, account) = access.api.bound_account(&access.session).ok()?;
+        Some(Self {
+            epoch: access.epoch,
+            origin: origin.into(),
+            account: account.into(),
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -403,12 +431,24 @@ struct Entry {
     status: Status,
     intent: Arc<Record>,
     backoff: Backoff,
+    stopped: bool,
     turn: u64,
 }
 
 impl Entry {
     fn scheduled(&self) -> bool {
-        self.status.wanted && self.status.phase != Phase::Saved
+        self.status.wanted && !self.stopped && self.status.phase != Phase::Saved
+    }
+
+    fn failed(&mut self, now: Instant, error: ApiError) {
+        let retrying =
+            collections::can_retry_pin(error) && self.backoff.failures < MAX_PIN_ATTEMPTS - 1;
+        if retrying {
+            self.backoff.fail(now);
+        } else {
+            self.stopped = true;
+        }
+        (self.status.phase, self.status.hint) = retry_feedback(error, retrying);
     }
 }
 
@@ -440,15 +480,18 @@ impl Rows {
             .min()
     }
 
-    fn reset_retries(&mut self, active: Option<&str>, refresh_saved: bool) {
-        for (key, entry) in &mut self.entries {
-            if active == Some(key) {
-                continue;
-            }
-            entry.backoff = Backoff::default();
-            if entry.scheduled() || (refresh_saved && entry.status.wanted) {
+    fn interrupt(&mut self) {
+        for entry in self.entries.values_mut() {
+            if matches!(entry.status.phase, Phase::Downloading { .. }) {
                 entry.status.phase = Phase::Pending;
-                entry.status.hint = None;
+            }
+        }
+    }
+
+    fn refresh_saved(&mut self) {
+        for entry in self.entries.values_mut() {
+            if entry.status.wanted && entry.status.phase == Phase::Saved {
+                entry.status.phase = Phase::Pending;
             }
         }
     }
@@ -498,6 +541,7 @@ impl Rows {
                 status,
                 intent: Arc::new(intent),
                 backoff: Backoff::default(),
+                stopped: false,
                 turn: 0,
             },
         );
@@ -701,6 +745,7 @@ async fn run(
     transfer: Transfer,
 ) {
     let mut scope: Option<Scope> = None;
+    let mut owner = None;
     let mut rows = Rows::default();
     let mut attempt: Option<Attempt> = None;
     let mut storage: Option<BoxFuture<'static, StorageResult>> = None;
@@ -711,23 +756,36 @@ async fn run(
     let mut receive = true;
 
     loop {
-        let next = access
-            .borrow_and_update()
-            .as_ref()
-            .and_then(|a| Scope::capture(a, &epoch).ok());
+        let (next_owner, next) = {
+            let current = access.borrow_and_update();
+            (
+                current
+                    .as_ref()
+                    .and_then(|a| SchedulerOwner::capture(a, &epoch)),
+                current
+                    .as_ref()
+                    .and_then(|a| Scope::capture(a, &epoch).ok()),
+            )
+        };
         if access.has_changed().is_err() {
             break;
         }
-        let same = scope.as_ref().zip(next.as_ref());
-        if !same.is_some_and(|(a, b)| a.same(b)) && (scope.is_some() || next.is_some()) {
+        let same_owner = owner == next_owner;
+        let same_scope = match (&scope, &next) {
+            (Some(a), Some(b)) => a.same(b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_owner || !same_scope {
             attempt = None;
-            if same.is_some_and(|(a, b)| a.same_account(b)) {
-                rows.reset_retries(None, false);
+            if same_owner {
+                rows.interrupt();
                 refresh_on_ready = next.as_ref().is_some_and(|s| !s.offline());
             } else {
                 rows = Rows::default();
                 refresh_on_ready = false;
             }
+            owner = next_owner;
             scope = next;
             load = scope.is_some();
             load_backoff = Backoff::default();
@@ -782,7 +840,11 @@ async fn run(
                 }
             }
         }
-        rows.project(scope.as_ref().map(|s| s.access.epoch), &view);
+        if let Some(scope) = &scope {
+            rows.project(Some(scope.access.epoch), &view);
+        } else {
+            Rows::default().project(None, &view);
+        }
 
         let sample = attempt.as_ref().map(|work| work.sample);
         let event = tokio::select! {
@@ -800,11 +862,14 @@ async fn run(
         match event {
             Event::Access | Event::Wake => {}
             Event::Reconnect(generation) => {
-                // Wake pending HTTP work on the first ready snapshot too,
-                // but refresh saved pins only after a clean reconnect.
+                // Refresh successful saved pins on reconnect. An unrelated
+                // socket reconnect cannot reset an HTTP retry budget or bypass
+                // a server cooldown, including for pins with retained membership.
                 let refresh = std::mem::take(&mut refresh_on_ready) || connection.is_some();
                 connection = Some(generation);
-                rows.reset_retries(attempt.as_ref().map(|work| work.job.key.as_str()), refresh);
+                if refresh {
+                    rows.refresh_saved();
+                }
                 load_backoff = Backoff::default();
             }
             Event::Command(None) => receive = false,
@@ -938,8 +1003,7 @@ async fn run(
                             load = true;
                         }
                         AttemptResult::Retry { error, reload } => {
-                            (entry.status.phase, entry.status.hint) = retry_feedback(error);
-                            entry.backoff.fail(now);
+                            entry.failed(now, error);
                             load |= reload;
                         }
                     }
@@ -993,32 +1057,74 @@ mod tests {
     }
 
     #[test]
-    fn busy_pins_are_pending_without_an_error_hint() {
+    fn exhausted_http_backpressure_does_not_restart_the_whole_pin() {
+        let mut rows = Rows::default();
+        rows.put(pending_record("a").into());
+        let now = Instant::now();
         let busy = ApiError {
             status: 429,
             ..error("The server is temporarily busy.")
         };
-        assert_eq!(retry_feedback(busy), (Phase::Pending, None));
+        rows.entries.get_mut("a").unwrap().failed(now, busy);
+        assert_eq!(rows.ready(now), None);
+        assert_eq!(rows.due(), None);
+        assert_eq!(rows.entries["a"].status.phase, Phase::Retry);
     }
 
     #[test]
-    fn failures_do_not_starve_later_pins_and_reconnect_wakes_retries() {
+    fn transient_pins_back_off_without_starving_later_pins_or_resetting_on_reconnect() {
         let now = Instant::now();
         let mut rows = Rows::default();
         rows.put(pending_record("a").into());
         rows.put(pending_record("b").into());
         assert_eq!(rows.ready(now).as_deref(), Some("a"));
         rows.requeue("a");
-        let a = rows.entries.get_mut("a").unwrap();
-        a.backoff.fail(now);
-        a.status.phase = Phase::Retry;
+        let temporary = ApiError {
+            status: 503,
+            ..UNAVAILABLE
+        };
+        rows.entries.get_mut("a").unwrap().failed(now, temporary);
         assert_eq!(rows.ready(now).as_deref(), Some("b"));
         rows.entries.get_mut("b").unwrap().status.phase = Phase::Saved;
+        let first = now + Duration::from_secs(2);
+        assert_eq!(rows.due(), Some(first));
+        rows.refresh_saved();
+        assert_eq!(rows.entries["b"].status.phase, Phase::Pending);
+        assert_eq!(rows.due(), Some(first));
+        rows.entries.get_mut("b").unwrap().status.phase = Phase::Saved;
         assert_eq!(rows.ready(now), None);
-        assert_eq!(rows.due(), Some(now + Duration::from_secs(2)));
-        rows.reset_retries(None, false);
+        assert_eq!(rows.ready(first).as_deref(), Some("a"));
+        rows.entries.get_mut("a").unwrap().failed(first, temporary);
+        let second = first + Duration::from_secs(4);
+        assert_eq!(rows.due(), Some(second));
+        assert_eq!(rows.ready(second).as_deref(), Some("a"));
+        rows.entries.get_mut("a").unwrap().failed(second, temporary);
+        assert_eq!(rows.due(), None);
+        assert_eq!(rows.ready(second + Duration::from_secs(1000)), None);
+        assert_eq!(rows.entries["a"].status.phase, Phase::Retry);
+    }
+
+    #[test]
+    fn permanent_failure_stops_until_a_new_intent() {
+        let now = Instant::now();
+        let mut rows = Rows::default();
+        let mut intent = pending_record("a");
+        rows.put(intent.clone().into());
+        let missing = ApiError {
+            status: 404,
+            ..UNAVAILABLE
+        };
+        rows.entries.get_mut("a").unwrap().failed(now, missing);
+        assert_eq!(rows.ready(now), None);
+        assert_eq!(rows.due(), None);
+        rows.interrupt();
+        rows.refresh_saved();
+        rows.replace(vec![intent.clone().into()]);
+        rows.put(intent.clone().into());
+        assert_eq!(rows.ready(now), None);
+        intent.token = "repinned".into();
+        rows.put(intent.into());
         assert_eq!(rows.ready(now).as_deref(), Some("a"));
-        assert_eq!(rows.entries["b"].status.phase, Phase::Saved);
     }
 
     #[test]
@@ -1074,7 +1180,7 @@ mod tests {
         rows.project(Some(3), &tx);
         let revision = view.borrow().revision;
         assert!(rows.ready(Instant::now()).is_none());
-        rows.reset_retries(None, true);
+        rows.refresh_saved();
         rows.project(Some(3), &tx);
         assert_eq!(
             view.borrow().records["a"].label(),
@@ -1089,7 +1195,7 @@ mod tests {
         assert_eq!(view.borrow().revision, revision);
         let a = rows.entries.get_mut("a").unwrap();
         (a.status.phase, a.status.hint) =
-            retry_feedback(error("A track is not saved on this device."));
+            retry_feedback(error("A track is not saved on this device."), true);
         rows.project(Some(3), &tx);
         assert_eq!(
             view.borrow().records["a"].label(),
@@ -1206,6 +1312,85 @@ mod tests {
         fn drop(&mut self) {
             let _ = self.0.take().unwrap().send(());
         }
+    }
+
+    #[tokio::test]
+    async fn expiry_hides_authority_but_retains_terminal_pin_until_a_new_owner() {
+        let root = Fixture::new();
+        timeout(Duration::from_secs(5), async {
+            let api = Arc::new(Api::new(Origin::parse("https://music.invalid").unwrap()).unwrap());
+            let online = Access {
+                epoch: 7,
+                session: api.test_session(),
+                api,
+                offline: false,
+                personal: Default::default(),
+            };
+            let epoch = Arc::new(AtomicU64::new(online.epoch));
+            let (access, rx) = watch::channel(Some(online.clone()));
+            let path = root.0.clone();
+            let open: Open = Arc::new(move |access| Store::open(&path, access));
+            let (started, mut attempts) = mpsc::unbounded_channel();
+            let fake: Transfer = Arc::new(move |access, _, _, live| {
+                let started = started.clone();
+                Box::pin(async move {
+                    live()?;
+                    started.send(access.epoch).unwrap();
+                    Err(ApiError {
+                        status: 404,
+                        ..error("Not found. Try again.")
+                    })
+                })
+            });
+            let (controller, mut view) = start_with(rx, epoch.clone(), open, fake);
+            let pin = target("lost");
+            let key = collections::playlist_key(&online, &pin.id).unwrap();
+            controller.set(&online, pin.clone(), true).await.unwrap();
+            assert_eq!(attempts.recv().await, Some(7));
+            let terminal = |v: &View| v.records.get(&key).is_some_and(|s| s.phase == Phase::Retry);
+            assert!(
+                !view.wait_for(terminal).await.unwrap().records[&key]
+                    .detail_feedback()
+                    .to_lowercase()
+                    .contains("try again")
+            );
+
+            online.session.test_expire_without_revoking();
+            access.send_replace(Some(online.clone()));
+            view.wait_for(|v| v.epoch.is_none() && v.records.is_empty())
+                .await
+                .unwrap();
+            assert!(
+                controller
+                    .set(&online, pin.clone(), false)
+                    .await
+                    .unwrap_err()
+                    .expired
+            );
+
+            // A replacement transport revalidates the same origin, account and epoch.
+            let revalidated = Access {
+                session: online.api.test_session(),
+                ..online.clone()
+            };
+            access.send_replace(Some(revalidated.clone()));
+            controller.set(&revalidated, pin, true).await.unwrap();
+            view.wait_for(terminal).await.unwrap();
+            assert!(attempts.try_recv().is_err());
+
+            // A real sign-out followed by a new account owner starts fresh, even
+            // if it signs back in to the same persisted account and pin token.
+            epoch.store(8, Ordering::SeqCst);
+            let new_owner = Access {
+                epoch: 8,
+                session: online.api.test_session(),
+                ..online
+            };
+            access.send_replace(Some(new_owner));
+            assert_eq!(attempts.recv().await, Some(8));
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

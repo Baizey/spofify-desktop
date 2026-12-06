@@ -101,11 +101,11 @@ def build(source, root, env, module_cache=None):
 
 
 @contextmanager
-def fixture(binary, root, env, expected_revision=None):
+def fixture(binary, root, env, expected_revision=None, *, extra_args=()):
     base = root / "fixture"
     base.mkdir(mode=0o700)
     with (root / "fixture.stderr").open("w+b") as log, subprocess.Popen(
-        [str(binary), "--root", str(base), "--listen", "127.0.0.1:0"], cwd=root,
+        [str(binary), "--root", str(base), "--listen", "127.0.0.1:0", *extra_args], cwd=root,
         env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
     ) as process:
         ready = None
