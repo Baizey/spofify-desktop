@@ -2,34 +2,71 @@ import { Caption, Theme } from "theme.slint";
 
 export struct ArtistCredit { id: string, name: string }
 
+export global CreditTarget {
+    public pure function artist-action(credit: ArtistCredit) -> string {
+        return credit.id == "" ? "artist-search" : "artist";
+    }
+    public pure function artist-value(credit: ArtistCredit) -> string {
+        return credit.id == "" ? credit.name : credit.id;
+    }
+    public pure function artist-key(credit: ArtistCredit) -> string {
+        return self.artist-action(credit) + ":" + self.artist-value(credit);
+    }
+    public pure function actionable(credit: ArtistCredit) -> bool {
+        return credit.id != "" || credit.name != "";
+    }
+    public pure function display-name(credit: ArtistCredit) -> string {
+        return credit.name != "" ? credit.name : credit.id == "" ? "Unknown artist" : "Artist details";
+    }
+    public pure function artist-label(credit: ArtistCredit) -> string {
+        return credit.id == "" ? "Search artists: " + credit.name
+            : credit.name == "" ? "Open artist details" : "Open artist: " + credit.name;
+    }
+}
+
 component CreditName inherits Rectangle {
     in property <ArtistCredit> credit;
     in property <bool> interactive;
     in property <bool> restore-focus;
     in property <length> font-size;
     in property <int> focus-serial;
+    in property <string> click-scope;
     out property <length> text-width: label.preferred-width;
-    callback activated(string);
+    callback activated(ArtistCredit);
     callback focused();
     callback keyboard-focus-changed(bool);
 
-    property <bool> linked: root.interactive && root.credit.id != "";
+    property <bool> linked: root.interactive && CreditTarget.actionable(root.credit);
+    property <bool> engaged;
     if root.linked: Rectangle {
+        changed interactive-ink => { root.engaged = self.interactive-ink; }
+        property <bool> interactive-ink: pointer.has-hover || pointer.pressed || key.has-focus;
         width: parent.width; height: parent.height;
         // Slint 1.18 has no accessibility link role. Use its navigation button
         // semantics, and instantiate no actionable node for unlinked text.
         accessible-role: button;
-        accessible-label: "Open artist: " + label.text;
-        accessible-action-default => { if root.linked { root.activated(root.credit.id); } }
+        accessible-label: CreditTarget.artist-label(root.credit);
+        accessible-action-default => { key.focus(); root.activated(root.credit); }
         forward-focus: key;
         border-width: key.has-focus ? 1px : 0px;
         border-color: Theme.tertiary;
         border-radius: 4px;
-        background: pointer.has-hover ? Theme.raised : transparent;
-
         pointer := TouchArea {
             mouse-cursor: MouseCursor.pointer;
-            clicked => { key.focus(); root.activated(root.credit.id); }
+            property <ArtistCredit> pressed-credit;
+            property <string> pressed-scope;
+            pointer-event(event) => {
+                if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                    self.pressed-credit = root.credit;
+                    self.pressed-scope = root.click-scope;
+                }
+            }
+            clicked => {
+                if self.pressed-credit.id == root.credit.id && self.pressed-credit.name == root.credit.name
+                    && self.pressed-scope == root.click-scope {
+                    key.focus(); root.activated(root.credit);
+                }
+            }
         }
         key := FocusScope {
             property <bool> restoring: root.restore-focus;
@@ -47,7 +84,7 @@ component CreditName inherits Rectangle {
             }
             key-pressed(event) => {
                 if event.text == Key.Return || event.text == Key.Space {
-                    if !event.repeat { root.activated(root.credit.id); }
+                    if !event.repeat { root.activated(root.credit); }
                     return accept;
                 }
                 return reject;
@@ -57,9 +94,9 @@ component CreditName inherits Rectangle {
 
     label := Caption {
         x: 2px; width: max(0px, parent.width - 4px); height: parent.height;
-        text: root.credit.name == "" ? "Unknown artist" : root.credit.name;
+        text: CreditTarget.display-name(root.credit);
         font-size: root.font-size;
-        color: root.linked ? Theme.primary : Theme.muted;
+        color: root.linked && root.engaged ? Theme.primary : Theme.muted;
         accessible-role: none;
     }
     if !root.linked: Rectangle {
@@ -88,7 +125,7 @@ export component CreditLine inherits Rectangle {
     property <bool> background-accept-double;
     callback background-clicked();
     callback background-double-clicked();
-    callback activated(string /* id */);
+    callback activated(string /* action */, string /* value */);
     callback focused();
     callback keyboard-focus-changed(bool);
 
@@ -154,10 +191,11 @@ export component CreditLine inherits Rectangle {
                 item := CreditName {
                     x: slot.inset; width: max(0px, slot.width - self.x); height: slot.height;
                     credit: credit; interactive: root.interactive; font-size: root.font-size;
-                    restore-focus: root.restore-control == "artist:" + credit.id;
-                    focus-serial: root.focus-credit != "" && root.focus-credit == credit.id ? root.focus-serial : 0;
+                    click-scope: root.background-click-scope;
+                    restore-focus: root.restore-control == CreditTarget.artist-key(credit);
+                    focus-serial: root.focus-credit == CreditTarget.artist-key(credit) ? root.focus-serial : 0;
                     keyboard-focus-changed(owns) => { root.keyboard-focus-changed(owns); }
-                    activated(id) => { root.activated(id); }
+                    activated(credit) => { root.activated(CreditTarget.artist-action(credit), CreditTarget.artist-value(credit)); }
                     focused => {
                         let start = strip.x + slot.x;
                         let end = start + slot.width;
@@ -177,36 +215,53 @@ export component CreditLine inherits Rectangle {
 component DetailCredit inherits Text {
     in property <ArtistCredit> credit;
     in property <bool> interactive;
-    callback activated(string);
+    in property <string> click-scope;
+    callback activated(ArtistCredit);
     callback focused();
 
-    property <bool> linked: root.interactive && root.credit.id != "";
-    text: root.credit.name == "" ? "Unknown artist" : root.credit.name;
-    color: root.linked ? Theme.primary : Theme.muted;
+    property <bool> linked: root.interactive && CreditTarget.actionable(root.credit);
+    property <bool> engaged;
+    text: CreditTarget.display-name(root.credit);
+    color: root.linked && root.engaged ? Theme.primary : Theme.muted;
     wrap: char-wrap;
     overflow: clip;
     vertical-alignment: center;
     accessible-role: none;
 
     if root.linked: Rectangle {
+        changed interactive-ink => { root.engaged = self.interactive-ink; }
+        property <bool> interactive-ink: pointer.has-hover || pointer.pressed || key.has-focus;
         width: parent.width; height: parent.height;
         accessible-role: button;
-        accessible-label: "Open artist: " + root.text;
-        accessible-action-default => { key.focus(); root.activated(root.credit.id); }
+        accessible-label: CreditTarget.artist-label(root.credit);
+        accessible-action-default => { key.focus(); root.activated(root.credit); }
         forward-focus: key;
         border-radius: 4px;
-        border-width: key.has-focus ? 2px : pointer.has-hover ? 1px : 0px;
-        border-color: key.has-focus ? Theme.tertiary : Theme.line;
+        border-width: key.has-focus ? 2px : 0px;
+        border-color: Theme.tertiary;
         pointer := TouchArea {
             mouse-cursor: MouseCursor.pointer;
-            clicked => { key.focus(); root.activated(root.credit.id); }
+            property <ArtistCredit> pressed-credit;
+            property <string> pressed-scope;
+            pointer-event(event) => {
+                if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                    self.pressed-credit = root.credit;
+                    self.pressed-scope = root.click-scope;
+                }
+            }
+            clicked => {
+                if self.pressed-credit.id == root.credit.id && self.pressed-credit.name == root.credit.name
+                    && self.pressed-scope == root.click-scope {
+                    key.focus(); root.activated(root.credit);
+                }
+            }
         }
         key := FocusScope {
             focus-on-click: false;
             focus-gained(_) => { root.focused(); }
             key-pressed(event) => {
                 if event.text == Key.Return || event.text == Key.Space {
-                    if !event.repeat { root.activated(root.credit.id); }
+                    if !event.repeat { root.activated(root.credit); }
                     return accept;
                 }
                 return reject;
@@ -227,7 +282,8 @@ export component WrappingCredits inherits FlexboxLayout {
     in property <bool> centered;
     in property <bool> interactive: true;
     in property <length> font-size: 13px * Theme.density;
-    callback activated(string);
+    in property <string> click-scope;
+    callback activated(string /* action */, string /* value */);
     callback focused(length, length);
 
     min-width: 0px;
@@ -243,7 +299,8 @@ export component WrappingCredits inherits FlexboxLayout {
 
     for credit in root.credits: DetailCredit {
         credit: credit; interactive: root.interactive; font-size: root.font-size;
-        activated(id) => { root.activated(id); }
+        click-scope: root.click-scope;
+        activated(credit) => { root.activated(CreditTarget.artist-action(credit), CreditTarget.artist-value(credit)); }
         focused => { root.focused(self.y, self.height); }
     }
     if root.credits.length == 0 && root.fallback != "": Caption {

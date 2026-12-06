@@ -28,10 +28,10 @@ pub(crate) fn project(
     let recent = accepted_recent(recent);
     let known = Known::new(verified, accepted, recent);
     let (title, music, rows): (_, _, Vec<Row>) = match route {
-        Route::Search(query) => (
+        Route::Search(query) | Route::ArtistSearch(query) => (
             "Search".into(),
             MusicMetadata::default(),
-            known.search(verified, query),
+            known.search(verified, query, matches!(route, Route::ArtistSearch(_))),
         ),
         Route::History => (
             "History".into(),
@@ -365,7 +365,7 @@ impl<'a> Known<'a> {
                         }
                     }
                 }
-                Route::Search(_) => {
+                route if route.is_search() => {
                     for row in &page.rows {
                         match card_route(row) {
                             Some(Route::Album(id)) => {
@@ -417,7 +417,7 @@ impl<'a> Known<'a> {
             for (&id, credit) in &links.artists {
                 let artist = known.artists.entry(id).or_default();
                 artist.has_track = true;
-                set_hint(&mut artist.display, &credit.name, "Unknown artist");
+                set_hint(&mut artist.display, &credit.name, "");
                 if let Some(album) = album {
                     artist.albums.insert(album);
                 }
@@ -430,7 +430,7 @@ impl<'a> Known<'a> {
             for (artist_id, credit) in album.display.music().into_iter().flat_map(artist_credits) {
                 let artist = known.artists.entry(artist_id).or_default();
                 artist.albums.insert(album_id);
-                set_hint(&mut artist.display, &credit.name, "Unknown artist");
+                set_hint(&mut artist.display, &credit.name, "");
             }
         }
         known
@@ -679,7 +679,12 @@ impl<'a> Known<'a> {
         })
     }
 
-    fn search(&self, verified: &HashMap<String, Item>, query: &str) -> Vec<Row> {
+    fn search(
+        &self,
+        verified: &HashMap<String, Item>,
+        query: &str,
+        artists_only: bool,
+    ) -> Vec<Row> {
         // Match the ordinary search input bound; never reinterpret a partial query.
         if query.chars().count() > 200
             || query.chars().any(char::is_control)
@@ -692,6 +697,16 @@ impl<'a> Known<'a> {
             let text = fields.join(" ").to_lowercase();
             query.split_whitespace().all(|term| text.contains(term))
         };
+        if artists_only {
+            let mut rows: Vec<_> = self
+                .artists
+                .keys()
+                .filter_map(|id| self.artist_card(id))
+                .filter(|row| matches([&row.title, &row.subtitle, ""]))
+                .collect();
+            sort_rows(&mut rows);
+            return rows;
+        }
         let mut rows: Vec<_> = verified
             .keys()
             .filter_map(|id| local_track(verified, id))

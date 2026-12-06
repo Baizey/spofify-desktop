@@ -2,8 +2,8 @@
 //! authorizes the native executor. The optimistic controller is never an input
 //! to that executor.
 use super::{
-    Engine, PlayerView, QueueEntryView, Reply, album_route_id, artist_subtitle, context_kind,
-    credit_views, native,
+    Engine, PlayerView, QueueEntryView, Reply, artist_subtitle, context_kind, credit_views,
+    metadata_id, native,
 };
 use crate::{
     DeviceRow,
@@ -1184,7 +1184,7 @@ impl Engine {
             p.title = track.name.clone();
             p.credits = credit_views(&track.artists);
             p.detail = artist_subtitle(&p.credits);
-            p.album = album_route_id(&track.album_id).into();
+            p.album = metadata_id(&track.album_id).into();
             p.album_name = track.album_name.clone();
             p.duration = track.duration;
             if let Some(c) = &track.playback_context
@@ -1244,7 +1244,7 @@ impl Engine {
                 title: t.name.clone(),
                 subtitle: artist_subtitle(&credit_views(&t.artists)),
                 album_name: t.album_name.clone(),
-                album_id: album_route_id(&t.album_id).into(),
+                album_id: metadata_id(&t.album_id).into(),
                 credits: credit_views(&t.artists),
                 current: pos == Some(i),
                 upcoming: pos.is_some_and(|p| i > p),

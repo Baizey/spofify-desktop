@@ -2,6 +2,10 @@
 
 Use the [Rust cross-native tests](../../docs/native-listener.md) with the disposable Go fixture to verify v3 playback. `run.py` runs HTTP checks by default and also has independent `--window-only` and `--playlist-offline-only` desktop checks. The seeded offline relaunch mode and the `reorder_preview` example do not use a playback socket peer.
 
+## Track credit interactions (v3)
+
+Build the real app with `SLINT_EMIT_DEBUG_INFO=1 cargo build --locked --features slint/mcp --bin spofify-desktop`. Run `python3 -B scripts/acceptance/track_credit_interactions.py target/debug/spofify-desktop /path/to/new-capture-dir` with Cage, wlr-randr and ImageMagick. An owned, paused synthetic peer verifies catalog requests and keyboard/pointer interactions on a private native Wayland display. It never serves audio.
+
 ## Historical v1 wire scenarios (not working with v3)
 
 These Python scenarios are kept for their test designs. They still speak or inspect v1 JSON; a successful HTTP upgrade does not make them compatible with the current socket. Do not use them to verify v3 playback or account state.

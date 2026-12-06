@@ -789,7 +789,7 @@ def dock_title_routes(window, play_requests):
     now = window.find("Open Now Playing", roles=("Button",), within=dock)
     lyrics = window.find("Lyrics", roles=("Button",), within=dock)
     assert_disjoint((("title", title), ("Now Playing", now), ("Lyrics", lyrics)))
-    check(not any(element_type(window.subtree(dock), kind) for kind in ("Cover", "AlbumLine")),
+    check(not any(element_type(window.subtree(dock), kind) for kind in ("Cover", "AlbumLink")),
           "no-artwork compact dock did not use its separate Now Playing fallback")
     window.pixels("compact-no-artwork-dock", COMPACT[0])
     window.click_element(title)

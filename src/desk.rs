@@ -644,7 +644,7 @@ fn page_key(route: &Route, keys: Option<&RandomState>) -> String {
 fn label(route: &Route) -> &'static str {
     match route {
         Route::History => "History",
-        Route::Search(_) => "Search",
+        Route::Search(_) | Route::ArtistSearch(_) => "Search",
         Route::Playlists => "Playlists",
         Route::Picker(_) => "Add to a playlist",
         Route::Offline => "Downloads",
@@ -759,7 +759,7 @@ fn track_album(row: &pages::Row) -> (&str, &str) {
 
 fn search_track_unavailable(route: &Route, row: &pages::Row) -> bool {
     // Search's catalog row uses hasAudio; local search only projects verified recordings.
-    matches!(route, Route::Search(_)) && row.kind == "track" && !row.playable
+    route.is_search() && row.kind == "track" && !row.playable
 }
 
 fn quick_add_kind(row: &pages::Row) -> Option<&str> {
@@ -816,23 +816,36 @@ fn playlist_occurrence_key<'a>(row: &'a pages::Row, route: &Route) -> std::borro
     }
 }
 
-fn artist_credits(music: &pages::MusicMetadata) -> ModelRc<ArtistCredit> {
-    ModelRc::new(VecModel::from(
-        music
-            .credits
-            .iter()
-            .map(|credit| {
-                let (id, name) = projected_music(Some(credit), true);
-                ArtistCredit {
-                    id: id.into(),
-                    name: name.into(),
-                }
-            })
-            .collect::<Vec<_>>(),
-    ))
+fn artist_credits(
+    music: &pages::MusicMetadata,
+    legacy_artist_label: &str,
+) -> ModelRc<ArtistCredit> {
+    let mut credits: Vec<_> = music
+        .credits
+        .iter()
+        .map(|credit| {
+            let (id, name) = projected_music(Some(credit), true);
+            ArtistCredit {
+                id: id.into(),
+                name: pages::artist_label(name).into(),
+            }
+        })
+        .collect();
+    if credits.is_empty() {
+        let name = pages::legacy_artist_label(legacy_artist_label);
+        if !name.is_empty() {
+            // Legacy track metadata has only one display string. Do not split
+            // on punctuation (which can also be part of a single artist name).
+            credits.push(ArtistCredit {
+                id: Default::default(),
+                name: name.into(),
+            });
+        }
+    }
+    ModelRc::new(VecModel::from(credits))
 }
 fn repeat_navigation(current: &Route, next: &Route, reading: bool, failed: bool) -> bool {
-    current == next && (reading || (matches!(next, Route::Search(_)) && !failed))
+    current == next && (reading || (next.is_search() && !failed))
 }
 fn saved_route(route: &Route) -> bool {
     matches!(route, Route::Offline | Route::SavedCollection(_))
@@ -1349,7 +1362,7 @@ impl Browser {
         let Some(a) = self.access.as_ref().filter(|a| a.usable()) else {
             return QuickProjection::default();
         };
-        if !matches!(self.route, Route::Search(_)) {
+        if !self.route.is_search() {
             return QuickProjection::default();
         }
         let offline = a.local();
@@ -1694,7 +1707,13 @@ impl Browser {
                             },
                             playable: r.playable && can_play_rows,
                             track_unavailable: search_track_unavailable(&route, r),
-                            credits: artist_credits(&r.music),
+                            credits: artist_credits(
+                                &r.music,
+                                r.item
+                                    .as_ref()
+                                    .filter(|item| item.kind == "track")
+                                    .map_or("", |item| item.artists.as_str()),
+                            ),
                             album_id: album_id.into(),
                             album_name: album_name.into(),
                         }
@@ -1717,7 +1736,7 @@ impl Browser {
                     });
                     ui.set_browse_model_key(token.to_string().into());
                     ui.set_browse_local_audio(p.local_audio);
-                    ui.set_page_credits(artist_credits(&p.music));
+                    ui.set_page_credits(artist_credits(&p.music, ""));
                     ui.set_browse_rows(ModelRc::new(VecModel::from(rows)));
                     if let Some((y, before, after, control, occurrence)) = restore {
                         ui.set_playlist_source_restore(PlaylistSourceRestore {
@@ -2124,7 +2143,7 @@ impl Browser {
 
     fn personal_changed(&mut self, visiting: bool) {
         if !self.route.personal() {
-            if matches!(self.route, Route::Search(_)) {
+            if self.route.is_search() {
                 self.render(false);
             }
             return;
@@ -2300,7 +2319,7 @@ impl Browser {
         {
             let request = a.personal.quick_tick(a.epoch);
             self.quick_request(&a, request);
-            if matches!(self.route, Route::Search(_)) {
+            if self.route.is_search() {
                 self.render(false);
             }
         }
@@ -2411,7 +2430,7 @@ impl Browser {
     }
 
     fn abort_search_bulk(&self) {
-        if matches!(self.route, Route::Search(_))
+        if self.route.is_search()
             && let Some(a) = self.access.as_ref()
         {
             a.personal.quick_abort_bulk(a.epoch);
@@ -2430,11 +2449,12 @@ impl Browser {
         let follow = matches!(navigation, Navigation::Follow(_));
         let add_songs = matches!(navigation, Navigation::AddSongs);
         let previous_top = self.trail.top_id();
-        let search_title = matches!((&self.route, &navigation), (Route::Search(_), Navigation::Follow(Route::Album(id)))
-        if self.catalog_position.as_ref().is_some_and(|position| {
-            position.part == "album" && position.credit == *id
-                && matches!(position.row_key, Some(RowKey::Track(_)))
-        }));
+        let search_title = self.route.is_search()
+            && matches!(&navigation, Navigation::Follow(Route::Album(id))
+            if self.catalog_position.as_ref().is_some_and(|position| {
+                position.part == "album" && position.credit == *id
+                    && matches!(position.row_key, Some(RowKey::Track(_)))
+            }));
         let Some(next) = navigation.resolve(
             &self.route,
             &mut self.trail,
@@ -2515,15 +2535,12 @@ impl Browser {
             visit.page.map(|page| (page, visit.continuation))
         });
         let retry_personal = !changed && self.error && matches!(next, Route::Playlist(_));
-        if (back || add_songs)
-            && let Route::Search(q) = &next
+        if (back || add_songs || matches!(next, Route::ArtistSearch(_)))
+            && let Some(query) = next.search_query()
         {
-            let q = q.clone();
-            self.scoped_ui(move |ui| ui.set_query(q.into()));
-        } else if changed
-            && matches!(self.route, Route::Search(_))
-            && !matches!(next, Route::Search(_))
-        {
+            let query = query.to_owned();
+            self.scoped_ui(move |ui| ui.set_query(query.into()));
+        } else if changed && self.route.is_search() && !next.is_search() {
             self.scoped_ui(|ui| ui.set_query("".into()));
         }
         self.cancel();
@@ -2541,11 +2558,10 @@ impl Browser {
             if retry_personal {
                 a.personal.watch_playlist(a.epoch, None);
             }
-            if let Some((generation, command)) = a.personal.quick_watch(
-                a.epoch,
-                matches!(next, Route::Search(_)) && !a.local(),
-                wanted,
-            ) && !a.offline
+            if let Some((generation, command)) =
+                a.personal
+                    .quick_watch(a.epoch, next.is_search() && !a.local(), wanted)
+                && !a.offline
                 && !a.session.is_offline()
                 && self
                     .engine
@@ -2635,7 +2651,7 @@ impl Browser {
                 .iter()
                 .map(|(route, page)| (route, page.as_ref()))
                 .collect();
-            if matches!(next, Route::Search(_)) {
+            if next.is_search() {
                 tokio::time::sleep(SEARCH_DELAY).await;
             }
             for attempt in 0..=READ_RETRIES {
@@ -2722,7 +2738,7 @@ impl Browser {
         self.silent_read = retain_view;
         self.render(!retain_view || retire_admissions);
         self.task = Some(tokio::spawn(async move {
-            if matches!(next, Route::Search(_)) && !current {
+            if next.is_search() && !current {
                 tokio::time::sleep(SEARCH_DELAY).await;
             }
             let known = known
@@ -2735,9 +2751,11 @@ impl Browser {
                 }
                 Route::Offline => downloads_page(&access).await,
                 Route::SavedCollection(id) => playlist_browser::detail(&access, id).await,
-                Route::Search(_) | Route::Album(_) | Route::Artist(_) => saved::inventory(&access)
-                    .await
-                    .map(|records| catalog_page(&next, &records, &known, history.as_ref(), false)),
+                Route::Search(_) | Route::ArtistSearch(_) | Route::Album(_) | Route::Artist(_) => {
+                    saved::inventory(&access).await.map(|records| {
+                        catalog_page(&next, &records, &known, history.as_ref(), false)
+                    })
+                }
                 _ => Ok(Page::default()),
             }
             .map(|page| {
@@ -2888,7 +2906,7 @@ impl Browser {
                 return;
             }
             Intent::ChooseQuickTarget { scope, id }
-                if i.generation == self.generation && matches!(self.route, Route::Search(_)) =>
+                if i.generation == self.generation && self.route.is_search() =>
             {
                 let mode = *a.session.network_changes().borrow();
                 if (id.is_empty() || !offline)
@@ -2904,9 +2922,7 @@ impl Browser {
                 return;
             }
             Intent::ToggleQuickSkip { scope }
-                if i.generation == self.generation
-                    && matches!(self.route, Route::Search(_))
-                    && !offline =>
+                if i.generation == self.generation && self.route.is_search() && !offline =>
             {
                 let mode = *a.session.network_changes().borrow();
                 if let Some(skip) = a.personal.quick_view(a.epoch, |view| {
@@ -2918,7 +2934,7 @@ impl Browser {
                 return;
             }
             Intent::CancelQuickBulk { scope }
-                if i.generation == self.generation && matches!(self.route, Route::Search(_)) =>
+                if i.generation == self.generation && self.route.is_search() =>
             {
                 let mode = *a.session.network_changes().borrow();
                 a.personal.quick_abort_bulk_scoped(a.epoch, mode, &scope);
@@ -2932,7 +2948,7 @@ impl Browser {
                 source,
                 index,
             } if i.generation == self.generation && !offline => {
-                if matches!(self.route, Route::Search(_))
+                if self.route.is_search()
                     && self.page.rows.get(index).is_some_and(|row| {
                         quick_add_kind(row) == Some(kind.as_str()) && row.id == source
                     })
@@ -3094,6 +3110,7 @@ impl Browser {
         if offline && !page.local_audio && !saved_route(&route) {
             return; // The previous online projection may still be painted, but is inert.
         }
+        let is_credit = matches!(op.as_str(), "album" | "artist" | "artist-search");
         let saved_action = saved_route(&route) && matches!(op.as_str(), "play" | "queue");
         let local_action = offline
             && (saved_action || page.local_audio && matches!(op.as_str(), "play" | "queue"));
@@ -3102,7 +3119,7 @@ impl Browser {
             && !(unpin
                 || op == "rules" && page.live_rules
                 || local_action
-                || matches!(op.as_str(), "album" | "artist")
+                || is_credit
                 || op == "open" && !matches!(route, Route::Picker(_)))
         {
             // A now-unavailable control may have left a click in flight. This
@@ -3115,8 +3132,8 @@ impl Browser {
             }
             return;
         }
-        if matches!(op.as_str(), "album" | "artist") {
-            if let Some(target) = pages::music_route(&op, &val).filter(|target| *target != route) {
+        if is_credit {
+            if let Some(target) = pages::credit_route(&op, &val).filter(|target| *target != route) {
                 let origin = i.title_origin.filter(|origin| {
                     origin.source != TitleSource::Playlist
                         || origin.playlist_index(&page.rows, &route).is_some()
@@ -3128,7 +3145,9 @@ impl Browser {
         let saved_page = saved_route(&route);
         let entity_details = matches!(op.as_str(), "open-album" | "open-artist");
         match (&route, row.as_ref()) {
-            (Route::Search(_), Some(r)) if matches!(r.kind.as_str(), "album" | "artist") => {
+            (route, Some(r))
+                if route.is_search() && matches!(r.kind.as_str(), "album" | "artist") =>
+            {
                 if !search_entity_actions(&page, r, offline)
                     .is_some_and(|actions| op == "open" || actions.contains(&op.as_str()))
                 {
@@ -3760,8 +3779,8 @@ fn catalog_page(
         .map(|(id, record)| (id.clone(), record.item.clone()))
         .collect();
     let mut page = crate::local_catalog::project(route, &items, known, recent).unwrap_or_default();
-    if matches!(route, Route::Search(q) if !q.trim().is_empty()) {
-        page.subtitle = pages::count_label(page.rows.len() as u64, "result", "results");
+    if route.search_query().is_some_and(|q| !q.trim().is_empty()) {
+        page.subtitle = pages::search_count(route, page.rows.len() as u64);
     }
     if resolve_artist_tracks && let Route::Artist(id) = route {
         page.rows = crate::local_catalog::artist_tracks(id, &items, known, recent);

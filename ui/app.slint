@@ -646,6 +646,9 @@ export component AppWindow inherits Window {
                 self.leave-orders();
                 self.remember-scroll(row, kind + ":" + id);
                 if root.compact-queue-open { root.compact-queue-open = false; self.focus(); }
+                // An in-place Search transition replaces the focused row without
+                // remounting the pane. Keep window shortcuts (including Back).
+                if kind == "artist-search" && root.is-search { self.focus(); }
                 root.page-action(kind, id);
             }
         }
@@ -815,8 +818,10 @@ export component AppWindow inherits Window {
                         visible: !root.is-now && !shell.playlist-order-edit;
                         x: 0px; y: 0px; width: parent.width; height: max(0px, parent.height - search-status-lane.height);
                         horizontal-scrollbar-policy: always-off; content-width: self.visible-width;
-                        property <string> scroll-key: root.is-search ? "search|" + root.query
-                            : root.page-key != "" ? root.page-key : root.page-kind + "|" + root.catalog-title;
+                        // The opaque page key includes the typed Search route, so the
+                        // same query with an artist filter starts at its own position.
+                        property <string> scroll-key: root.page-key != "" ? root.page-key
+                            : root.page-kind + "|" + (root.is-search ? root.query : root.catalog-title);
                         property <bool> catalog-results-route: root.is-search || root.page-kind == "album" || root.page-kind == "artist";
                         property <length> scroll-position: self.content-y;
                         changed scroll-position => { root.catalog-scroll-y = self.content-y / 1px; }
@@ -1423,8 +1428,21 @@ export component AppWindow inherits Window {
                     }
                     if root.queue-rows.length > 0 && !shell.queue-order-edit: FlexboxLayout {
                         flex-wrap: wrap; spacing: 6px;
-                        Action { text: "Shuffle"; height: 32px; selected: root.shuffle; enabled: root.queue-controls && !root.editor-open; accessible-description: root.shuffle ? "On" : "Off"; clicked => { root.queue-action("shuffle", ""); } }
-                        Action { text: root.repeat-mode == "one" ? "Repeat: one" : root.repeat-mode == "all" ? "Repeat: all" : "Repeat: off"; height: 32px; selected: root.repeat-mode != "off"; enabled: root.queue-controls && !root.editor-open; clicked => { root.queue-action("repeat", ""); } }
+                        Action {
+                            height: 32px; text: "Shuffle"; icon: "shuffle"; quiet: true; selected: root.shuffle;
+                            selected-icon-only: true; enabled: root.queue-controls && !root.editor-open;
+                            accessible-label: "Shuffle"; accessible-description: root.shuffle ? "On" : "Off";
+                            clicked => { root.queue-action("shuffle", ""); }
+                        }
+                        Action {
+                            height: 32px; text: "Repeat";
+                            icon: root.repeat-mode == "one" ? "repeat-one" : "repeat";
+                            quiet: true; selected: root.repeat-mode == "one" || root.repeat-mode == "all";
+                            selected-icon-only: true; enabled: root.queue-controls && !root.editor-open;
+                            accessible-label: "Repeat";
+                            accessible-description: root.repeat-mode == "one" ? "Repeat track" : root.repeat-mode == "all" ? "Repeat queue" : "Off";
+                            clicked => { root.queue-action("repeat", ""); }
+                        }
                         if root.queue-has-upcoming: Action { text: "Clear upcoming"; height: 32px; quiet: true; enabled: root.queue-controls && !root.editor-open; clicked => { root.queue-action("clear", ""); } }
                     }
                     Divider { }
