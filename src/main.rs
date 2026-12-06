@@ -9,6 +9,7 @@ mod build_version;
 mod collections;
 mod desk;
 mod engine;
+mod history_calendar;
 mod history_recent;
 mod local_catalog;
 mod login_store;

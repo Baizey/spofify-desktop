@@ -459,6 +459,17 @@ impl PersonalAccess {
         state.status.generation == generation && state.download_basis(epoch, id) == Some(&basis)
     }
 
+    /// Observe the same known-clear marker as Recent, including Work offline.
+    /// No new socket fields or durable Top data are needed.
+    pub(crate) fn history_clear_marker(&self, access: &Access) -> Option<Option<String>> {
+        let state = self.state.lock().expect("personal state");
+        (state.status.epoch == access.epoch
+            && state.cache_binding.as_ref().is_some_and(|binding| {
+                binding.local(access.epoch) && binding.session.same_grant(&access.session)
+            }))
+        .then(|| state.cache.history_recent.clear.clone())
+    }
+
     pub(crate) fn history_stamp(
         &self,
         access: &Access,

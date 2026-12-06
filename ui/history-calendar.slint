@@ -1,0 +1,106 @@
+import { Action, Caption, Field, Theme } from "theme.slint";
+
+export struct HistoryTopControls {
+    scope: string, period: string, year: bool, previous: bool, kind: string,
+    zone: string, can-write: bool, saving: bool, message: string, preference-status: string, total: string,
+}
+
+component Choice inherits Action {
+    height: 34px;
+    accessible-checkable: true;
+    accessible-checked: self.selected;
+}
+
+export component HistoryCalendar inherits VerticalLayout {
+    in property <HistoryTopControls> state;
+    callback command(string, string, string);
+    pure callback zones(string) -> [string];
+    callback focused(length, length);
+    property <bool> editing;
+    property <string> edit-scope: root.state.scope;
+    changed edit-scope => { editing = false; }
+    property <bool> can-edit: root.state.can-write;
+    changed can-edit => { if !can-edit { editing = false; } }
+    spacing: 8px;
+    alignment: start;
+
+    FlexboxLayout {
+        flex-wrap: wrap;
+        spacing: 8px;
+        period-unit := HorizontalLayout {
+            spacing: 4px;
+            month := Choice { text: "Month"; selected: !root.state.year; clicked => { root.command(root.state.scope, "unit", "month"); } }
+            Choice { text: "Year"; selected: root.state.year; clicked => { root.command(root.state.scope, "unit", "year"); } }
+        }
+        period-nav := HorizontalLayout {
+            spacing: 4px;
+            Action {
+                text: "‹"; height: 34px; min-width: 34px; quiet: true;
+                accessible-label: root.state.year ? "Previous year" : "Previous month";
+                enabled: !root.state.previous;
+                clicked => { root.command(root.state.scope, "period", "previous"); }
+            }
+            Caption {
+                min-width: 138px;
+                text: root.state.period != "" ? root.state.period
+                    : root.state.year ? (root.state.previous ? "Previous year" : "Current year")
+                    : (root.state.previous ? "Previous month" : "Current month");
+                font-weight: 650; color: Theme.text; font-size: 13px * Theme.density;
+                horizontal-alignment: center;
+            }
+            Action {
+                text: "›"; height: 34px; min-width: 34px; quiet: true;
+                accessible-label: root.state.year ? "Current year" : "Current month";
+                enabled: root.state.previous;
+                clicked => { root.command(root.state.scope, "period", "current"); }
+            }
+        }
+    }
+
+    FlexboxLayout {
+        flex-wrap: wrap;
+        spacing: 6px;
+        for kind in [{ key: "tracks", title: "Tracks" }, { key: "artists", title: "Artists" },
+                     { key: "albums", title: "Albums" }, { key: "genres", title: "Genres" }]: Choice {
+            text: kind.title; selected: root.state.kind == kind.key;
+            clicked => { root.command(root.state.scope, "kind", kind.key); }
+        }
+        if root.state.zone != "": zone := Action {
+            text: root.state.zone; height: 34px; quiet: true;
+            enabled: root.state.can-write;
+            accessible-label: "Account time zone: " + self.text;
+            accessible-description: root.editing ? "Expanded" : "Collapsed";
+            clicked => {
+                root.editing = !root.editing;
+                root.focused(self.y + parent.y, self.height);
+            }
+        }
+    }
+
+    if root.editing: form := VerticalLayout {
+        spacing: 4px;
+        property <[string]> matches: root.zones(query.text);
+        property <string> selected: self.matches.length > 0 ? self.matches[0] : "";
+        function choose(zone: string) {
+            root.command(root.state.scope, "zone", zone);
+            root.editing = false;
+            month.take-focus();
+        }
+        query := Field {
+            placeholder-text: "Find a time zone";
+            field-label: "Find an account time zone";
+            init => { self.take-focus(); }
+            accepted => { if form.selected != "" { form.choose(form.selected); } }
+        }
+        for name in form.matches: Action {
+            text: name; height: 32px; quiet: true; leading: true;
+            min-width: 0px;
+            clicked => { form.choose(name); }
+            keyboard-focus-changed(focused) => { if focused { root.focused(form.y + self.y, self.height); } }
+        }
+        if form.matches.length == 0: Caption { text: "No matching time zones"; }
+    }
+    if root.state.saving || root.state.preference-status != "": Caption {
+        text: root.state.saving ? "Saving time zone…" : root.state.preference-status;
+    }
+}
