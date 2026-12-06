@@ -341,7 +341,6 @@ export component TrackTitle inherits TextTarget {
     in property <string> track-description;
     in property <bool> links-enabled;
     label: "Open album for " + self.text;
-    link: true;
     interactive: links-enabled && album-id != "" && album-id != current-album-id && self.text != "";
     description: track-description + (self.interactive && album-name != ""
         ? (track-description == "" ? "" : ", ") + "Album: " + album-name : "");

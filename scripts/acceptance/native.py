@@ -357,7 +357,7 @@ def assert_dock_center(dock, primary, seek, clocks=()):
 def assert_empty_dock(window):
     dock = assert_dock_anchor(window)
     elements = window.subtree(dock, max_elements=1000)
-    check(not any(element_type(elements, kind) for kind in ("Cover", "CreditLine", "AlbumLine", "Clock"))
+    check(not any(element_type(elements, kind) for kind in ("Cover", "CreditLine", "AlbumLink", "Clock"))
           and not any(window.matches(e, r"Open Now Playing|Open album for .+|No song selected|(?:\d+:)?\d+:\d{2}") for e in elements),
           "empty dock exposes track metadata, artwork, or clocks")
     transport = element_type(elements, "Transport")

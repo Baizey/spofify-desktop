@@ -138,7 +138,7 @@ def queue_pixels(window):
         words = element_id(content, "words")
         text = window.subtree(words)
         lines = [element_type(text, "TrackTitle"), element_type(text, "CreditLine")]
-        check(all(lines) and not element_type(text, "AlbumLine"),
+        check(all(lines) and not element_type(text, "AlbumLink"),
               f"expected only title and artist in a visible queue row: {bounds(words)}")
         starts = []
         for line in lines:
