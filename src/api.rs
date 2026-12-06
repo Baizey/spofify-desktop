@@ -1876,6 +1876,13 @@ mod tests {
         let first = item("first", "track-a", 8);
         let second = item("second", "track-a", 9);
         let distinct = item("third", "track-b", 7);
+        let mut detached = serde_json::from_value::<library::WireHistory>(distinct.clone())
+            .unwrap()
+            .project()
+            .unwrap();
+        detached.origin = Some("online".into());
+        let mut local_only = detached.clone();
+        local_only.origin = Some("offline".into());
         let good = serde_json::from_value::<crate::history_recent::Envelope>(
             json!({"items":[second.clone(), distinct]}),
         )
@@ -1961,7 +1968,17 @@ mod tests {
                 .observed(before, &crate::personal_bridge::Effect::ClearHistory),
             None
         );
-        // Coalesce several accepted snapshots into one fresh read.
+        // Neither visit is in the socket tail. Only the detached online
+        // occurrence is confirmed by the complete result, not the equal ID
+        // and track from a different event origin.
+        hub.record_local(1, detached.clone());
+        hub.record_local(1, local_only);
+        assert_eq!(view().rows.len(), 1);
+        assert_eq!(
+            view().rows[0].key,
+            crate::pages::RowKey::HistoryEvent("offline:third".into())
+        );
+        // Coalesce the local and accepted snapshot changes into one fresh read.
         for _ in 0..5 {
             snapshot();
         }
@@ -1974,6 +1991,11 @@ mod tests {
         .await
         .unwrap();
         let good_page = view();
+        assert_eq!(
+            good_page.rows[1].key,
+            crate::pages::RowKey::HistoryEvent("online:third".into())
+        );
+        hub.record_local(1, detached); // Cannot re-stage a known REST occurrence.
         hub.flush_cache().await;
         let offline_hub = PersonalHub::default();
         let offline_api = Arc::new(Api::new(access.api.origin.clone()).unwrap());
@@ -2021,10 +2043,15 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert!(view().rows.is_empty());
+        let surviving = crate::pages::RowKey::HistoryEvent("offline:third".into());
+        let assert_local_only = |page: &crate::pages::Page| {
+            assert_eq!(page.rows.len(), 1);
+            assert_eq!(page.rows[0].key, surviving);
+        };
+        assert_local_only(&view());
         release.notify_one();
         wait_for(8).await;
-        assert!(view().rows.is_empty());
+        assert_local_only(&view());
         access.session.set_offline(true);
         let mut offline = access.clone();
         offline.offline = true;
@@ -2032,6 +2059,16 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(350)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 8);
         hub.flush_cache().await;
+        let reopened = PersonalHub::default();
+        let reopened_access = Access {
+            personal: reopened.access(),
+            ..offline_access
+        };
+        reopened.bind_cache(Some(&reopened_access), &epoch);
+        let reopened_page = crate::desk::cached_local_page(&reopened_access, &Route::History)
+            .await
+            .unwrap();
+        assert_local_only(&reopened_page);
     }
 
     fn login_reply() -> Vec<u8> {

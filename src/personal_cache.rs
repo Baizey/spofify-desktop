@@ -254,6 +254,21 @@ impl Cache {
         }
     }
 
+    /// An admitted, complete REST result confirms only the exact events it
+    /// contains. Persist that reconciliation together with the new window.
+    pub fn accept_history_recent(&mut self, items: Vec<HistoryEntry>) -> bool {
+        let unmatched = |local: &HistoryEntry| !contains_history_event(&items, local);
+        let reconciled = self.local_recent.iter().any(|local| !unmatched(local));
+        if reconciled {
+            Arc::make_mut(&mut self.local_recent).retain(unmatched);
+        }
+        if self.history_recent.items.as_deref() == Some(&items) {
+            return reconciled;
+        }
+        self.history_recent.items = Some(Arc::new(items));
+        true
+    }
+
     fn reconcile(&mut self, list: &[PlaylistSummary]) {
         self.details.retain(|id, detail| {
             let Some(summary) = list.iter().find(|summary| summary.id == *id) else {
@@ -279,6 +294,9 @@ impl Cache {
                 .snapshot
                 .as_ref()
                 .is_some_and(|s| s.recent.iter().any(matches_play))
+            // A detached visit may qualify after the REST window first
+            // reported it, even when it is outside the raw socket tail.
+            || self.history_recent.items.as_ref().is_some_and(|items| contains_history_event(items, &play))
         {
             return false;
         }
@@ -297,6 +315,13 @@ impl Cache {
             self.history_recent.clear = clear;
         }
     }
+}
+
+fn contains_history_event(items: &[HistoryEntry], play: &HistoryEntry) -> bool {
+    let event = history_recent::event_key(play);
+    items
+        .iter()
+        .any(|item| history_recent::event_key(item) == event)
 }
 
 #[derive(Clone, PartialEq, Eq)]

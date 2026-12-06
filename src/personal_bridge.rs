@@ -484,11 +484,10 @@ impl PersonalAccess {
         let mut state = self.state.lock().expect("personal state");
         if !state.history_access(access, mode)
             || state.cache.history_recent.clear.as_deref() != clear
-            || state.cache.history_recent.items.as_deref() == Some(&items)
+            || !state.cache.accept_history_recent(items)
         {
             return;
         }
-        state.cache.history_recent.items = Some(Arc::new(items));
         state
             .cache_binding
             .as_ref()

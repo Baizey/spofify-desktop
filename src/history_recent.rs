@@ -70,7 +70,7 @@ fn origin(item: &HistoryEntry) -> &str {
     item.origin.as_deref().unwrap_or("online")
 }
 
-fn event_key(item: &HistoryEntry) -> (&str, &str) {
+pub(crate) fn event_key(item: &HistoryEntry) -> (&str, &str) {
     (origin(item), &item.id)
 }
 
