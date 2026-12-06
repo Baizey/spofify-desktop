@@ -1,0 +1,57 @@
+name: Publish Desktop release
+
+on:
+  workflow_run:
+    workflows: [Desktop release]
+    branches: [main]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'Baizey/spofify-desktop' && github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 && github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.repository.full_name == 'Baizey/spofify-desktop' &&
+      github.event.workflow_run.head_repository.full_name == 'Baizey/spofify-desktop' &&
+      github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.workflow_id == 425388343 &&
+      github.event.workflow_run.path == '.github/workflows/release.yml' &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    environment: desktop-release
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: read
+    concurrency:
+      group: spofify-desktop-release-state-main
+      queue: max
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Baizey/spofify-desktop
+          # The upstream run selects the artifact, never the privileged code.
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the upstream run and package job
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/desktop_release.py preflight
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: steps.upstream.outputs.package == 'true'
+        with:
+          name: spofify-desktop-linux-x86_64-attempt-1
+          path: ${{ runner.temp }}/desktop-release-package
+          repository: Baizey/spofify-desktop
+          run-id: ${{ steps.upstream.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify and publish the exact package
+        if: steps.upstream.outputs.package == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/desktop_release.py publish "$RUNNER_TEMP/desktop-release-package"

@@ -1,48 +1,60 @@
 name: Desktop release
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      release:
-        description: Publish a release with this version change
-        type: choice
-        required: true
-        default: patch
-        options:
-          - major
-          - minor
-          - patch
 
 permissions:
   contents: read
 
+# Old reruns and noncanonical dispatches cannot cancel a real main build.
 concurrency:
-  group: spofify-desktop-release-${{ github.ref }}
-  cancel-in-progress: false
+  group: ${{ github.repository == 'Baizey/spofify-desktop' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && !github.event.deleted && 'spofify-desktop-release-build-main' || format('spofify-desktop-release-ignored-{0}', github.run_id) }}
+  cancel-in-progress: true
 
 jobs:
-  package:
+  plan:
+    if: github.repository == 'Baizey/spofify-desktop' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && !github.event.deleted
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    concurrency:
+      # Publishers use this same lock. Neither can replace a pending lock holder.
+      group: spofify-desktop-release-state-main
+      queue: max
+      cancel-in-progress: false
     outputs:
-      version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.plan.outputs.sha }}
+      version: ${{ steps.plan.outputs.version }}
+      plan: ${{ steps.plan.outputs.plan }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: refs/heads/main
+          fetch-depth: 0
           persist-credentials: false
-      - name: Resolve the release version
-        id: version
+      - name: Plan against the current published history
+        id: plan
         env:
-          RELEASE: ${{ inputs.release }}
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -o pipefail
-          test "$GITHUB_REPOSITORY" = Baizey/spofify-desktop && test "$GITHUB_REF" = refs/heads/main \
-            || { echo 'Publish only from Baizey/spofify-desktop on main.' >&2; exit 1; }
-          test "$(gh repo view "$GITHUB_REPOSITORY" --json visibility --jq .visibility)" = PUBLIC \
-            || { echo 'The update channel must be publicly readable.' >&2; exit 1; }
-          version=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-            | python3 scripts/release_version.py "$RELEASE")
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/desktop_release.py plan
+
+  package:
+    name: Package desktop release
+    if: github.run_attempt == 1 && needs.plan.outputs.sha != ''
+    needs: plan
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      EXPECTED_SHA: ${{ needs.plan.outputs.sha }}
+      PLAN: ${{ needs.plan.outputs.plan }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
       - name: Install Linux build requirements
         run: |
           sudo apt-get update
@@ -53,83 +65,22 @@ jobs:
         with:
           key: ubuntu-24.04-release
           cache-bin: "false"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Test and build the release application
+      - name: Test and build the exact release application
         run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/desktop_release.py stamp "$VERSION"
           cargo +stable test --locked
           dbus-run-session -- cargo +stable test --locked mpris::tests::desktop_controller_round_trip -- --ignored
           cargo +stable build --locked --release
       - name: Package and smoke-test the installer
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          scratch=$(mktemp -d)
-          trap 'rm -rf "$scratch"' EXIT
-          package="spofify-desktop-$VERSION"
-          mkdir -p dist "$scratch/stage/$package" "$scratch/unpacked" "$scratch/home"
-          install -m755 target/release/spofify-desktop dist/spofify-desktop-linux-x86_64
-          install -m755 dist/spofify-desktop-linux-x86_64 "$scratch/stage/$package/spofify-desktop"
-          install -m755 packaging/install-release.sh "$scratch/stage/$package/install.sh"
-          install -m644 packaging/spofify-desktop.desktop assets/JetBrainsMono-OFL.txt "$scratch/stage/$package/"
-          install -m644 assets/spofify-logo.svg "$scratch/stage/$package/spofify-desktop.svg"
-          archive="dist/$package-linux-x86_64.tar.gz"
-          tar -czf "$archive" -C "$scratch/stage" "$package"
-          tar -xzf "$archive" -C "$scratch/unpacked"
-          env -u XDG_DATA_HOME HOME="$scratch/home" "$scratch/unpacked/$package/install.sh"
-          desktop-file-validate "$scratch/home/.local/share/applications/spofify-desktop.desktop"
-          installed="$scratch/home/.local/lib/spofify-desktop/spofify-desktop"
-          cmp dist/spofify-desktop-linux-x86_64 "$installed"
-          test "$("$installed" --version)" = "Spofify Desktop $VERSION"
-      - uses: actions/upload-artifact@v4
+          bash scripts/package_release.sh "$VERSION" target/release/spofify-desktop dist
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/desktop_release.py stage dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: spofify-desktop-linux-x86_64
+          name: spofify-desktop-linux-x86_64-attempt-${{ github.run_attempt }}
           path: |
+            dist/release-manifest.json
             dist/spofify-desktop-linux-x86_64
-            dist/spofify-desktop-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz
+            dist/spofify-desktop-${{ needs.plan.outputs.version }}-linux-x86_64.tar.gz
           if-no-files-found: error
-
-  publish:
-    if: ${{ github.repository == 'Baizey/spofify-desktop' && github.ref == 'refs/heads/main' }}
-    needs: package
-    runs-on: ubuntu-24.04
-    environment: desktop-release
-    permissions:
-      contents: write
-    env:
-      VERSION: ${{ needs.package.outputs.version }}
-      RELEASE: ${{ inputs.release }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: spofify-desktop-linux-x86_64
-          path: dist
-      - name: Publish to GitHub Releases
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -o pipefail
-          test "$GITHUB_REPOSITORY" = Baizey/spofify-desktop && test "$GITHUB_REF" = refs/heads/main \
-            || { echo 'Publish only from Baizey/spofify-desktop on main.' >&2; exit 1; }
-          test "$(gh repo view "$GITHUB_REPOSITORY" --json visibility --jq .visibility)" = PUBLIC \
-            || { echo 'The update channel must be publicly readable.' >&2; exit 1; }
-          resolved=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-            | python3 scripts/release_version.py "$RELEASE")
-          test "$resolved" = "$VERSION" || { echo 'Package version changed before publishing.' >&2; exit 1; }
-          installer="dist/spofify-desktop-$VERSION-linux-x86_64.tar.gz"
-          binary=dist/spofify-desktop-linux-x86_64
-          test -s "$installer" || { echo 'Release installer is missing or empty.' >&2; exit 1; }
-          bytes=$(stat -c '%s' "$binary")
-          # Match the updater's 64 MiB download limit.
-          (( bytes > 0 && bytes <= 64 * 1024 * 1024 )) \
-            || { echo 'Release executable must be nonempty and at most 64 MiB.' >&2; exit 1; }
-          tag="v$VERSION"
-          # Create-only: a concurrent/existing tag must not be reused.
-          target=$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
-            -f "ref=refs/tags/$tag" -f "sha=$GITHUB_SHA" --jq .object.sha)
-          test "$target" = "$GITHUB_SHA" || { echo 'Release tag does not match the packaged commit.' >&2; exit 1; }
-          gh release create "$tag" "$installer" "$binary" \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --latest --generate-notes \
-            --title "Spofify Desktop $VERSION"

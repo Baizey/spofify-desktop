@@ -2,7 +2,9 @@
 
 ## Publish
 
-On [Baizey/spofify-desktop](https://github.com/Baizey/spofify-desktop), update the desktop package version in `Cargo.toml` and `Cargo.lock` together, then merge to `main`. Run **Actions → Desktop release → Run workflow** on `main` and choose the matching bump. The workflow publishes after its checks pass, without a separate approval. Normal pushes run Native Linux CI and do not publish releases.
+Merging a PR into `main` on [Baizey/spofify-desktop](https://github.com/Baizey/spofify-desktop) starts the release build. The exact candidate must pass the Linux package tests and installer smoke test before it can publish. A newer run supersedes in-progress builds. Direct pushes and runs on other branches or repositories do not release.
+
+For a non-patch bump, add a Git trailer such as `Release-Bump: minor` after a blank line at the end of the commit message. With squash merging, put it in the final squash commit message; with a merge commit, it can be on any reachable unreleased commit. The trailer key is case-insensitive, but the values below must be lowercase. Invalid values stop the release.
 
 | Choice | Use for | From `1.2.3` | First release |
 | --- | --- | --- | --- |
@@ -10,7 +12,9 @@ On [Baizey/spofify-desktop](https://github.com/Baizey/spofify-desktop), update t
 | `minor` | Backward-compatible features | `1.3.0` | `0.1.0` |
 | `patch` | Backward-compatible fixes | `1.2.4` | `0.0.1` |
 
-The workflow checks the exact bump against the highest stable published `vX.Y.Z` tag, or `0.0.0` if there is none. Drafts and prereleases do not set the baseline. For a first release at `0.1.0`, select `minor`. Existing tags cannot be reused. Use the workflow rather than creating tags or releases manually.
+Desktop applies one bump: the strongest trailer across the complete Git range after the last published stable release's exact tag commit. Commits without a trailer default to patch. Drafts, prereleases, and bare tags do not advance the baseline; no published stable history starts at `0.0.0`. A missing or unrelated baseline tag stops the release. A commit already covered by its own stable release is not published again. The build stamps the planned version into the package and lockfile only in its disposable checkout; do not make a source version commit just to release.
+
+To retry after a transient failure, use **Actions → Desktop release → Run workflow** on `main`. A new dispatch plans from the latest eligible `main` using the same rules, with no override. Do not use **Re-run jobs** on an old build or publisher.
 
 The workflow builds and smoke-tests the Linux x86-64 installer on Ubuntu 24.04. It uploads exactly two assets to the same release: `spofify-desktop-VERSION-linux-x86_64.tar.gz` for installation and `spofify-desktop-linux-x86_64` for in-app updates.
 
@@ -21,7 +25,9 @@ The canonical repository must be public so users can fetch updates without an ac
 1. In **Settings → Environments**, create `desktop-release`. Under **Deployment branches and tags**, select **Selected branches and tags** and allow only the `main` branch. Do not configure required reviewers or a wait timer.
 2. In **Settings → Rules → Rulesets**, create an active tag ruleset targeting `v*`. Enable **Restrict updates** and **Restrict deletions**, but leave creation unrestricted so the workflow can reserve tags. Limit any bypass to trusted maintainers recovering a failed, never-public release.
 
-If publishing fails after a tag or draft is created, confirm that it belongs to the failed run and the release was never public. Delete that draft (if present) and its exact tag before rerunning. Never reuse a publicly released version. If a release needs to be replaced, publish a corrected build with a higher version; in-app updates do not roll back.
+Use this workflow as the only writer of Desktop stable releases. A separate publisher runs code from its own canonical `main` snapshot, accepts only the original successful canonical build and its run-bound artifact, and confirms the packaged commit came from a merged main PR. It replans from published history, verifies the asset digests without running the binary, and stages the two assets in a draft before reserving the create-only tag at the packaged commit. The planner and publisher share a lock. A new build never cancels a publisher. The publisher checks canonical `main` just before drafting and again before reserving the tag. If `main` advances during staging, it discards its untagged draft. GitHub cannot check `main` and reserve the tag atomically, so `main` can still advance in that window. Once the tag is reserved, publication finishes before a newer build can plan.
+
+If publication fails, inspect the publisher log and the version's draft and exact tag on GitHub. If the release is already public, do not delete, retarget, or reuse it. If only a draft exists and it is confirmed never public, a maintainer can remove that exact draft and dispatch again. If a tag was reserved but the release never went public, the tag must also be removed by a maintainer authorized by the existing tag ruleset before retrying. If nobody has that authority, escalate to the repository owner; automation will not bypass the rules, reuse the tag, or skip the planned version. To replace a publicly released build, merge a correction and publish a higher version; in-app updates do not roll back.
 
 ## Install and update
 
