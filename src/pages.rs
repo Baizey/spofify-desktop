@@ -227,6 +227,8 @@ pub struct Page {
     pub(crate) live_rules: bool,
     pub playlist: Option<PlaylistMetadata>,
     pub playback: Option<PlaybackSelection>,
+    /// A History track showing opts in; entity ranks do not.
+    pub(crate) ordered_track_play: bool,
     /// This page's playable occurrences come from the local download store, not the account.
     pub local_audio: bool,
     /// A local album/artist context resolves to at least one actual track.
@@ -244,6 +246,30 @@ pub struct Page {
     pub(crate) saved_pin: Option<crate::playlist_pin_store::Target>,
     #[doc(hidden)]
     pub state: PageState,
+}
+
+impl Page {
+    /// Keep visible order, retaining the exact clicked row if a track is repeated.
+    /// The caller decides which candidates are available in its playback mode.
+    pub(crate) fn ordered_track_rows(
+        &self,
+        selected: usize,
+        eligible: impl Fn(&Row) -> bool,
+    ) -> Option<Vec<usize>> {
+        use crate::socket::{MAX_ORDERED_TRACK_IDS, catalog_id};
+        let eligible = |row: &Row| row.kind == "track" && catalog_id(&row.id) && eligible(row);
+        let clicked = self.rows.get(selected).filter(|row| eligible(row))?;
+        let mut seen = HashSet::from([clicked.id.as_str()]);
+        let mut order = Vec::new();
+        for (index, row) in self.rows.iter().enumerate() {
+            if index == selected
+                || (seen.len() < MAX_ORDERED_TRACK_IDS && eligible(row) && seen.insert(&row.id))
+            {
+                order.push(index);
+            }
+        }
+        Some(order)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,6 +384,7 @@ impl From<PlaybackSelection> for player::Selection {
                     selection_token: track.selection_token,
                 },
                 context: context.as_deref().map(PlaybackContext::player_context),
+                ordered_track_ids: None,
             },
             PlaybackSelection::Collection { context } => Self::collection(context.player_context()),
         }
@@ -732,6 +759,7 @@ pub(crate) fn recent(entries: &[library::HistoryEntry]) -> Page {
         kind: "history".into(),
         title: "History".into(),
         subtitle: "Recent plays".into(),
+        ordered_track_play: true,
         total: Some(entries.len() as u64),
         rows: entries.iter().cloned().map(history_row).collect(),
         ..Page::default()

@@ -543,6 +543,7 @@ mod seek {
                     ..Default::default()
                 },
                 context: None,
+                ordered_track_ids: None,
             },
             shuffle: false,
         });

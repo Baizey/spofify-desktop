@@ -218,9 +218,19 @@ pub async fn play(
                 .position(|r| r.kind == "track" && r.playable)
         })
         .ok_or(INVALID_TRACK)?;
-    let (mut queue, selected) = selection(page, occurrence)?;
-    let track_id = queue[selected].id.clone();
-    let recording = page.rows[occurrence].local_recording.ok_or(INVALID_TRACK)?;
+    let ordered = page.ordered_track_play && index.is_some() && !enqueue;
+    let order = if ordered {
+        Some(
+            page.ordered_track_rows(occurrence, |row| local_item(row).is_some())
+                .ok_or(INVALID_TRACK)?,
+        )
+    } else {
+        None
+    };
+    let (rows, selected) = selection(page, occurrence, order.as_deref())?;
+    let (row, item) = rows[selected];
+    let track_id = item.id.clone();
+    let recording = row.local_recording.ok_or(INVALID_TRACK)?;
     let slot = SELECTED_READ_SLOT
         .get_or_init(|| Arc::new(Semaphore::new(1)))
         .clone();
@@ -237,21 +247,20 @@ pub async fn play(
     // Other occurrences carry only identities/labels and load lazily in the engine.
     let context = LocalContext::for_page(route, page);
     let playback_context = saved_playback_context(&context, page);
-    queue[selected] = input.item.clone();
-    let rows = page.rows.iter().filter(|r| local_item(r).is_some());
-    let mut queue: Vec<_> = queue
+    let mut queue: Vec<_> = rows
         .into_iter()
-        .zip(rows)
-        .map(|(item, row)| {
+        .enumerate()
+        .map(|(i, (row, item))| {
+            let item = if i == selected { &input.item } else { item };
             let source = saved_playback_ref(&playback_context, &row.key, &item.id);
             let playback_context = playback_context.clone().filter(|c| {
                 !matches!(c.kind, ContextKind::Playlist | ContextKind::Derived) || source.is_some()
             });
             LocalTrack {
-                id: item.id,
-                title: item.name,
-                subtitle: item.artists,
-                album_name: item.album_name,
+                id: item.id.clone(),
+                title: item.name.clone(),
+                subtitle: item.artists.clone(),
+                album_name: item.album_name.clone(),
                 duration: item.duration_ms as f64 / 1000.0,
                 music: row.music.clone(),
                 context: context.clone(),
@@ -261,7 +270,9 @@ pub async fn play(
             }
         })
         .collect();
-    let single = index.is_some() && (enqueue || matches!(route, Route::Search(_) | Route::History));
+    let single = !ordered
+        && index.is_some()
+        && (enqueue || matches!(route, Route::Search(_) | Route::History));
     let selected = if single {
         queue = vec![queue.swap_remove(selected)];
         0
@@ -364,17 +375,24 @@ fn local_item(row: &Row) -> Option<&Item> {
         .filter(|item| row.playable && row.id == item.id && item.kind == "track" && item.has_audio)
 }
 
-fn selection(page: &Page, visible_index: usize) -> Result<(Vec<Item>, usize), ApiError> {
+fn selection<'a>(
+    page: &'a Page,
+    visible_index: usize,
+    order: Option<&[usize]>,
+) -> Result<(Vec<(&'a Row, &'a Item)>, usize), ApiError> {
     let mut queue = Vec::new();
     let mut selected = None;
     for (visible, row) in page.rows.iter().enumerate() {
+        if order.is_some_and(|indices| indices.binary_search(&visible).is_err()) {
+            continue;
+        }
         let Some(item) = local_item(row) else {
             continue;
         };
         if visible == visible_index {
             selected = Some(queue.len());
         }
-        queue.push(item.clone());
+        queue.push((row, item));
     }
     Ok((queue, selected.ok_or(INVALID_TRACK)?))
 }
@@ -387,6 +405,7 @@ mod tests {
     fn row(id: &str, playable: bool) -> Row {
         Row {
             id: id.into(),
+            kind: "track".into(),
             playable,
             local_recording: Some(offline::Recording::fixture()),
             item: Some(Item {
@@ -415,6 +434,52 @@ mod tests {
     }
 
     #[test]
+    fn history_play_rotates_verified_rows_without_substituting_a_missing_selection() {
+        use crate::player::{Change, LocalQueue};
+        let mut missing = row("missing", true);
+        missing.local_recording = None;
+        let page = Page {
+            ordered_track_play: true,
+            rows: vec![row("A", true), missing, row("B", true), row("C", true)],
+            ..Page::default()
+        };
+        let order = |index| page.ordered_track_rows(index, |row| local_item(row).is_some());
+        let mut local = LocalQueue::default();
+        let indices = order(2).unwrap();
+        let (rows, selected) = selection(&page, 2, Some(&indices)).unwrap();
+        assert_eq!(
+            local.replace(
+                rows.into_iter()
+                    .map(|(row, item)| LocalTrack {
+                        id: item.id.clone(),
+                        recording: row.local_recording,
+                        ..Default::default()
+                    })
+                    .collect(),
+                selected,
+                false
+            ),
+            Change::Start
+        );
+        assert!(order(1).is_none());
+        assert!(selection(&page, 1, None).is_err());
+        assert_eq!(
+            local
+                .entries
+                .iter()
+                .map(|e| e.track.id.as_str())
+                .collect::<Vec<_>>(),
+            ["B", "C", "A"]
+        );
+        assert!(
+            local
+                .entries
+                .iter()
+                .all(|e| e.track.source.is_none() && e.track.playback_context.is_none())
+        );
+    }
+
+    #[test]
     fn large_saved_view_can_play_an_occurrence_after_the_old_queue_limit() {
         let mut rows = vec![Row::default()];
         rows.extend((0..1161).map(|i| row("repeat", i != 1000)));
@@ -422,10 +487,10 @@ mod tests {
             rows,
             ..Page::default()
         };
-        let (queue, selected) = selection(&page, 1161).unwrap();
+        let (queue, selected) = selection(&page, 1161, None).unwrap();
         assert_eq!(queue.len(), 1160);
         assert_eq!(selected, 1159);
-        assert_eq!(queue[selected].id, "repeat");
+        assert_eq!(queue[selected].1.id, "repeat");
     }
 
     #[test]
@@ -443,15 +508,18 @@ mod tests {
             ..Page::default()
         };
         // Pure projection of the saved snapshot, with no API or network access.
-        let (queue, selected) = selection(&page, 5).unwrap();
+        let (queue, selected) = selection(&page, 5, None).unwrap();
         assert_eq!(selected, 3);
-        assert_eq!(queue[selected].id, "duplicate");
+        assert_eq!(queue[selected].1.id, "duplicate");
         assert_eq!(
-            queue.into_iter().map(|item| item.id).collect::<Vec<_>>(),
+            queue
+                .into_iter()
+                .map(|(_, item)| item.id.as_str())
+                .collect::<Vec<_>>(),
             ["before", "duplicate", "between", "duplicate", "after"]
         );
-        assert_eq!(selection(&page, 2).unwrap().1, 1);
-        assert!(selection(&page, 0).is_err());
-        assert!(selection(&page, 3).is_err());
+        assert_eq!(selection(&page, 2, None).unwrap().1, 1);
+        assert!(selection(&page, 0, None).is_err());
+        assert!(selection(&page, 3, None).is_err());
     }
 }

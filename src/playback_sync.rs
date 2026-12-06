@@ -147,7 +147,7 @@ impl Projection {
 
     /// Call immediately after the transport successfully enqueues the command,
     /// in send order, on the same serial actor that applies server frames.
-    pub(crate) fn register(&mut self, id: String, basis: CommandBasis, action: Action) -> bool {
+    pub(crate) fn register(&mut self, id: String, basis: CommandBasis, mut action: Action) -> bool {
         if !self.can_submit() {
             return false;
         }
@@ -167,6 +167,9 @@ impl Projection {
             return false;
         }
         self.last_counter = counter;
+        // The server reflects the same command ID with a canonical legacy Play.
+        // History order is request-only; only the authoritative delta sets the queue.
+        action.omit_ordered_track_ids();
         self.pending.push(Pending {
             id,
             basis,
@@ -862,6 +865,69 @@ mod tests {
         assert!(!result(&mut room, 1, "stale", 12));
         assert!(room.pending.is_empty());
         assert_eq!(room.confirmed(), room.projected());
+    }
+
+    #[test]
+    fn history_play_reflects_legacy_echo_and_uses_the_authoritative_queue() {
+        let history: Action = decode(json!({
+            "type":"play", "shuffle":false,
+            "selection":{"kind":"track", "track":{"id":"B"}, "orderedTrackIds":["A","B","C"]}
+        }));
+        let mut unavailable = room();
+        let previous = unavailable.confirmed().unwrap().clone();
+        register(&mut unavailable, 1, history.clone());
+        assert!(result(&mut unavailable, 1, "unavailable", 10));
+        assert_eq!(unavailable.projected(), Some(&previous));
+
+        let mut controller = room();
+        let mut follower = room();
+        let late_next = register(&mut controller, 1, Action::Next);
+        assert_eq!(late_next["basis"]["successorKey"], 2);
+        let mut play = register(&mut controller, 2, history);
+        assert_eq!(controller.confirmed().unwrap().queue[0].id, "song");
+        play["action"]["selection"]
+            .as_object_mut()
+            .unwrap()
+            .remove("orderedTrackIds");
+        let delta = json!({
+            "queue":{"kind":"replace", "rows":[
+                {"id":"B", "key":4, "order":1, "intent":"low"},
+                {"id":"C", "key":5, "order":2, "intent":"low"},
+                {"id":"A", "key":6, "order":3, "intent":"low"}
+            ]},
+            "cursor":cursor(4, "visit-history-b", 0, true)
+        });
+        for room in [&mut controller, &mut follower] {
+            assert_eq!(
+                update(room, 11, delta.clone(), Some(play.clone())),
+                Apply::Applied
+            );
+            let state = room.projected().unwrap();
+            assert_eq!(
+                state
+                    .queue
+                    .iter()
+                    .map(|row| row.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["B", "C", "A"]
+            );
+            assert_eq!(state.cursor.key, 4);
+            assert_eq!(state.collection_first, 0);
+        }
+        assert!(
+            controller
+                .pending
+                .iter()
+                .find(|p| p.id == "conn:2")
+                .unwrap()
+                .reflected
+        );
+        result(&mut controller, 1, "stale", 11);
+        assert!(!result(&mut controller, 2, "accepted", 11));
+        assert!(result(&mut controller, 2, "applied", 11));
+        assert!(controller.pending.is_empty());
+        let next = register(&mut controller, 3, Action::Next);
+        assert_eq!(next["basis"]["successorKey"], 5);
     }
 
     #[test]

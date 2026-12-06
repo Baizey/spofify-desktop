@@ -316,6 +316,7 @@ fn play_selection_keeps_catalog_occurrence_separate_from_playback_visit() {
                     id: "derived/target".into(),
                     name: "Mix".into(),
                 }),
+                ordered_track_ids: None,
             },
             shuffle: Some(false),
             seed: Some(0),
@@ -692,6 +693,131 @@ async fn reconcile_claim_rejects_followers_and_later_handoffs() {
         socket.command(transport, basis(), Action::Pause).unwrap(),
         "new-connection:1"
     );
+}
+
+fn history_play() -> Action {
+    serde_json::from_value(json!({"type":"play","shuffle":false,"selection":{
+        "kind":"track","track":{"id":"B/音"},"orderedTrackIds":["A","B/音","C"]
+    }}))
+    .unwrap()
+}
+
+#[test]
+fn history_play_requires_distinct_exact_ids_and_plain_track_play() {
+    let mut command = Command {
+        id: format!("{NEW}:1"),
+        issued_at_ms: 10,
+        basis: basis(),
+        action: history_play(),
+    };
+    assert!(command.valid());
+    let canonical = to_value(&command.action).unwrap();
+    for ids in [
+        json!([]),
+        json!(["B/音", "B/音"]),
+        json!(["B/音 "]),
+        json!(["B/音", ""]),
+        json!(
+            (0..101)
+                .map(|i| if i == 0 {
+                    "B/音".into()
+                } else {
+                    i.to_string()
+                })
+                .collect::<Vec<_>>()
+        ),
+    ] {
+        let mut malformed = canonical.clone();
+        malformed["selection"]["orderedTrackIds"] = ids;
+        command.action = serde_json::from_value(malformed).unwrap();
+        assert!(!command.valid());
+    }
+    let mut provenance = canonical.clone();
+    provenance["selection"]["track"]["entryId"] = "entry".into();
+    command.action = serde_json::from_value(provenance).unwrap();
+    assert!(!command.valid());
+    for placement in ["low", "high"] {
+        command.action = serde_json::from_value(
+            json!({"type":"add", "placement": placement, "selection": canonical["selection"]}),
+        )
+        .unwrap();
+        assert!(!command.valid());
+    }
+}
+
+#[tokio::test]
+async fn history_play_capability_is_scoped_to_the_live_binding() {
+    let (socket, signals, mut input) = fixture();
+    let modern = |connection: &str| {
+        let mut frame = snapshot(connection, Some("other"));
+        frame["orderedTrackPlay"] = true.into();
+        decode(&frame.to_string(), DEVICE).unwrap()
+    };
+    let mut connection = Connection::begin(modern(NEW), DEVICE, &signals).unwrap();
+    let generation = connection.generation;
+    socket.command(generation, basis(), history_play()).unwrap();
+    let sent: Value = serde_json::from_str(&input.try_recv().unwrap().raw).unwrap();
+    assert_eq!(
+        sent["action"]["selection"],
+        json!({
+            "kind":"track","track":{"id":"B/音"},"orderedTrackIds":["A","B/音","C"]
+        })
+    );
+
+    // An independent account socket does not inherit the capability.
+    let (other, other_signals, mut other_input) = fixture();
+    let legacy = Connection::begin(initial(OLD, None), DEVICE, &other_signals).unwrap();
+    other
+        .command(legacy.generation, basis(), history_play())
+        .unwrap();
+    let selection = json!({"kind":"track","track":{"id":"B/音"}});
+    let sent: Value = serde_json::from_str(&other_input.try_recv().unwrap().raw).unwrap();
+    assert_eq!(sent["action"]["selection"], selection);
+
+    // If a repair snapshot omits support before a queued frame drains, the
+    // real writer sends the same command as an ordinary single-track Play.
+    let id = socket.command(generation, basis(), history_play()).unwrap();
+    connection
+        .receive(initial(NEW, Some("other")), DEVICE, &signals)
+        .unwrap();
+    let (mut client, mut server) = peers().await;
+    let script = async {
+        let sent = read_json(&mut server).await;
+        assert_eq!(sent["id"], id);
+        assert_eq!(
+            sent["action"],
+            json!({"type":"play", "shuffle":false, "selection": selection})
+        );
+        drop(server);
+    };
+    let (ended, ()) = time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            connection.drive(
+                &mut client,
+                DEVICE,
+                &mut input,
+                &signals,
+                &socket.session,
+                0
+            ),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(ended, Err(End::Transport));
+
+    signals.retire(Link::Superseded);
+    assert_eq!(
+        socket.command(generation, basis(), history_play()),
+        Err(SocketError::NotConnected)
+    );
+    let legacy = Connection::begin(initial(OLD, None), DEVICE, &signals).unwrap();
+    socket
+        .command(legacy.generation, basis(), history_play())
+        .unwrap();
+    let sent: Value = serde_json::from_str(&input.try_recv().unwrap().raw).unwrap();
+    assert_eq!(sent["action"]["selection"], selection);
 }
 
 #[tokio::test]

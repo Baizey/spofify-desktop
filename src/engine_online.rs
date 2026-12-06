@@ -1325,6 +1325,7 @@ mod tests {
         let snap = socket::Snapshot {
             session_id: "room".into(),
             connection_id: "binding".into(),
+            ordered_track_play: false,
             revision: 1,
             owner: socket::Owner {
                 generation,
@@ -1442,6 +1443,7 @@ mod tests {
         let snap = socket::Snapshot {
             session_id: "eof-room".into(),
             connection_id: "eof-binding".into(),
+            ordered_track_play: false,
             revision: 1,
             owner: socket::Owner {
                 generation,
@@ -1524,6 +1526,7 @@ mod tests {
             let snap = socket::Snapshot {
                 session_id: format!("room-{generation}"),
                 connection_id: format!("connection-{generation}"),
+                ordered_track_play: false,
                 revision: 1,
                 owner: socket::Owner {
                     generation,
@@ -1638,6 +1641,7 @@ mod tests {
         let mut snapshot = socket::Snapshot {
             session_id: "room".into(),
             connection_id: "test-connection".into(),
+            ordered_track_play: false,
             revision: 1,
             owner: socket::Owner {
                 generation: 7,
@@ -1753,6 +1757,7 @@ mod tests {
         let snap = socket::Snapshot {
             session_id: "room".into(),
             connection_id: "test-connection".into(),
+            ordered_track_play: false,
             revision: 7,
             owner: socket::Owner {
                 device_id: Some("producer".into()),

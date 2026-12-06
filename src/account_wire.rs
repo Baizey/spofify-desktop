@@ -25,7 +25,9 @@ fn id(s: &str) -> bool {
     text(s, 128)
 }
 
-fn catalog_id(s: &str) -> bool {
+pub(crate) const MAX_ORDERED_TRACK_IDS: usize = 100;
+
+pub(crate) fn catalog_id(s: &str) -> bool {
     // Library IDs are opaque; their rules differ from socket/device IDs.
     !s.is_empty() && s.len() <= 512 && !s.contains('\0')
 }
@@ -220,6 +222,13 @@ pub(crate) enum Selection {
             skip_serializing_if = "Option::is_none"
         )]
         context: Option<Context>,
+        #[serde(
+            rename = "orderedTrackIds",
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        ordered_track_ids: Option<Vec<String>>,
     },
     Collection {
         context: Context,
@@ -227,9 +236,26 @@ pub(crate) enum Selection {
 }
 
 impl Selection {
-    fn valid(&self) -> bool {
+    fn valid(&self, play: bool) -> bool {
         match self {
-            Self::Track { track, context } => {
+            Self::Track {
+                track,
+                context,
+                ordered_track_ids,
+            } => {
+                if let Some(ids) = ordered_track_ids {
+                    return play
+                        && context.is_none()
+                        && track.entry_id.is_none()
+                        && track.target_id.is_none()
+                        && track.occurrence_id.is_none()
+                        && (1..=MAX_ORDERED_TRACK_IDS).contains(&ids.len())
+                        && ids.iter().any(|id| id == &track.id)
+                        && {
+                            let mut seen = HashSet::new();
+                            ids.iter().all(|id| catalog_id(id) && seen.insert(id))
+                        };
+                }
                 catalog_id(&track.id)
                     && context.as_ref().is_none_or(Context::valid)
                     && valid_provenance(
@@ -307,9 +333,36 @@ pub(crate) enum Action {
 }
 
 impl Action {
+    /// A History order is request-only; legacy peers see the ordinary Play echo.
+    pub(crate) fn omit_ordered_track_ids(&mut self) {
+        if let Self::Play {
+            selection: Selection::Track {
+                ordered_track_ids, ..
+            },
+            ..
+        } = self
+        {
+            *ordered_track_ids = None;
+        }
+    }
+
+    pub(super) fn has_ordered_track_ids(&self) -> bool {
+        matches!(
+            self,
+            Self::Play {
+                selection: Selection::Track {
+                    ordered_track_ids: Some(_),
+                    ..
+                },
+                ..
+            }
+        )
+    }
+
     fn valid(&self) -> bool {
         match self {
-            Self::Play { selection, .. } | Self::Add { selection, .. } => selection.valid(),
+            Self::Play { selection, .. } => selection.valid(true),
+            Self::Add { selection, .. } => selection.valid(false),
             Self::Remove { key } | Self::Jump { key } => published_key(*key),
             Self::Move { key, after } => {
                 published_key(*key) && (*after == 0 || published_key(*after))
@@ -704,6 +757,8 @@ pub(crate) struct Ownership {
 pub(crate) struct Snapshot {
     pub(crate) session_id: String,
     pub(crate) connection_id: String,
+    #[serde(default)]
+    pub(crate) ordered_track_play: bool,
     pub(crate) revision: u64,
     pub(crate) owner: Owner,
     pub(crate) devices: Vec<Device>,

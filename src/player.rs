@@ -126,12 +126,24 @@ pub enum Selection {
         track: TrackRef,
         #[serde(skip_serializing_if = "Option::is_none")]
         context: Option<Context>,
+        #[serde(rename = "orderedTrackIds", skip_serializing_if = "Option::is_none")]
+        ordered_track_ids: Option<Vec<String>>,
     },
     Collection {
         context: Context,
     },
 }
 impl Selection {
+    pub(crate) fn with_ordered_track_ids(mut self, ids: Vec<String>) -> Self {
+        if let Self::Track {
+            ordered_track_ids, ..
+        } = &mut self
+        {
+            *ordered_track_ids = Some(ids);
+        }
+        self
+    }
+
     pub fn collection(context: Context) -> Self {
         Self::Collection { context }
     }
@@ -193,9 +205,16 @@ impl Selection {
     fn valid(&self) -> bool {
         match self {
             Self::Collection { context } => context.valid(),
-            Self::Track { track, context } => {
-                id(&track.id, 512)
-                    && context.as_ref().is_none_or(Context::valid)
+            Self::Track {
+                track,
+                context,
+                ordered_track_ids,
+            } => {
+                (if ordered_track_ids.is_some() {
+                    socket::catalog_id(&track.id)
+                } else {
+                    id(&track.id, 512)
+                }) && context.as_ref().is_none_or(Context::valid)
                     && match context.as_ref().map(|c| c.kind.as_str()) {
                         Some("derived") => {
                             track.entry_id.is_none()
@@ -218,7 +237,7 @@ impl Selection {
     }
 }
 impl Selection {
-    fn into_wire(self) -> socket::Selection {
+    fn into_wire(self, play: bool) -> socket::Selection {
         // Browse fences and signed preview tokens are HTTP-only; the account
         // resolver looks up the actual occurrence using current stored state.
         fn context(c: Context) -> socket::Context {
@@ -238,6 +257,7 @@ impl Selection {
             Self::Track {
                 track,
                 context: source,
+                ordered_track_ids,
             } => socket::Selection::Track {
                 track: socket::TrackRef {
                     id: track.id,
@@ -246,6 +266,7 @@ impl Selection {
                     occurrence_id: track.occurrence_id,
                 },
                 context: source.map(context),
+                ordered_track_ids: if play { ordered_track_ids } else { None },
             },
             Self::Collection { context: source } => socket::Selection::Collection {
                 context: context(source),
@@ -264,12 +285,12 @@ impl Action {
         use socket::{Action as C, Intent};
         Some(match self {
             Self::Play { selection, shuffle } if selection.valid() => C::Play {
-                selection: selection.into_wire(),
+                selection: selection.into_wire(true),
                 shuffle: Some(shuffle),
                 seed: None,
             },
             Self::Enqueue { selection } if selection.valid() => C::Add {
-                selection: selection.into_wire(),
+                selection: selection.into_wire(false),
                 placement: Intent::Low,
             },
             Self::Pause => C::Pause,
@@ -679,6 +700,7 @@ mod tests {
                 ..TrackRef::default()
             },
             context: Some(Context::new("playlist", "list", "Synthetic")),
+            ordered_track_ids: None,
         };
         let wire = Action::Play {
             selection,
@@ -835,6 +857,7 @@ mod tests {
                 ..TrackRef::default()
             },
             context: Some(context),
+            ordered_track_ids: None,
         };
         let wire = Action::Play {
             selection,

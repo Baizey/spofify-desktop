@@ -3361,8 +3361,19 @@ impl Browser {
                 None => page.playback.clone(),
             };
             if let Some(s) = selection {
-                let selection = s.into();
+                let mut selection = player::Selection::from(s);
                 self.playback(Command::Playback(if op == "play" {
+                    if page.ordered_track_play
+                        && let Some(index) = idx
+                    {
+                        // Both row activation and menu Play resolve against this same showing.
+                        let Some(order) = page.ordered_track_rows(index, |_| true) else {
+                            return;
+                        };
+                        selection = selection.with_ordered_track_ids(
+                            order.into_iter().map(|i| page.rows[i].id.clone()).collect(),
+                        );
+                    }
                     player::Action::Play {
                         selection,
                         shuffle: false,
@@ -4816,6 +4827,85 @@ mod tests {
             assert!(row_actions(&page, &row, true, false, false).is_empty());
             page.local_audio = false;
         }
+    }
+
+    #[tokio::test]
+    async fn history_row_play_uses_current_showing_and_queue_uses_only_clicked_track() {
+        use serde_json::json;
+        let api =
+            Arc::new(Api::new(crate::api::Origin::parse("http://127.0.0.1:1").unwrap()).unwrap());
+        let hub = crate::personal_bridge::PersonalHub::default();
+        let access = Access {
+            epoch: 7,
+            session: api.test_session(),
+            api,
+            offline: false,
+            personal: hub.access(),
+        };
+        let epoch = Arc::new(AtomicU64::new(access.epoch));
+        let (_, access_rx) = watch::channel(None);
+        let (pins, _updates) = playlist_pins::start(access_rx, epoch.clone());
+        let (engine, mut commands) = mpsc::channel(8);
+        let (results, _result_rx) = mpsc::channel(8);
+        let (art, _) = watch::channel(None);
+        let mut browser = Browser::new(
+            slint::Weak::default(),
+            epoch,
+            Arc::default(),
+            engine,
+            results,
+            art,
+            pins,
+        );
+        let mut page = pages::recent(&[]);
+        page.rows = ["A", "B/音", "C"]
+            .into_iter()
+            .map(|id| pages::Row {
+                id: id.into(),
+                kind: "track".into(),
+                playable: true,
+                playback: Some(pages::track_selection(id, None)),
+                ..pages::Row::default()
+            })
+            .collect();
+        browser.access = Some(access.clone());
+        browser.route = Route::History;
+        browser.page = Arc::new(page);
+        browser.personal_ready = true;
+        browser.generation = 12;
+        let input = |op: &str, epoch, generation| Input {
+            epoch,
+            generation,
+            intent: Intent::Row(op.into(), 1),
+            catalog_position: None,
+            title_origin: None,
+        };
+        let mut sent = || {
+            let Command::Scoped(7, command) = commands.try_recv().unwrap() else {
+                panic!("expected scoped playback")
+            };
+            let Command::Playback(action) = *command else {
+                panic!("expected playback")
+            };
+            serde_json::to_value(action.wire().unwrap()).unwrap()
+        };
+        browser.handle_input(input("play", 6, 12));
+        browser.handle_input(input("play", 7, 11));
+        browser.handle_input(input("play", 7, 12));
+        assert_eq!(
+            sent(),
+            json!({"type":"play","shuffle":false,"selection":{
+                "kind":"track","track":{"id":"B/音"},"orderedTrackIds":["A","B/音","C"]
+            }})
+        );
+        browser.handle_input(input("queue", 7, 12));
+        assert_eq!(
+            sent(),
+            json!({"type":"add","placement":"low","selection":{
+                "kind":"track","track":{"id":"B/音"}
+            }})
+        );
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]

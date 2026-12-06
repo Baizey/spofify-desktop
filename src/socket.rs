@@ -5,10 +5,10 @@ mod wire;
 
 pub(crate) use wire::{
     Action, Advance, Artist, Claim, Command, CommandBasis, CommandResult, Context, ContextKind,
-    Cursor, Device, Execute, FIRST_PREVIEW_KEY, Intent, MAX_SAFE_INTEGER, Observation,
-    ObservationStatus, ObservationUpdate, Offer, Owner, Ownership, PlaybackContext, PlayerDelta,
-    QueueEdit, QueueEditKind, ReattachBasis, Repeat, Report, ResultStatus, Selection, Settlement,
-    SettlementStatus, Snapshot, State, StateUpdate, Track, TrackRef,
+    Cursor, Device, Execute, FIRST_PREVIEW_KEY, Intent, MAX_ORDERED_TRACK_IDS, MAX_SAFE_INTEGER,
+    Observation, ObservationStatus, ObservationUpdate, Offer, Owner, Ownership, PlaybackContext,
+    PlayerDelta, QueueEdit, QueueEditKind, ReattachBasis, Repeat, Report, ResultStatus, Selection,
+    Settlement, SettlementStatus, Snapshot, State, StateUpdate, Track, TrackRef, catalog_id,
 };
 
 use std::{
@@ -149,6 +149,7 @@ struct Binding {
     transport: Generation,
     connection_id: String,
     owner_generation: Option<u64>,
+    ordered_track_play: bool,
     // Only the initial owner snapshot can authorize one reconciliation attempt.
     reconcile_basis: Option<ReattachBasis>,
     command_counter: u64,
@@ -161,6 +162,7 @@ impl Binding {
             transport,
             connection_id,
             owner_generation,
+            ordered_track_play: false,
             reconcile_basis: None,
             command_counter: 0,
             report_sequence: 0,
@@ -170,6 +172,7 @@ impl Binding {
     fn opening(transport: Generation, snapshot: &Snapshot, own: bool) -> Self {
         let owner = own.then_some(snapshot.owner.generation);
         let mut binding = Self::new(transport, snapshot.connection_id.clone(), owner);
+        binding.ordered_track_play = snapshot.ordered_track_play;
         binding.reconcile_basis = owner.map(|generation| ReattachBasis {
             session_id: snapshot.session_id.clone(),
             generation,
@@ -290,7 +293,7 @@ impl Socket {
             .filter(|b| b.transport == generation)
             .ok_or(SocketError::NotConnected)?;
         let (index, id) = b.next_command_id()?;
-        let command = Command {
+        let mut command = Command {
             id,
             issued_at_ms: unix_time_ms(),
             basis,
@@ -299,8 +302,20 @@ impl Socket {
         if !command.valid() {
             return Err(SocketError::Invalid);
         }
-        // Keep allocation and the FIFO write reservation in one critical section.
-        self.submit(generation, &command)?;
+        let scoped = if !b.ordered_track_play {
+            command.action.omit_ordered_track_ids();
+            None
+        } else if command.action.has_ordered_track_ids() {
+            let mut legacy = command.clone();
+            legacy.action.omit_ordered_track_ids();
+            Some(ScopedWrite::OrderedPlay {
+                legacy: encode(&legacy)?,
+            })
+        } else {
+            None
+        };
+        // Keep capability, allocation and FIFO admission on this same binding.
+        self.submit_fenced(generation, &command, None, None, scoped)?;
         b.command_counter = index;
         Ok(command.id)
     }
@@ -642,6 +657,7 @@ struct WriteFrame {
 enum ScopedWrite {
     Quick(QuickWrite),
     Playlist(PlaylistRead),
+    OrderedPlay { legacy: String },
 }
 
 struct PlaylistRead {
@@ -763,7 +779,10 @@ impl Signals {
                 .send_replace(Some((generation, own_generation.is_some())));
             if !first {
                 let mut binding = self.binding.lock().expect("socket binding");
-                if let Some(b) = binding.as_mut() {
+                if let Some(b) = binding.as_mut().filter(|b| b.transport == generation) {
+                    if let EventKind::Snapshot(snapshot) = &kind {
+                        b.ordered_track_play = snapshot.ordered_track_play;
+                    }
                     if b.owner_generation != own_generation {
                         b.report_sequence = 0;
                         b.reconcile_basis = None;
@@ -1476,6 +1495,7 @@ struct Connection {
     generation: Generation,
     id: String,
     owner_generation: Option<u64>,
+    ordered_track_play: bool,
     clock: Clock,
 }
 
@@ -1492,6 +1512,7 @@ impl Connection {
             generation,
             id: snapshot.connection_id.clone(),
             owner_generation: owner_generation(&snapshot.owner, device),
+            ordered_track_play: snapshot.ordered_track_play,
             clock: Clock::default(),
         };
         signals.event(generation, EventKind::Snapshot(snapshot), device, true)?;
@@ -1505,6 +1526,7 @@ impl Connection {
                     return Err(End::Protocol);
                 }
                 self.owner_generation = owner_generation(&s.owner, device);
+                self.ordered_track_play = s.ordered_track_play;
                 EventKind::Snapshot(s)
             }
             Incoming::Ownership(o) => {
@@ -1585,7 +1607,7 @@ impl Connection {
                             quick.personal.quick_cancel(&quick.ticket);
                         }
                     }
-                    Drive::Write(Some(frame)) => {
+                    Drive::Write(Some(mut frame)) => {
                         if frame.generation != self.generation || frame.mode_stamp != mode_stamp { continue; }
                         if let Some(scoped) = frame.scoped {
                             match *scoped {
@@ -1595,13 +1617,18 @@ impl Connection {
                                     } else {
                                         quick_writes.push_back((frame.raw, quick, frame.at + MAX_QUEUE_AGE));
                                     }
+                                    continue;
                                 }
                                 ScopedWrite::Playlist(read) => {
                                     let after = signals.order_gate.lock().expect("socket order admission gate").personal;
                                     send_playlist_read(ws, frame.raw, read, self.generation, frame.at, session, mode_stamp, after).await?;
+                                    continue;
+                                }
+                                ScopedWrite::OrderedPlay { legacy } => {
+                                    // A snapshot can remove support while the write waits in the FIFO.
+                                    if !self.ordered_track_play { frame.raw = legacy; }
                                 }
                             }
-                            continue;
                         }
                         if frame.owner_generation.is_some() && frame.owner_generation != self.owner_generation { continue; }
                         if frame.at.elapsed() > MAX_QUEUE_AGE { return Err(End::Backpressure); }
