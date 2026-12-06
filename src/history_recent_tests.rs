@@ -31,18 +31,34 @@ fn exact_event_precedes_nanos_sort_and_track_identity_dedup() {
         entry("overlap", "song-a", None, 10),
         entry("prior", "song-b", None, 8),
     ];
-    let live = [
-        entry("overlap", "song-a", Some("online"), 12),
-        entry("overlap", "song-c", Some("offline"), 11),
-        entry("old", "song-a", None, 7),
-    ];
     let local = [
-        entry("overlap", "song-a", None, 99),
+        entry("overlap", "song-a", Some("online"), 99),
+        entry("overlap", "song-c", Some("offline"), 11),
         entry("new", "song-b", Some("offline"), 13),
     ];
-    let result = rows(Some(&feed), &live, &local);
-    assert_eq!(result, [local[1].clone(), live[0].clone(), live[1].clone()]);
-    assert_eq!(rows(None, &live, &[]), [live[0].clone(), live[1].clone()]);
+    let result = rows(Some(&feed), &[], &local);
+    assert_eq!(
+        result,
+        [local[2].clone(), local[1].clone(), feed[0].clone()]
+    );
+}
+
+#[test]
+fn full_recent_owns_remote_rows_even_when_empty() {
+    let feed = [
+        entry("a", "song-a", None, 11),
+        entry("b", "song-b", None, 10),
+    ];
+    let legacy = [
+        entry("old", "old-track", None, 99),
+        entry("b", "song-b", None, 98), // Stale data for an event in both sources.
+        entry("repeat", "old-track", None, 97),
+    ];
+    let local = [entry("local", "local-track", Some("offline"), 9)];
+    assert_eq!(rows(None, &legacy, &[]), legacy[..2]);
+    assert!(rows(Some(&[]), &legacy, &[]).is_empty());
+    assert_eq!(rows(Some(&[]), &legacy, &local), local);
+    assert_eq!(rows(Some(&feed), &legacy, &[]), feed);
 }
 
 #[test]
@@ -50,13 +66,13 @@ fn history_is_capped_only_after_combining_and_deduping_identities() {
     let feed: Vec<_> = (0..100)
         .map(|i| entry(&format!("event-{i}"), &format!("track-{i}"), None, 900 - i))
         .collect();
-    let mut live: Vec<_> = (0..39)
-        .map(|i| entry(&format!("repeat-{i}"), "track-0", None, 950 - i))
+    let mut local: Vec<_> = (0..39)
+        .map(|i| entry(&format!("repeat-{i}"), "track-0", Some("offline"), 950 - i))
         .collect();
-    live.insert(0, entry("extra", "extra-track", None, 999));
-    let result = rows(Some(&feed), &live, &[]);
+    local.insert(0, entry("extra", "extra-track", Some("offline"), 999));
+    let result = rows(Some(&feed), &[], &local);
     assert_eq!(result.len(), 100);
-    assert_eq!(result[..2], live[..2]);
+    assert_eq!(result[..2], local[..2]);
     assert_eq!(result[2..], feed[1..99]);
 }
 

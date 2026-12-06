@@ -1893,10 +1893,11 @@ mod tests {
                 let good = good.clone();
                 async move {
                     match request {
-                        1 | 7 => Err(Api::response_error(404, false)),
-                        2 => Ok(good),
-                        3..=5 => Err(Api::response_error(503, false)),
-                        6 => {
+                        1 | 8 => Err(Api::response_error(404, false)),
+                        2 => Ok(Vec::new()),
+                        3 => Ok(good),
+                        4..=6 => Err(Api::response_error(503, false)),
+                        7 => {
                             release.notified().await;
                             Ok(good)
                         }
@@ -1947,11 +1948,24 @@ mod tests {
         reader.update_with(Some(&access), fetch.clone());
         wait_for(1).await;
         assert_eq!(view().rows.len(), 1);
+        let before = access.personal.read(|status, _| status);
+        snapshot();
+        wait_for(2).await;
+        assert!(view().rows.is_empty());
+        access
+            .personal
+            .read(|_, replica| assert_eq!(replica.snapshot().unwrap().recent.len(), 2));
+        assert_eq!(
+            access
+                .personal
+                .observed(before, &crate::personal_bridge::Effect::ClearHistory),
+            None
+        );
         // Coalesce several accepted snapshots into one fresh read.
         for _ in 0..5 {
             snapshot();
         }
-        wait_for(2).await;
+        wait_for(3).await;
         tokio::time::timeout(Duration::from_secs(2), async {
             while view().rows.len() != 2 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1990,14 +2004,14 @@ mod tests {
         other_hub.bind_cache(Some(&other), &epoch);
         assert!(other.personal.cached_page(1, &Route::History).is_none());
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
         snapshot();
-        wait_for(5).await;
+        wait_for(6).await;
         assert_eq!(view(), good_page);
         // Do not infer either clear or mutation confirmation from absence.
         // A known clear arrives as an accepted legacy remove-all delta here.
         snapshot();
-        wait_for(6).await;
+        wait_for(7).await;
         hub.receive(
             1,
             1,
@@ -2009,14 +2023,14 @@ mod tests {
         .unwrap();
         assert!(view().rows.is_empty());
         release.notify_one();
-        wait_for(7).await;
+        wait_for(8).await;
         assert!(view().rows.is_empty());
         access.session.set_offline(true);
         let mut offline = access.clone();
         offline.offline = true;
         reader.update_with(Some(&offline), fetch);
         tokio::time::sleep(Duration::from_millis(350)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 7);
+        assert_eq!(calls.load(Ordering::SeqCst), 8);
         hub.flush_cache().await;
     }
 

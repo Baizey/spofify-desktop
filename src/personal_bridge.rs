@@ -1188,6 +1188,7 @@ impl PersonalHub {
             event.track = track;
         }
         if state.cache.record(event) {
+            state.history_revision = state.history_revision.wrapping_add(1);
             state
                 .cache_binding
                 .as_ref()

@@ -76,21 +76,17 @@ fn event_key(item: &HistoryEntry) -> (&str, &str) {
 
 pub(crate) fn rows(
     complete: Option<&[HistoryEntry]>,
-    live: &[HistoryEntry],
+    legacy: &[HistoryEntry],
     local: &[HistoryEntry],
 ) -> Vec<HistoryEntry> {
-    let authoritative: std::collections::HashMap<_, _> =
-        live.iter().map(|item| (event_key(item), item)).collect();
+    // Only one remote dataset is authoritative for display. In particular,
+    // an empty complete result must not refill from a stale socket tail.
+    let remote = complete.unwrap_or(legacy);
     let mut events = HashSet::new();
-    // Preserve the feed's ordering for equal timestamps, but prefer the
-    // accepted account row for the exact event before comparing timestamps.
-    let mut entries: Vec<_> = complete
-        .unwrap_or_default()
+    let mut entries: Vec<_> = remote
         .iter()
-        .chain(live)
         .chain(local)
         .filter(|item| events.insert(event_key(item)))
-        .map(|item| authoritative.get(&event_key(item)).copied().unwrap_or(item))
         .collect();
     entries.sort_by_cached_key(|item| std::cmp::Reverse(timestamp(item)));
     let mut tracks = HashSet::new();
