@@ -293,10 +293,14 @@ def exercise(window, wire, output):
     window.click_element(button(window, credit, now))
     filtered(window, wire, NAME, 2)
 
-    # Virtually scrolled results with the same exact text but a different kind
-    # must remap scroll, even when both result sets can retain a deep offset.
+    # Prime filtered Search so no empty loading page can accidentally clamp
+    # a leaked offset. Both result sets can retain a deep scroll position.
     query(window, LONG_NAME)
+    window.click_element(button(window, "Search artists: " + LONG_NAME, catalog()))
+    filtered(window, wire, LONG_NAME, 20)
+    back()
     button(window, "Open album for Long-credit recording 00", catalog())
+    requests = len(wire.searches)
     window.scroll_catalog(-610, within=catalog())
     pane = catalog()
     top, bottom = bounds(pane)[1::2]
@@ -308,6 +312,7 @@ def exercise(window, wire, output):
     check(target, "same-text source did not expose a visible long credit")
     window.click_element(target)
     filtered(window, wire, LONG_NAME, 20)
+    check(len(wire.searches) == requests, "expected the same-text filtered page to come from cache")
     first_artist = button(window, "Open Long-credit artist 00", catalog())
     check(bounds(catalog())[1] < bounds(first_artist)[1] < bounds(catalog())[1] + 230,
           "the artist-only filter inherited the same-text query's scroll offset")
