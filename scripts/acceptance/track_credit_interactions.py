@@ -39,6 +39,10 @@ SOCKET_CREDITS = [credit if credit["id"] else {"name": credit["name"]} for credi
 ALBUM = dict(base.ALBUM, artists=CREDITS)
 TRACK = dict(base.TRACK, artists=CREDITS)
 SUMMARY = dict(base.SUMMARY, trackCount=1, availableCount=1)
+LONG_NAME = "É" * 140 + " Ensemble"  # Over 256 UTF-8 bytes but a valid Search query.
+LONG_TRACKS = [dict(TRACK, id=f"long-credit-{i}", name=f"Long-credit recording {i:02}",
+                    artists=[dict(id="", name=LONG_NAME)]) for i in range(20)]
+LONG_ARTISTS = [base.catalog_item("artist", f"long-artist-{i}", f"Long-credit artist {i:02}") for i in range(20)]
 MINT, GREY = (102, 227, 180), (180, 189, 203)
 
 
@@ -100,6 +104,8 @@ class Wire:
                                 rows = [TRACK]
                             elif name in (NAME, LITERAL) and args.get("kind") == ["artist"]:
                                 rows = [a for a in ARTISTS if a["name"] == name]
+                            elif name == LONG_NAME:
+                                rows = LONG_ARTISTS if args.get("kind") == ["artist"] else LONG_TRACKS
                             else:
                                 return self.error(400)
                             return self.reply(dict(items=rows, resultCount=len(rows), expiresAt="2099-01-01T00:00:00Z"))
@@ -286,6 +292,26 @@ def exercise(window, wire, output):
     capture("07-now-playing-compact")
     window.click_element(button(window, credit, now))
     filtered(window, wire, NAME, 2)
+
+    # Virtually scrolled results with the same exact text but a different kind
+    # must remap scroll, even when both result sets can retain a deep offset.
+    query(window, LONG_NAME)
+    button(window, "Open album for Long-credit recording 00", catalog())
+    window.scroll_catalog(-610, within=catalog())
+    pane = catalog()
+    top, bottom = bounds(pane)[1::2]
+    elements = window.subtree(pane, max_elements=1000)
+    check(not any(n.get("accessibleLabel") == "Open album for Long-credit recording 00"
+                  and bounds(n)[3] > top for n in elements), "same-text test did not scroll the source")
+    target = next((n for n in elements if n.get("accessibleLabel") == "Search artists: " + LONG_NAME
+                   and top + 25 < bounds(n)[1] < bottom - 25), None)
+    check(target, "same-text source did not expose a visible long credit")
+    window.click_element(target)
+    filtered(window, wire, LONG_NAME, 20)
+    first_artist = button(window, "Open Long-credit artist 00", catalog())
+    check(bounds(catalog())[1] < bounds(first_artist)[1] < bounds(catalog())[1] + 230,
+          "the artist-only filter inherited the same-text query's scroll offset")
+    capture("08-same-query-artist-filter-at-top")
     check(not wire.commands, f"metadata sent a playback or mutation command: {wire.commands}")
     # The paused snapshot can cause a background read of the current track;
     # the fixture serves a 404 and never exposes audio.

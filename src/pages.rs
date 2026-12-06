@@ -1184,18 +1184,23 @@ fn opaque(value: &str, max: usize) -> bool {
 // Use plain, byte-bounded labels. Strip terminal controls and direction
 // overrides/isolate markers without changing the opaque identifiers we send.
 pub(crate) fn ui_text(input: &str) -> String {
-    const TEXT_BYTES: usize = 256;
+    sanitized_label(input, 256, usize::MAX)
+}
+
+fn sanitized_label(input: &str, max_bytes: usize, max_chars: usize) -> String {
     let mut text = String::new();
+    let mut chars = 0;
     for ch in input.trim().chars() {
         if ch.is_control()
             || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         {
             continue;
         }
-        if text.len() + ch.len_utf8() > TEXT_BYTES {
+        if chars == max_chars || text.len() + ch.len_utf8() > max_bytes {
             break;
         }
         text.push(ch);
+        chars += 1;
     }
     text.truncate(text.trim_end().len());
     text
@@ -1203,11 +1208,7 @@ pub(crate) fn ui_text(input: &str) -> String {
 
 /// Use the same display text for artist credit search, within Search's bounds.
 pub(crate) fn artist_label(input: &str) -> String {
-    let label = ui_text(input);
-    if let Some((end, _)) = label.char_indices().nth(200) {
-        return label[..end].trim_end().into();
-    }
-    label
+    sanitized_label(input, 1000, 200)
 }
 
 /// Older saved audio has a flattened artist label with no original credit
@@ -1377,6 +1378,12 @@ mod tests {
         assert_eq!(credit_route("artist-search", ""), None);
         assert_eq!(credit_route("artist-search", "bad\u{202e}query"), None);
         assert_eq!(artist_label(&"A".repeat(220)), "A".repeat(200));
+        let multibyte = "音".repeat(190);
+        assert_eq!(artist_label(&multibyte), multibyte);
+        assert_eq!(
+            credit_route("artist-search", &multibyte),
+            Some(Route::ArtistSearch(multibyte))
+        );
         assert_eq!(legacy_artist_label("Unknown artist"), "");
     }
 
