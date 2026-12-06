@@ -1,13 +1,13 @@
 use crate::{
     desk::Access,
-    history_calendar::{Calendar, Kind, Leaf, TOP_PATH, Zone},
+    history_calendar::{Calendar, Kind, Leaf, Zone},
     pages::Route,
     personal_bridge::PersonalHub,
 };
 use serde_json::json;
 
 #[tokio::test]
-async fn top_v2_builds_only_exact_authenticated_no_store_queries() {
+async fn top_v1_builds_only_exact_authenticated_no_store_queries() {
     let api = Origin::parse("http://127.0.0.1:12345").and_then(Api::new).unwrap();
     let session = api.test_session();
     for (period, kind, zone, encoded) in [
@@ -19,7 +19,7 @@ async fn top_v2_builds_only_exact_authenticated_no_store_queries() {
         let zone = Zone::parse(zone).unwrap();
         let request = api.history_top_request(&session, period, kind, &zone).unwrap().build().unwrap();
         assert_eq!(request.method(), reqwest::Method::GET);
-        assert_eq!(request.url().path(), TOP_PATH);
+        assert_eq!(request.url().path(), "/api/me/history/v1/top");
         assert_eq!(request.url().query().unwrap(), format!("period={period}&kind={}&timeZone={encoded}", kind.as_str()));
         assert_eq!(request.headers()[header::COOKIE], "spofify_session=synthetic");
         assert_eq!(request.headers()[header::CACHE_CONTROL], "no-cache, no-store");
@@ -46,7 +46,7 @@ async fn synthetic_history_calendar_reader() {
     assert_eq!(std::env::var("SPOFIFY_HISTORY_CALENDAR_SYNTHETIC").unwrap(), "1");
     assert_eq!(std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap()), std::env::current_dir().unwrap().join("data"));
     let wire = Wire::with_responder(Vec::new(), |request, _| {
-        assert_eq!(request.first_line, "GET /api/me/history/v2/top?period=all&kind=tracks&timeZone=%2B05%3A45 HTTP/1.1");
+        assert_eq!(request.first_line, "GET /api/me/history/v1/top?period=all&kind=tracks&timeZone=%2B05%3A45 HTTP/1.1");
         assert_eq!(request.header("cookie"), Some("spofify_session=synthetic"));
         assert_eq!(request.header("cache-control"), Some("no-cache, no-store"));
         assert!(request.body.is_empty());

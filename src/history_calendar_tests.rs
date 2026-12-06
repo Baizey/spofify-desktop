@@ -273,7 +273,7 @@ async fn real_go_history_calendar() {
     let primary = login(&api, &ready.account).await;
     let other = login(&api, &ready.other_account).await;
     let fixture = ready.history_device_top;
-    assert_eq!(fixture.top_path, TOP_PATH);
+    assert_eq!(fixture.top_path, "/api/me/history/v1/top");
     assert_eq!(
         [
             fixture.month.total_plays,

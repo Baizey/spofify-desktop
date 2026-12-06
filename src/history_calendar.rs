@@ -21,7 +21,7 @@ use crate::{
 #[path = "history_calendar_tests.rs"]
 mod tests;
 
-pub(crate) const TOP_PATH: &str = "/api/me/history/v2/top";
+pub(crate) const TOP_PATH: &str = "/api/me/history/v1/top";
 const RETRIES: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
 const CACHE_BUCKETS: usize = 8;
 
