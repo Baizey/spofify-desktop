@@ -28,6 +28,8 @@ def main():
             if "parity" not in ready:
                 raise Failure("Go readiness descriptor does not contain parity targets")
             env["SPOFIFY_PLAYLIST_PARITY_FIXTURE"] = json.dumps(ready)
+            # This opt-in debug test runs the browse controller and socket fixture in one future.
+            env.setdefault("RUST_MIN_STACK", str(8 * 1024 * 1024))
             result = subprocess.run([str(desktop), "--ignored", "--exact", "--color", "never",
                                      "playlist_parity_tests::real_go_playlist_parity"],
                                     cwd=root, env=env, timeout=100,

@@ -9,7 +9,7 @@ use crate::{
     pages::{self, Page, Route, RowKey},
     personal::PersonalCommand,
     personal_bridge::{Effect, Link, Mutation, PersonalAccess, Status},
-    player, playlist_browser, playlist_pins, quick_add,
+    player, playlist_browser, playlist_pin_store, playlist_pins, quick_add,
     replica::{Replica, Trail},
     saved,
 };
@@ -518,6 +518,7 @@ impl Desk {
 enum Update {
     Read(Result<Page, ApiError>, bool), // true when the task will retry
     ReadGap,
+    OnlinePin(u64, playlist_pin_store::Target),
     CatalogAppend(u64, Option<Result<pages::CatalogBatch, ApiError>>),
     LocalRead(u64, Result<Page, ApiError>),
     Availability(u64, Result<Page, ApiError>),
@@ -594,6 +595,9 @@ struct Browser {
     engine: mpsc::Sender<Command>,
     access: Option<Access>,
     route: Route,
+    // The logical Saved destination survives Back and connectivity changes;
+    // online it is displayed through the canonical personal playlist route.
+    saved_origin: Option<Route>,
     page_keys: RandomState,
     trail: Trail,
     cache: Replica,
@@ -662,6 +666,7 @@ enum Navigation {
     Follow(Route),
     AddSongs,
     Untracked(Route), // Refresh or land after a mutation without adding a Back entry.
+    OnlinePin { saved: Route, playlist: Route },
     Back,
 }
 
@@ -715,7 +720,7 @@ impl Navigation {
                 trail.visit_from_title(current, &next);
                 Some(next)
             }
-            Self::Untracked(next) => Some(next),
+            Self::Untracked(next) | Self::OnlinePin { playlist: next, .. } => Some(next),
             Self::Back => trail.pop(),
         }
     }
@@ -1235,6 +1240,63 @@ fn recoverable(e: &ApiError) -> bool {
                     || e.message.contains("temporarily")))
 }
 impl Browser {
+    fn new(
+        ui: slint::Weak<AppWindow>,
+        epoch: Arc<AtomicU64>,
+        shown: Arc<AtomicU64>,
+        engine: mpsc::Sender<Command>,
+        results: mpsc::Sender<Delivery>,
+        art: watch::Sender<Option<crate::artwork::Request>>,
+        pins: playlist_pins::Controller,
+    ) -> Self {
+        Self {
+            ui,
+            epoch,
+            shown,
+            engine,
+            results,
+            art,
+            pins,
+            access: None,
+            route: INITIAL_ROUTE,
+            saved_origin: None,
+            page_keys: RandomState::new(),
+            trail: Trail::default(),
+            cache: Replica::default(),
+            page: Arc::default(),
+            catalog_visits: HashMap::new(),
+            catalog_position: None,
+            catalog_restore: None,
+            title_visits: HashMap::new(),
+            title_restore: None,
+            add_songs_visits: HashSet::new(),
+            add_songs_restore: false,
+            add_songs_open: false,
+            continuation: CatalogContinuation::default(),
+            generation: 0,
+            serial: 0,
+            busy: false,
+            silent_read: false,
+            personal_ready: false,
+            personal_due: None,
+            personal_view: None,
+            playlist_order: None,
+            playlist_order_model_generation: None,
+            playlist_order_serial: 0,
+            unconfirmed_orders: HashMap::new(),
+            pending: None,
+            edit_basis: None,
+            row_editor: None,
+            writing: false,
+            message: String::new(),
+            error: false,
+            task: None,
+            pin_view: playlist_pins::View::default(),
+            saved_reload_due: false,
+            unpinning: false,
+        }
+    }
+
     fn cancel(&mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
@@ -1948,6 +2010,7 @@ impl Browser {
         self.trail = Trail::default();
         self.page_keys = RandomState::new();
         self.route = INITIAL_ROUTE;
+        self.saved_origin = None;
         self.page = Arc::default();
         self.message.clear();
         self.error = false;
@@ -2448,6 +2511,7 @@ impl Browser {
         let back = matches!(navigation, Navigation::Back);
         let follow = matches!(navigation, Navigation::Follow(_));
         let add_songs = matches!(navigation, Navigation::AddSongs);
+        let online_pin_redirect = matches!(navigation, Navigation::OnlinePin { .. });
         let previous_top = self.trail.top_id();
         let search_title = self.route.is_search()
             && matches!(&navigation, Navigation::Follow(Route::Album(id))
@@ -2455,8 +2519,19 @@ impl Browser {
                 position.part == "album" && position.credit == *id
                     && matches!(position.row_key, Some(RowKey::Track(_)))
             }));
-        let Some(next) = navigation.resolve(
-            &self.route,
+        let logical = self.saved_origin.as_ref().unwrap_or(&self.route);
+        let (navigation, origin) = match navigation {
+            Navigation::Untracked(ref next) if next == &self.route => {
+                (Navigation::Untracked(logical.clone()), None)
+            }
+            Navigation::OnlinePin { ref saved, .. } => {
+                let saved = saved.clone();
+                (navigation, Some(saved))
+            }
+            other => (other, None),
+        };
+        let Some(mut next) = navigation.resolve(
+            logical,
             &mut self.trail,
             self.task.is_some(),
             self.error,
@@ -2464,8 +2539,18 @@ impl Browser {
         ) else {
             return;
         };
+        let origin = origin.or_else(|| {
+            self.saved_origin
+                .as_ref()
+                .filter(|saved| **saved == next && self.access.as_ref().is_some_and(|a| !a.local()))
+                .cloned()
+        });
+        if origin.as_ref() == Some(&next) {
+            next = self.route.clone();
+        }
+        let changed = next != self.route || origin != self.saved_origin;
+        self.saved_origin = origin;
         self.row_editor = None;
-        let changed = next != self.route;
         if changed {
             // A new query is a new source scope even if the destination stays selected.
             self.abort_search_bulk();
@@ -2515,7 +2600,9 @@ impl Browser {
             self.title_restore = previous_top.and_then(|id| self.title_visits.remove(&id));
             self.add_songs_restore =
                 previous_top.is_some_and(|id| self.add_songs_visits.remove(&id));
-        } else if changed {
+        } else if changed && !online_pin_redirect {
+            // Resolving a Saved pin is part of the same navigation. A Back
+            // restore belongs to the canonical rows, not the Saved shell.
             self.title_restore = None;
             self.add_songs_restore = false;
         }
@@ -2604,6 +2691,12 @@ impl Browser {
             return;
         }
         let cached = self.cache.get(&next);
+        if let Some((page, _)) = &cached
+            && let Some(navigation) = self.online_pin(&next, page.saved_pin.as_ref())
+        {
+            self.visit(navigation);
+            return;
+        }
         let have = cached.is_some();
         let fresh = cached.as_ref().is_some_and(|(_, f)| *f);
         let prior_page =
@@ -2660,7 +2753,22 @@ impl Browser {
                 }
                 let result = match &next {
                     Route::Offline => downloads_page(&a).await,
-                    Route::SavedCollection(id) => playlist_browser::detail(&a, id).await,
+                    Route::SavedCollection(id) => {
+                        let mode = *a.session.network_changes().borrow();
+                        match playlist_browser::online_target(&a, id).await {
+                            Ok(Some(target)) => {
+                                let _ = tx
+                                    .send(Delivery {
+                                        serial,
+                                        result: Update::OnlinePin(mode, target),
+                                    })
+                                    .await;
+                                return;
+                            }
+                            Ok(None) => crate::collections::detail(&a, id).await,
+                            Err(error) => Err(error),
+                        }
+                    }
                     _ => pages::load(&a, &next).await,
                 }
                 .map(|page| {
@@ -2692,6 +2800,25 @@ impl Browser {
             }
         }));
     }
+    fn online_pin(
+        &self,
+        route: &Route,
+        target: Option<&playlist_pin_store::Target>,
+    ) -> Option<Navigation> {
+        if !matches!(route, Route::SavedCollection(_))
+            || !self
+                .access
+                .as_ref()
+                .is_some_and(|a| a.usable() && !a.local())
+        {
+            return None;
+        }
+        Some(Navigation::OnlinePin {
+            saved: route.clone(),
+            playlist: Route::Playlist(target?.id.clone()),
+        })
+    }
+
     fn visit_local(&mut self, access: Access, next: Route) {
         let serial = self.serial;
         let mode = *access.session.network_changes().borrow();
@@ -3182,7 +3309,7 @@ impl Browser {
             return;
         }
         if matches!(op.as_str(), "play" | "queue") && !local_action {
-            if offline {
+            if offline || page.saved_pin.is_some() {
                 return;
             }
             let selection = match row {
@@ -3514,6 +3641,16 @@ impl Browser {
             Update::CatalogAppend(..)
             | Update::Availability(..)
             | Update::VerifyUnavailable(..) => unreachable!("handled above"),
+            Update::OnlinePin(mode, target) => {
+                if self
+                    .access
+                    .as_ref()
+                    .is_some_and(|a| *a.session.network_changes().borrow() == mode)
+                    && let Some(navigation) = self.online_pin(&self.route, Some(&target))
+                {
+                    self.visit(navigation);
+                }
+            }
             Update::Read(Ok(page), _) => {
                 let changed = *self.page != page;
                 self.page = Arc::new(page);
@@ -3612,10 +3749,15 @@ impl Browser {
                     });
                 }
                 let landed_offline = self.access.as_ref().is_some_and(|a| a.offline);
-                if unpinning && saved_route(&self.route) && result.is_ok() {
+                if unpinning
+                    && (saved_route(&self.route) || self.saved_origin.is_some())
+                    && result.is_ok()
+                {
                     self.cache.saved_changed();
                     self.saved_reload_due = false;
-                    if matches!(self.route, Route::SavedCollection(_)) {
+                    if matches!(self.route, Route::SavedCollection(_))
+                        || self.saved_origin.is_some()
+                    {
                         self.trail.landed(&Route::Offline);
                     }
                     self.visit(Navigation::Untracked(Route::Offline));
@@ -5048,6 +5190,152 @@ fn clear_form(ui: &AppWindow) {
     ui.set_form_error("".into());
     ui.set_form_busy(false);
 }
+#[cfg(test)]
+pub(crate) mod playback_fixture {
+    use super::*;
+
+    pub(crate) struct DeskHarness {
+        browser: Browser,
+        updates: mpsc::Receiver<Delivery>,
+        commands: mpsc::Receiver<Command>,
+    }
+
+    impl DeskHarness {
+        pub(crate) async fn on_downloads(access: Access, pins: playlist_pins::Controller) -> Self {
+            let epoch = Arc::new(access.epoch.into());
+            let (engine, commands) = mpsc::channel(16);
+            let (results, updates) = mpsc::channel(8);
+            let (art, _) = watch::channel(None);
+            let mut browser = Browser::new(
+                slint::Weak::default(),
+                epoch,
+                Arc::default(),
+                engine,
+                results,
+                art,
+                pins,
+            );
+            browser.page = Arc::new(downloads_page(&access).await.unwrap());
+            browser.access = Some(access);
+            browser.route = Route::Offline;
+            Self {
+                browser,
+                updates,
+                commands,
+            }
+        }
+
+        pub(crate) async fn open(&mut self, key: &str) {
+            let index = self
+                .page()
+                .rows
+                .iter()
+                .position(|row| row.id == key)
+                .unwrap();
+            self.act("open", Some(index)).await;
+        }
+
+        pub(crate) async fn act(&mut self, op: &str, index: Option<usize>) {
+            self.browser.input(Input {
+                epoch: self.browser.access.as_ref().unwrap().epoch,
+                generation: self.browser.generation,
+                intent: index.map_or_else(
+                    || Intent::Page(op.into(), String::new()),
+                    |index| Intent::Row(op.into(), index),
+                ),
+                catalog_position: None,
+                title_origin: None,
+            });
+            self.finish_read().await;
+        }
+
+        pub(crate) async fn back(&mut self) {
+            self.browser.visit(Navigation::Back);
+            self.finish_read().await;
+        }
+
+        /// Exercise a Back handoff while the canonical playlist is still
+        /// waiting for its rows, so rendering cannot consume the return yet.
+        pub(crate) async fn check_pin_back_restore(&mut self, row: Option<&pages::Row>) {
+            let playlist = self.browser.route.clone();
+            let title = row.map(|row| TitleOrigin {
+                source: TitleSource::Playlist,
+                key: playlist_occurrence_key(row, &playlist).into_owned(),
+                album: track_album(row).0.into(),
+            });
+            if let Some(title) = &title {
+                assert!(!title.album.is_empty());
+                let album = Route::Album(title.album.clone());
+                self.browser.cache.put(album.clone(), Arc::default());
+                self.browser.visit_from(
+                    Navigation::Follow(album),
+                    Some(TitleOrigin {
+                        source: TitleSource::Playlist,
+                        key: title.key.clone(),
+                        album: title.album.clone(),
+                    }),
+                );
+                assert!(matches!(self.browser.route, Route::Album(_)));
+            } else {
+                self.browser.visit(Navigation::AddSongs);
+                assert!(self.browser.route.is_search());
+            }
+            // An admitted playlist summary is enough to hand the Add Songs
+            // restore to Slint. Delay that summary to inspect the pending
+            // return rather than mistaking a delivered event for a lost one.
+            let prior_personal = title.is_none().then(|| {
+                let access = self.browser.access.as_mut().unwrap();
+                let waiting = crate::personal_bridge::PersonalHub::default();
+                waiting.begin(access.epoch, 1);
+                std::mem::replace(&mut access.personal, waiting.access())
+            });
+            self.back().await;
+            assert_eq!(self.browser.route, playlist);
+            assert!(self.browser.busy);
+            assert_eq!(self.browser.add_songs_restore, title.is_none());
+            assert_eq!(self.browser.title_restore, title);
+            if let Some(personal) = prior_personal {
+                self.browser.access.as_mut().unwrap().personal = personal;
+            }
+        }
+
+        pub(crate) fn cache_saved_detail(&mut self, route: Route, page: Page) {
+            self.browser.cache.put(
+                route.clone(),
+                Arc::new(project_local_page(&route, page, &[], None, None)),
+            );
+        }
+
+        pub(crate) async fn change_access(&mut self, access: Access) {
+            self.browser.access_changed(Some(access));
+            self.finish_read().await;
+        }
+
+        async fn finish_read(&mut self) {
+            while self.browser.task.is_some() {
+                let update = tokio::time::timeout(Duration::from_secs(8), self.updates.recv())
+                    .await
+                    .expect("browse task timed out")
+                    .unwrap();
+                self.browser.result(update);
+            }
+        }
+
+        pub(crate) fn personal_changed(&mut self) {
+            self.browser.personal_changed(false);
+        }
+        pub(crate) fn route(&self) -> &Route {
+            &self.browser.route
+        }
+        pub(crate) fn page(&self) -> &Page {
+            &self.browser.page
+        }
+        pub(crate) fn command(&mut self) -> Option<Command> {
+            self.commands.try_recv().ok()
+        }
+    }
+}
+
 pub fn start(
     ui: &AppWindow,
     epoch: Arc<AtomicU64>,
@@ -5075,7 +5363,7 @@ pub fn start(
             .expect("browser runtime");
         runtime.block_on(async move {
             let (pins, mut pin_updates) = playlist_pins::start(access.clone(), epoch.clone());
-            let mut b=Browser {ui:window,epoch,shown,engine,access:None,route:INITIAL_ROUTE,page_keys:RandomState::new(),trail:Trail::default(),cache:Replica::default(),page:Arc::default(),catalog_visits:HashMap::new(),catalog_position:None,catalog_restore:None,title_visits:HashMap::new(),title_restore:None,add_songs_visits:HashSet::new(),add_songs_restore:false,add_songs_open:false,continuation:CatalogContinuation::default(),generation:0,serial:0,busy:false,silent_read:false,personal_ready:false,personal_due:None,personal_view:None,playlist_order:None,playlist_order_model_generation:None,playlist_order_serial:0,unconfirmed_orders:HashMap::new(),pending:None,edit_basis:None,row_editor:None,writing:false,message:String::new(),error:false,task:None,results,art,pins,pin_view:playlist_pins::View::default(),saved_reload_due:false,unpinning:false};
+            let mut b = Browser::new(window, epoch, shown, engine, results, art, pins);
             let initial = access.borrow_and_update().clone();
             let mut personal_updates = initial.as_ref().map(|a| a.personal.changes());
             b.access_changed(initial);

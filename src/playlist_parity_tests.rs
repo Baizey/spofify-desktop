@@ -8,7 +8,7 @@ use tokio::{sync::watch, time::timeout};
 use crate::{
     api::{Api, Origin, library::PlaylistKind},
     collections,
-    desk::Access,
+    desk::{Access, playback_fixture::DeskHarness},
     engine::Command,
     pages::{self, Route},
     personal::{Part, PersonalCommand, PersonalUpdate},
@@ -303,7 +303,7 @@ async fn real_go_playlist_parity() {
         .expect("Go accepted stale version");
     assert_eq!(err.status, 409);
 
-    let (mut peer, generation, snapshot) = connect(&access, &hub).await;
+    let (mut peer, generation, _) = connect(&access, &hub).await;
     let part = playlist_part(&mut peer, generation, pid).await;
     let online = pages::personal_playlist(&part.summary, part.definition.as_ref(), &part.rows);
     assert!(online.rows[2].music.credits.iter().any(|credit| {
@@ -319,51 +319,6 @@ async fn real_go_playlist_parity() {
             .collect::<Vec<_>>(),
         ids
     );
-    let selection = online.rows[1].playback.clone().unwrap().into();
-    let action = player::Action::Play {
-        selection,
-        shuffle: false,
-    }
-    .wire()
-    .unwrap();
-    peer.command(
-        generation,
-        socket::CommandBasis {
-            session_id: snapshot.session_id,
-            generation: snapshot.owner.generation,
-            revision: snapshot.revision,
-            occurrence: snapshot.player.cursor.occurrence,
-            key: (snapshot.player.cursor.key != 0).then_some(snapshot.player.cursor.key),
-            successor_key: None,
-        },
-        action,
-    )
-    .unwrap();
-    loop {
-        match event(&mut peer).await.kind {
-            EventKind::State(state)
-                if state.delta.queue.is_some() && state.delta.cursor.is_some() =>
-            {
-                let selected = state.delta.cursor.unwrap().key;
-                let rows = state.delta.queue.unwrap().rows;
-                let track = rows.iter().find(|r| r.key == selected).unwrap();
-                assert_eq!(track.entry_id.as_deref(), Some(second_entry.as_str()));
-                break;
-            }
-            EventKind::Result(result)
-                if matches!(
-                    result.status,
-                    socket::ResultStatus::Stale
-                        | socket::ResultStatus::Failed
-                        | socket::ResultStatus::Unavailable
-                ) =>
-            {
-                panic!("Go rejected the second occurrence: {:?}", result.status)
-            }
-            _ => (),
-        }
-    }
-
     let (access_out, access_in) = watch::channel(Some(access.clone()));
     let (controller, mut view) = playlist_pins::start(access_in, epoch.clone());
     let key = collections::playlist_key(&access, pid).unwrap();
@@ -396,6 +351,171 @@ async fn real_go_playlist_parity() {
     let source = committed.provenance.as_ref().unwrap();
     assert_eq!(source.revision, part.summary.revision);
     assert_eq!(source.occurrence_ids[1], second_entry);
+
+    let (mut peer, generation) = Box::pin(async {
+        // Losing the local file doesn't remove either live occurrence.
+        let store = crate::offline::OfflineStore::open_default().unwrap();
+        assert!(store.remove(&access.api, &access.session, &ids[0]).unwrap());
+        let saved_detail = playlist_browser::detail(&access, &key).await.unwrap();
+        assert_eq!(saved_detail.rows.len(), 1);
+        assert_eq!(saved_detail.rows[0].id, ids[2]);
+        let mut desk = DeskHarness::on_downloads(access.clone(), controller.clone()).await;
+        desk.open(&key).await;
+        assert_eq!(desk.route(), &Route::Playlist(pid.clone()));
+        assert!(matches!(desk.command(), Some(Command::Personal { .. })));
+        desk.check_pin_back_restore(Some(&online.rows[1])).await;
+        desk.back().await;
+        assert_eq!(desk.route(), &Route::Offline);
+        desk.cache_saved_detail(Route::SavedCollection(key.clone()), saved_detail);
+        desk.open(&key).await;
+        assert_eq!(desk.route(), &Route::Playlist(pid.clone()));
+        desk.check_pin_back_restore(None).await;
+        while desk.command().is_some() {}
+
+        // Keep the same destination through Work offline and reconnect. With A
+        // missing, neither occurrence is locally admissible; B still plays.
+        access.session.set_offline(true);
+        let work_offline = Access {
+            offline: true,
+            ..access.clone()
+        };
+        hub.disconnect(access.epoch, generation);
+        drop(peer);
+        hub.bind_cache(Some(&work_offline), &epoch);
+        desk.change_access(work_offline).await;
+        assert_eq!(desk.route(), &Route::SavedCollection(key.clone()));
+        assert_eq!(desk.page().rows.len(), 1);
+        assert_eq!(desk.page().rows[0].position, Some(2));
+        desk.act("play", Some(1)).await;
+        assert!(desk.command().is_none());
+        desk.act("play", Some(0)).await;
+        assert!(matches!(desk.command(), Some(Command::Scoped(_, command))
+        if matches!(*command, Command::PlaySaved { ref queue, ref input, .. }
+            if queue.len() == 1 && input.item.id == ids[2])));
+
+        access.session.set_offline(false);
+        hub.bind_cache(Some(&access), &epoch);
+        let (mut peer, generation, snapshot) = connect(&access, &hub).await;
+        desk.change_access(access.clone()).await;
+        assert_eq!(desk.route(), &Route::Playlist(pid.clone()));
+        let Some(Command::Personal {
+            epoch: requested,
+            generation: wanted_generation,
+            command,
+        }) = desk.command()
+        else {
+            panic!("Desktop did not request the canonical playlist")
+        };
+        assert_eq!((requested, wanted_generation), (access.epoch, generation));
+        peer.personal_playlist_sync(
+            requested,
+            wanted_generation,
+            &command,
+            access.personal.clone(),
+            epoch.clone(),
+        )
+        .unwrap();
+        let (observed, stamp, update) = personal_event(&mut peer).await;
+        assert_eq!(observed, generation);
+        assert!(matches!(&update, PersonalUpdate::Part(part) if part.summary.id == *pid));
+        hub.receive_stamped(access.epoch, generation, update, stamp)
+            .unwrap();
+        peer.mark_personal_applied(stamp.unwrap());
+        desk.personal_changed();
+        assert_eq!(
+            &desk
+                .page()
+                .rows
+                .iter()
+                .map(|r| r.id.clone())
+                .collect::<Vec<_>>(),
+            ids
+        );
+
+        for (op, index) in [("play", None), ("queue", None), ("queue", Some(1))] {
+            desk.act(op, index).await;
+            let Some(Command::Scoped(_, command)) = desk.command() else {
+                panic!("missing {op}")
+            };
+            let selection = index
+                .map_or_else(
+                    || desk.page().playback.clone(),
+                    |i| desk.page().rows[i].playback.clone(),
+                )
+                .unwrap()
+                .into();
+            let expected = if op == "play" {
+                player::Action::Play {
+                    selection,
+                    shuffle: false,
+                }
+            } else {
+                player::Action::Enqueue { selection }
+            };
+            let Command::Playback(actual) = *command else {
+                panic!("expected online {op}");
+            };
+            assert_eq!(
+                serde_json::to_value(actual.wire().unwrap()).unwrap(),
+                serde_json::to_value(expected.wire().unwrap()).unwrap(),
+            );
+        }
+        desk.act("play", Some(1)).await;
+        let Some(Command::Scoped(_, command)) = desk.command() else {
+            panic!("missing occurrence Play")
+        };
+        let Command::Playback(action) = *command else {
+            panic!("expected online playback")
+        };
+        peer.command(
+            generation,
+            socket::CommandBasis {
+                session_id: snapshot.session_id,
+                generation: snapshot.owner.generation,
+                revision: snapshot.revision,
+                occurrence: snapshot.player.cursor.occurrence,
+                key: (snapshot.player.cursor.key != 0).then_some(snapshot.player.cursor.key),
+                successor_key: None,
+            },
+            action.wire().unwrap(),
+        )
+        .unwrap();
+        loop {
+            match event(&mut peer).await.kind {
+                EventKind::State(state)
+                    if state.delta.queue.is_some() && state.delta.cursor.is_some() =>
+                {
+                    let selected = state.delta.cursor.unwrap().key;
+                    let rows = state.delta.queue.unwrap().rows;
+                    let track = rows.iter().find(|r| r.key == selected).unwrap();
+                    assert_eq!(track.entry_id.as_deref(), Some(second_entry.as_str()));
+                    break;
+                }
+                EventKind::Result(result)
+                    if matches!(
+                        result.status,
+                        socket::ResultStatus::Stale
+                            | socket::ResultStatus::Failed
+                            | socket::ResultStatus::Unavailable
+                    ) =>
+                {
+                    panic!("Go rejected the second occurrence: {:?}", result.status)
+                }
+                _ => (),
+            }
+        }
+        crate::offline::online_media(
+            &access.api,
+            &access.session,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            &ids[0],
+        )
+        .await
+        .expect("undownloaded selection should stream");
+        saved::save(&access, &desk.page().rows[1]).await.unwrap();
+        (peer, generation)
+    })
+    .await;
 
     peer.personal(
         generation,
