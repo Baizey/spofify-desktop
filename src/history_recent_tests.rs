@@ -90,7 +90,7 @@ struct Ready {
 async fn login(origin: &Origin, account: &Account, hub: &PersonalHub) -> Access {
     let api = Arc::new(Api::new(origin.clone()).unwrap());
     let session = api
-        .login(&account.username, &account.password)
+        .login_remembered(&account.username, &account.password)
         .await
         .unwrap();
     assert_eq!(
@@ -251,6 +251,7 @@ async fn real_go_history_recent() {
         panic!("fixture login did not make a local grant")
     };
     let (api, session) = grant.admit(&origin, &ready.account.username).unwrap();
+    assert!(session.is_local_only() && session.is_offline());
     let restored = PersonalHub::default();
     let offline = Access {
         api: Arc::new(api),

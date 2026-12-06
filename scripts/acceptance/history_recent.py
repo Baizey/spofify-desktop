@@ -4,13 +4,11 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
 from fixture import Failure, fixture, private_env
-
-GO_REVISION = "5e8f4b16819215874e3499ffad3708758ee29408"
-
 
 def run_test(desktop, root, env, name):
     result = subprocess.run([str(desktop), "--ignored", "--exact", "--color", "never", name],
@@ -26,9 +24,14 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--fixture-binary", type=Path)
     mode.add_argument("--synthetic-only", action="store_true")
+    parser.add_argument("--fixture-revision", help="exact full Git revision reported by the Go fixture")
     parser.add_argument("--desktop-test-binary", type=Path, required=True,
                         help="spofify_desktop-* executable from cargo test --bin spofify-desktop --no-run")
     args = parser.parse_args()
+    if args.fixture_binary and not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", args.fixture_revision or ""):
+        parser.error("--fixture-binary requires --fixture-revision with a full lowercase Git revision")
+    if args.synthetic_only and args.fixture_revision:
+        parser.error("--fixture-revision applies only to --fixture-binary")
     desktop = args.desktop_test_binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="desktop-recent-") as temp:
         root = Path(temp).resolve()
@@ -38,7 +41,7 @@ def main():
             env["SPOFIFY_HISTORY_RECENT_SYNTHETIC"] = "1"
             return run_test(desktop, root, env, "api::tests::synthetic_history_recent_reader")
         go = args.fixture_binary.resolve(strict=True)
-        with fixture(go, root, env, GO_REVISION, extra_args=("--history-recent",)) as ready:
+        with fixture(go, root, env, args.fixture_revision, extra_args=("--history-recent",)) as ready:
             if "historyRecent" not in ready:
                 raise Failure("Go readiness descriptor does not contain historyRecent")
             env["SPOFIFY_HISTORY_RECENT_FIXTURE"] = json.dumps(ready)
