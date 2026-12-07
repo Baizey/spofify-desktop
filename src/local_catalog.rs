@@ -172,7 +172,7 @@ pub(crate) fn attach_track_links(
         let Some(item) = local_track(verified, &row.id) else {
             continue;
         };
-        let mut music = known.track_music(item);
+        let mut music = known.track_music_with_album(item, row.music.album.as_ref());
         if music.album_artist.is_none()
             && !music.credits.iter().any(|credit| credit.target.is_some())
         {
@@ -183,25 +183,33 @@ pub(crate) fn attach_track_links(
                 }
             }
         }
-        if music
-            .album
-            .as_ref()
-            .is_none_or(|credit| credit.target.is_none())
-            && let Some(mut existing) = row.music.album.take()
-        {
-            let ambiguous = known
-                .tracks
-                .get(item.id.as_str())
-                .is_some_and(TrackLinks::ambiguous_title_album);
-            if ambiguous || !matches!(&existing.target, Some(Route::Album(id)) if segment_id(id)) {
-                existing.target = None;
-            }
-            match &mut music.album {
-                Some(credit) => credit.target = existing.target,
-                None => music.album = Some(existing),
-            }
-        }
         row.music = music;
+    }
+}
+
+/// Supplement cached personal metadata only when the verified saved recording
+/// and the displayed track explicitly refer to the same album. Never replace
+/// an authored credit or an already projected owner.
+pub(crate) fn attach_downloaded_album_artist(row: &mut Row, downloaded: &Item) {
+    if row.kind != "track"
+        || row.music.album_artist.is_some()
+        || !downloaded.has_audio
+        || downloaded.kind != "track"
+        || row.id != downloaded.id
+    {
+        return;
+    }
+    let Some(Route::Album(album)) = row
+        .music
+        .album
+        .as_ref()
+        .and_then(|credit| credit.target.as_ref())
+    else {
+        return;
+    };
+    if segment_id(album) && *album == downloaded.album_id {
+        row.music.album_artist =
+            MusicMetadata::track_credits(&[], downloaded.album_artist.as_ref()).album_artist;
     }
 }
 
@@ -536,11 +544,20 @@ impl<'a> Known<'a> {
     }
 
     fn track_music(&self, item: &Item) -> MusicMetadata {
+        self.track_music_with_album(item, None)
+    }
+
+    fn track_music_with_album(&self, item: &Item, previous: Option<&Credit>) -> MusicMetadata {
         let links = self.tracks.get(item.id.as_str());
-        let album = links.and_then(TrackLinks::title_album);
+        let ambiguous = links.is_some_and(TrackLinks::ambiguous_title_album);
+        let live_album = links.and_then(TrackLinks::title_album);
+        let projected_album = live_album.or_else(|| match previous?.target.as_ref() {
+            Some(Route::Album(id)) if !ambiguous && segment_id(id) => Some(id.as_str()),
+            _ => None,
+        });
         let name = ui_text(&item.album_name);
         let name = if name.is_empty() {
-            album
+            live_album
                 .and_then(|id| {
                     self.albums
                         .get(id)
@@ -553,13 +570,14 @@ impl<'a> Known<'a> {
                         })
                 })
                 .map(ui_text)
+                .or_else(|| previous.map(|credit| credit.name.clone()))
                 .unwrap_or_default()
         } else {
             name
         };
-        let album = (album.is_some() || !name.is_empty()).then(|| Credit {
+        let album = (projected_album.is_some() || !name.is_empty()).then(|| Credit {
             name,
-            target: album.map(|id| Route::Album(id.into())),
+            target: projected_album.map(|id| Route::Album(id.into())),
         });
         let stored = MusicMetadata::track_credits(&item.artist_credits, item.album_artist.as_ref());
         let owner = links.and_then(TrackLinks::album_owner);
@@ -568,8 +586,12 @@ impl<'a> Known<'a> {
                 self.local_credits(owner.credits),
                 Some(owner.artist.clone()),
             )
-        } else if stored.album_artist.is_some() {
-            // Keep the downloaded authored IDs paired with their own album owner.
+        } else if stored.album_artist.is_some()
+            && segment_id(&item.album_id)
+            && !ambiguous
+            && projected_album.is_none_or(|album| album == item.album_id)
+        {
+            // Do not mix the stored owner's album with a different projected album.
             (stored.credits, stored.album_artist)
         } else {
             (
@@ -1370,6 +1392,52 @@ mod tests {
             known.track_music(&item).album_artist_action(),
             Some(("actual-owner", "Fixture Duo"))
         );
+    }
+
+    #[test]
+    fn changing_the_projected_album_retires_a_valid_stored_owner() {
+        let search = Route::Search("fixture".into());
+        let mut item = recording("same-track", 1);
+        item.album_id = "album-a".into();
+        item.album_artist = Some(crate::api::catalog::ArtistCredit {
+            id: "owner-a".into(),
+            name: "Owner A".into(),
+        });
+        let verified_tracks = verified([item.clone()]);
+        let known = Known::new(&verified_tracks, &[], None);
+        assert_eq!(
+            known.track_music(&item).album_artist_action(),
+            Some(("owner-a", "Owner A"))
+        );
+
+        let live_b = accepted(
+            &search,
+            "Search",
+            vec![known_track(&item.id, Some("album-b"), Some("artist-b"))],
+        );
+        let accepted = [(&search, &live_b)];
+        let known = Known::new(&verified_tracks, &accepted, None);
+        let music = known.track_music(&item);
+        assert_eq!(
+            music.album.unwrap().target,
+            Some(Route::Album("album-b".into()))
+        );
+        assert!(music.album_artist.is_none());
+        assert_eq!(
+            music.credits[0].target,
+            Some(Route::Artist("artist-b".into()))
+        );
+
+        // The same constraint applies if album B is retained by the existing
+        // displayed row rather than provided by a fresh accepted page.
+        let mut row = known_track(&item.id, Some("album-b"), None);
+        row.playable = true;
+        attach_track_links(std::slice::from_mut(&mut row), &verified_tracks, &[], None);
+        assert_eq!(
+            row.music.album.unwrap().target,
+            Some(Route::Album("album-b".into()))
+        );
+        assert!(row.music.album_artist.is_none());
     }
 
     #[test]

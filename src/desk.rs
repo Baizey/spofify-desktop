@@ -3922,7 +3922,11 @@ fn apply_download_availability(
         }
     };
     for row in page.rows.iter_mut().filter(|row| row.item.is_some()) {
-        row.local_recording = records.get(&row.id).map(|record| record.recording);
+        let record = records.get(&row.id);
+        if let Some(record) = record {
+            crate::local_catalog::attach_downloaded_album_artist(row, &record.item);
+        }
+        row.local_recording = record.map(|record| record.recording);
         row.playable = row.local_recording.is_some();
         if !row.playable {
             row.detail = pages::join_labels(&row.detail, "Not downloaded");
@@ -3993,10 +3997,9 @@ fn project_local_page(
     previous: Option<&Page>,
 ) -> Page {
     page.local_audio = true;
-    if !matches!(
-        route,
-        Route::Playlist(_) | Route::SavedCollection(_) | Route::Offline
-    ) {
+    if !matches!(route, Route::SavedCollection(_) | Route::Offline) {
+        // Cached History and ordinary playlists already have their personal
+        // projection and verified download overlay. Keep their authored credits.
         return page;
     }
     if let Some(previous) = previous.filter(|p| p.local_audio) {
@@ -4039,6 +4042,83 @@ async fn downloads_page(access: &Access) -> Result<Page, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_personal_metadata_only_fills_a_missing_owner_of_the_same_album() {
+        let owner = |id: &str| crate::api::catalog::ArtistCredit {
+            id: id.into(),
+            name: "Same spelling".into(),
+        };
+        let displayed = crate::api::Item {
+            id: "recording".into(),
+            name: "Track".into(),
+            kind: "track".into(),
+            artists: "Same spelling".into(),
+            artist_credits: vec![],
+            album_artist: None,
+            album_id: "release".into(),
+            album_name: "Release".into(),
+            duration_ms: 1000,
+            has_audio: true,
+            track_number: 1,
+            disc_number: 1,
+        };
+        let authored = pages::Credit {
+            name: "Same spelling".into(),
+            target: None,
+        };
+        for route in [Route::History, Route::Playlist("playlist".into())] {
+            for (recording, album, existing, wanted) in [
+                ("recording", "release", None, Some("download-owner")),
+                ("recording", "other-release", None, None),
+                ("other-recording", "release", None, None),
+                (
+                    "recording",
+                    "release",
+                    Some("personal-owner"),
+                    Some("personal-owner"),
+                ),
+            ] {
+                let downloaded = crate::collections::synthetic_download(crate::api::Item {
+                    id: recording.into(),
+                    album_id: album.into(),
+                    album_artist: Some(owner("download-owner")),
+                    artist_credits: vec![owner("download-owner")],
+                    ..displayed.clone()
+                });
+                let music = pages::MusicMetadata {
+                    credits: vec![authored.clone()],
+                    album: Some(pages::Credit {
+                        name: "Release".into(),
+                        target: Some(Route::Album("release".into())),
+                    }),
+                    album_artist: existing.map(|id| pages::Credit {
+                        name: "Same spelling".into(),
+                        target: Some(Route::Artist(id.into())),
+                    }),
+                };
+                let page = Page {
+                    rows: vec![pages::Row {
+                        kind: "track".into(),
+                        id: displayed.id.clone(),
+                        music,
+                        item: Some(displayed.clone()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                let records = HashMap::from([(recording.into(), downloaded)]);
+                let page = apply_download_availability(page, Ok(records)).unwrap();
+                let page = project_local_page(&route, page, &[], None, None);
+                let row = &page.rows[0];
+                assert_eq!(row.music.credits, [authored.clone()]);
+                assert_eq!(row.music.album_artist_action().map(|(id, _)| id), wanted);
+                assert_eq!(row.playable, recording == displayed.id);
+                assert_eq!(row.local_recording.is_some(), row.playable);
+                assert_eq!(row.item.as_ref(), Some(&displayed));
+            }
+        }
+    }
 
     #[test]
     fn playlist_list_offline_marks_keep_intent_progress_errors_and_commits_distinct() {
