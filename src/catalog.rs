@@ -61,6 +61,7 @@ impl Default for PageRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtistCredit {
     /// Empty for a name-only credit; it has no detail ID.
+    #[serde(default)]
     pub id: String,
     pub name: String,
 }
@@ -73,6 +74,43 @@ pub struct Coverage {
     pub albums: u64,
 }
 
+pub(crate) fn valid_artist_credit(credit: &ArtistCredit) -> bool {
+    (credit.id.is_empty() || valid_id(&credit.id))
+        && (credit.name.is_empty() || valid_text(&credit.name, 1024))
+}
+
+pub(crate) fn valid_album_artist(owner: &ArtistCredit) -> bool {
+    segment_id(&owner.id) && valid_artist_credit(owner)
+}
+
+pub(crate) const MAX_SAVED_ARTIST_CREDITS: usize = 32;
+
+pub(crate) fn saved_artist_credits(
+    credits: &[ArtistCredit],
+    owner: Option<&ArtistCredit>,
+) -> Vec<ArtistCredit> {
+    let Some(owner) = owner else {
+        return Vec::new();
+    };
+    // Manual sources allow 32 authors. If a legacy row exceeds that bound,
+    // still retain the exact owner credit (if authored) for UI deduplication.
+    let mut saved: Vec<_> = credits
+        .iter()
+        .take(MAX_SAVED_ARTIST_CREDITS)
+        .cloned()
+        .collect();
+    if credits.len() > saved.len()
+        && !saved.iter().any(|credit| credit.id == owner.id)
+        && let Some(authored) = credits[saved.len()..]
+            .iter()
+            .find(|credit| credit.id == owner.id)
+        && let Some(last) = saved.last_mut()
+    {
+        *last = authored.clone();
+    }
+    saved
+}
+
 /// Positive presentation projection only; no filesystem paths or external URLs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogItem {
@@ -80,6 +118,7 @@ pub struct CatalogItem {
     pub id: String,
     pub name: String,
     pub artists: Vec<ArtistCredit>,
+    pub album_artist: Option<ArtistCredit>,
     pub genres: Vec<String>,
     pub album_id: String,
     pub album_name: String,
@@ -347,6 +386,7 @@ pub(crate) struct WireItem {
     name: Option<String>,
     #[serde(default)]
     artists: Vec<ArtistCredit>,
+    album_artist: Option<ArtistCredit>,
     #[serde(default)]
     genres: Vec<String>,
     #[serde(default)]
@@ -398,9 +438,9 @@ impl WireItem {
             } else {
                 !optional_text(&name, 1024)
             })
-            || self.artists.iter().any(|a| {
-                // Empty names are legal on catalog references with a saved ID.
-                (!a.id.is_empty() && !valid_id(&a.id)) || !optional_text(&a.name, 1024)
+            || self.artists.iter().any(|a| !valid_artist_credit(a))
+            || self.album_artist.as_ref().is_some_and(|artist| {
+                self.kind != CatalogKind::Track || metadata_missing || !valid_album_artist(artist)
             })
             || self.genres.len() > 128
             || self.genres.iter().any(|g| !valid_text(g, 1024))
@@ -430,6 +470,7 @@ impl WireItem {
             id: self.id,
             name,
             artists: self.artists,
+            album_artist: self.album_artist,
             genres: self.genres,
             album_id: self.album_id,
             album_name: self.album_name,

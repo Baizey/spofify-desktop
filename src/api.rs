@@ -445,6 +445,10 @@ pub struct Item {
     pub name: String,
     pub kind: String,
     pub artists: String,
+    /// Preserve structured credits for recordings with an explicit album owner.
+    pub artist_credits: Vec<catalog::ArtistCredit>,
+    pub album_artist: Option<catalog::ArtistCredit>,
+    pub album_id: String,
     pub album_name: String,
     pub duration_ms: u64,
     pub has_audio: bool,

@@ -328,7 +328,7 @@ export component MediaLine inherits Rectangle {
     property <string> resume-credit;
     property <int> resume-serial;
     public function restore-focus(part: string, credit: string) {
-        let artist = part == "artist" || part == "artist-search";
+        let artist = part == "artist";
         if ((artist || part == "album") && !root.metadata-enabled)
             || (part == "album" && (credit != root.album-id || (root.title-opens-album ? !song-title.interactive : !root.show-album-line)))
             || (part == "menu" && root.actions.length == 0) {

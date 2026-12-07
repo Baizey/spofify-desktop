@@ -137,6 +137,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_now_credits(ModelRc::new(VecModel::from(vec![ArtistCredit {
         id: "vera-north".into(),
         name: "Vera North".into(),
+        album_artist: false,
     }])));
     ui.set_can_control(true);
     ui.set_remote_controls(true);

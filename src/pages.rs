@@ -31,7 +31,6 @@ use crate::{
 pub enum Route {
     History,
     Search(String),
-    ArtistSearch(String),
     Album(String),
     Artist(String),
     Playlists,
@@ -47,13 +46,13 @@ pub enum Route {
 impl Route {
     pub fn search_query(&self) -> Option<&str> {
         match self {
-            Self::Search(query) | Self::ArtistSearch(query) => Some(query),
+            Self::Search(query) => Some(query),
             _ => None,
         }
     }
 
     pub const fn is_search(&self) -> bool {
-        matches!(self, Self::Search(_) | Self::ArtistSearch(_))
+        matches!(self, Self::Search(_))
     }
 
     pub const fn catalog_continuity(&self) -> bool {
@@ -70,7 +69,7 @@ impl Route {
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::History => "history",
-            Self::Search(_) | Self::ArtistSearch(_) => "search",
+            Self::Search(_) => "search",
             Self::Album(_) => "album",
             Self::Artist(_) => "artist",
             Self::Playlists => "playlists",
@@ -129,23 +128,47 @@ pub struct Credit {
 pub struct MusicMetadata {
     pub credits: Vec<Credit>,
     pub album: Option<Credit>,
+    /// Album-owner relation, independent of the authored track credits.
+    pub album_artist: Option<Credit>,
 }
 
 impl MusicMetadata {
+    pub(crate) fn album_artist_action(&self) -> Option<(&str, &str)> {
+        let owner = self.album_artist.as_ref()?;
+        let route @ Route::Artist(id) = owner.target.as_ref()? else {
+            return None;
+        };
+        (catalog::segment_id(id)
+            && !self
+                .credits
+                .iter()
+                .any(|c| c.target.as_ref() == Some(route)))
+        .then_some((id, &owner.name))
+    }
+
+    pub(crate) fn track_credits(
+        artists: &[catalog::ArtistCredit],
+        owner: Option<&catalog::ArtistCredit>,
+    ) -> Self {
+        let to_credit = |credit: &catalog::ArtistCredit| Credit {
+            // Keep a missing name missing; Slint supplies fallback copy.
+            name: artist_label(&credit.name),
+            target: music_route("artist", &credit.id),
+        };
+        Self {
+            credits: artists.iter().map(to_credit).collect(),
+            album_artist: owner
+                .map(to_credit)
+                .filter(|credit| credit.target.is_some()),
+            album: None,
+        }
+    }
+
     fn from_catalog(item: &CatalogItem) -> Self {
-        let credits = item
-            .artists
-            .iter()
-            .map(|credit| Credit {
-                // Keep a missing name missing. Slint supplies fallback copy;
-                // a real artist can have exactly the same displayed spelling.
-                name: artist_label(&credit.name),
-                target: music_route("artist", &credit.id),
-            })
-            .collect();
+        let mut music = Self::track_credits(&item.artists, item.album_artist.as_ref());
         // A release card already opens its own album; its metadata only links
         // the credited artists, not its own title.
-        let album = (item.kind == CatalogKind::Track)
+        music.album = (item.kind == CatalogKind::Track)
             .then(|| {
                 let name = ui_text(&item.album_name);
                 let target = music_route("album", &item.album_id);
@@ -159,7 +182,7 @@ impl MusicMetadata {
                 })
             })
             .flatten();
-        Self { credits, album }
+        music
     }
 }
 
@@ -176,23 +199,8 @@ pub(crate) fn music_route(kind: &str, id: &str) -> Option<Route> {
     }
 }
 
-/// Resolve only the declared destination. In particular a display name is a
-/// filtered query, never a detail ID or an instruction to open the first hit.
-pub(crate) fn credit_route(kind: &str, value: &str) -> Option<Route> {
-    match kind {
-        "artist-search" if !value.is_empty() && artist_label(value) == value => {
-            Some(Route::ArtistSearch(value.into()))
-        }
-        _ => music_route(kind, value),
-    }
-}
-
-pub(crate) fn search_count(route: &Route, count: u64) -> String {
-    if matches!(route, Route::ArtistSearch(_)) {
-        count_label(count, "artist", "artists")
-    } else {
-        count_label(count, "result", "results")
-    }
+pub(crate) fn search_count(count: u64) -> String {
+    count_label(count, "result", "results")
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -480,14 +488,14 @@ pub async fn load(access: &Access, route: &Route) -> Result<Page, ApiError> {
     };
 
     match route {
-        Route::Search(query) | Route::ArtistSearch(query) => {
+        Route::Search(query) => {
             page.title = "Search".into();
             if query.trim().is_empty() {
                 page.subtitle = "Find tracks, albums, and artists".into();
                 return Ok(page);
             }
             let batch = fetch_catalog(access, route, None, 0, &page.title).await?;
-            page.subtitle = search_count(route, batch.total);
+            page.subtitle = search_count(batch.total);
             batch.commit(&mut page)?;
         }
         Route::Album(id) | Route::Artist(id) => {
@@ -595,12 +603,11 @@ async fn fetch_catalog(
         limit: PAGE_SIZE,
     };
     let (items, total, next, snapshot, context) = match route {
-        Route::Search(query) | Route::ArtistSearch(query) => {
-            let kind = matches!(route, Route::ArtistSearch(_)).then_some(CatalogKind::Artist);
+        Route::Search(query) => {
             let result = match expected {
                 Some(Next::Cursor(cursor)) => api.unified_search_next(session, cursor).await?,
                 None => {
-                    api.unified_search(session, query, kind, request.limit)
+                    api.unified_search(session, query, None, request.limit)
                         .await?
                 }
                 _ => return Err(CHANGED),
@@ -608,8 +615,7 @@ async fn fetch_catalog(
             let total = u64::from(result.result_count);
             let count = result.items.len();
             let end = before as u64 + count as u64;
-            if kind.is_some_and(|kind| result.items.iter().any(|item| item.kind != kind))
-                || count > request.limit as usize
+            if count > request.limit as usize
                 || end > total
                 || result.next_cursor.is_some() != (end < total)
             {
@@ -988,6 +994,16 @@ fn catalog_row(item: CatalogItem, context: Option<&Arc<PlaybackContext>>) -> Row
                     name: row.title.clone(),
                     kind: row.kind.clone(),
                     artists: row.subtitle.clone(),
+                    artist_credits: catalog::saved_artist_credits(
+                        &item.artists,
+                        item.album_artist.as_ref(),
+                    ),
+                    album_artist: item.album_artist.clone(),
+                    album_id: if catalog::segment_id(&item.album_id) {
+                        item.album_id.clone()
+                    } else {
+                        String::new()
+                    },
                     album_name: ui_text(&item.album_name),
                     duration_ms: item.duration_ms,
                     has_audio: true,
@@ -1359,6 +1375,7 @@ mod tests {
                     name: "Guest".into(),
                 },
             ],
+            album_artist: None,
             genres: vec![],
             album_id: "album%2F1".into(),
             album_name: "Album".into(),
@@ -1418,35 +1435,78 @@ mod tests {
     }
 
     #[test]
-    fn credit_routes_keep_opaque_ids_and_search_exact_display_names() {
-        let name = "Björk & the + Trio?";
+    fn credit_routes_require_exact_opaque_ids() {
         assert_eq!(
-            credit_route("artist", "manual:artist%2F1"),
+            music_route("artist", "manual:artist%2F1"),
             Some(Route::Artist("manual:artist%2F1".into()))
         );
         assert_eq!(
-            credit_route("artist", "provider:artist-1"),
+            music_route("artist", "provider:artist-1"),
             Some(Route::Artist("provider:artist-1".into()))
         );
-        assert_eq!(credit_route("artist", "invalid/id"), None);
-        assert_eq!(
-            credit_route("artist-search", name),
-            Some(Route::ArtistSearch(name.into()))
-        );
-        assert_eq!(
-            credit_route("artist-search", "Unknown artist"),
-            Some(Route::ArtistSearch("Unknown artist".into()))
-        );
-        assert_eq!(credit_route("artist-search", ""), None);
-        assert_eq!(credit_route("artist-search", "bad\u{202e}query"), None);
+        assert_eq!(music_route("artist", "invalid/id"), None);
+        assert_eq!(music_route("artist", ""), None);
+        assert_eq!(music_route("artist-search", "homonym"), None);
+    }
+
+    #[test]
+    fn credit_labels_are_bounded_and_keep_unicode() {
         assert_eq!(artist_label(&"A".repeat(220)), "A".repeat(200));
         let multibyte = "音".repeat(190);
         assert_eq!(artist_label(&multibyte), multibyte);
-        assert_eq!(
-            credit_route("artist-search", &multibyte),
-            Some(Route::ArtistSearch(multibyte))
-        );
         assert_eq!(legacy_artist_label("Unknown artist"), "");
+    }
+
+    #[test]
+    fn album_artist_survives_cache_without_identifying_same_name_credit() {
+        let owner = ArtistCredit {
+            id: "manual-owner".into(),
+            name: "Same name".into(),
+        };
+        let mut item = track();
+        item.artists = vec![
+            ArtistCredit {
+                id: "".into(),
+                name: owner.name.clone(),
+            },
+            ArtistCredit {
+                id: "homonym".into(),
+                name: owner.name.clone(),
+            },
+        ];
+        item.album_artist = Some(owner.clone());
+        let cached: CatalogItem =
+            serde_json::from_slice(&serde_json::to_vec(&item).unwrap()).unwrap();
+        let row = catalog_row(cached, None);
+        assert_eq!(row.music.credits[0].target, None);
+        assert_eq!(
+            row.music.credits[1].target,
+            Some(Route::Artist("homonym".into()))
+        );
+        assert_eq!(
+            row.music.album_artist_action(),
+            Some(("manual-owner", "Same name"))
+        );
+        assert_eq!(row.item.unwrap().album_artist, Some(owner.clone()));
+
+        // A different display name for the same ID still suppresses the extra action.
+        item.artists.push(ArtistCredit {
+            id: owner.id,
+            name: "Alias".into(),
+        });
+        let row = catalog_row(item, None);
+        assert_eq!(row.music.album_artist_action(), None);
+        let saved = row.item.unwrap();
+        assert_eq!(
+            saved.album_artist.as_ref().map(|artist| artist.id.as_str()),
+            Some("manual-owner")
+        );
+        assert!(
+            saved
+                .artist_credits
+                .iter()
+                .any(|artist| artist.id == "manual-owner")
+        );
     }
 
     #[test]

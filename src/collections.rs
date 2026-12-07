@@ -26,7 +26,13 @@ use rustix::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    api::{ApiError, Item, PAGE_SIZE, library::PlaylistKind},
+    api::{
+        ApiError, Item, PAGE_SIZE,
+        catalog::{
+            ArtistCredit, saved_artist_credits, segment_id, valid_album_artist, valid_artist_credit,
+        },
+        library::PlaylistKind,
+    },
     desk::Access,
     offline::{self, Download, OfflineStore},
     pages::{self, Credit, MusicMetadata, Page, Route, Row, RowKey},
@@ -243,7 +249,7 @@ pub(crate) fn local_track_row(download: &Download, key: RowKey, position: u64) -
                 name: album_name,
                 target: None,
             }),
-            ..MusicMetadata::default()
+            ..MusicMetadata::track_credits(&item.artist_credits, item.album_artist.as_ref())
         },
         key,
         position: Some(position),
@@ -1102,7 +1108,10 @@ struct WireTrack {
     kind: String,
     has_audio: bool,
     #[serde(default)]
-    artists: Vec<WireArtist>,
+    artists: Vec<ArtistCredit>,
+    album_artist: Option<ArtistCredit>,
+    #[serde(default)]
+    album_id: String,
     #[serde(default)]
     album_name: String,
     #[serde(default)]
@@ -1112,18 +1121,20 @@ struct WireTrack {
     #[serde(default)]
     disc_number: u32,
 }
-#[derive(Deserialize)]
-struct WireArtist {
-    name: String,
-}
-
 impl WireTrack {
     fn project(self) -> Result<Item, ApiError> {
         if !valid_id(&self.id)
             || self.kind != "track"
             || !valid_title(&self.name)
             || self.artists.len() > 32
-            || self.artists.iter().any(|a| !valid_title(&a.name))
+            || self
+                .artists
+                .iter()
+                .any(|a| !valid_title(&a.name) || !valid_artist_credit(a))
+            || self
+                .album_artist
+                .as_ref()
+                .is_some_and(|owner| !valid_album_artist(owner))
             || (!self.album_name.is_empty() && !valid_title(&self.album_name))
             || self.duration_ms > 7 * 24 * 60 * 60 * 1000
             || self.track_number > 100_000
@@ -1146,6 +1157,13 @@ impl WireTrack {
             kind: self.kind,
             has_audio: self.has_audio,
             artists,
+            artist_credits: saved_artist_credits(&self.artists, self.album_artist.as_ref()),
+            album_artist: self.album_artist,
+            album_id: if segment_id(&self.album_id) {
+                self.album_id
+            } else {
+                String::new()
+            },
             album_name: self.album_name,
             duration_ms: self.duration_ms,
             track_number: self.track_number,

@@ -660,9 +660,6 @@ export component AppWindow inherits Window {
                 self.leave-orders();
                 self.remember-scroll(row, kind + ":" + id);
                 if root.compact-queue-open { root.compact-queue-open = false; self.focus(); }
-                // An in-place Search transition replaces the focused row without
-                // remounting the pane. Keep window shortcuts (including Back).
-                if kind == "artist-search" && root.is-search { self.focus(); }
                 root.page-action(kind, id);
             }
         }

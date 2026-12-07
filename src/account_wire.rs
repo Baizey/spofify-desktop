@@ -512,6 +512,9 @@ pub(crate) struct Track {
     pub(crate) name: String,
     #[serde(default, deserialize_with = "nullable_default")]
     pub(crate) artists: Vec<Artist>,
+    // Server-owned presentation metadata, never sent in a desktop import.
+    #[serde(skip_serializing)]
+    pub(crate) album_artist: Option<Artist>,
     #[serde(default)]
     pub(crate) album_name: String,
     #[serde(default)]

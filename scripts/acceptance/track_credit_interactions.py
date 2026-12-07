@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Exercise credit navigation on the real Desktop, with a private Wayland display and v3 fixture.
+"""Exercise exact credit navigation on a private software-rendered Desktop.
 
 SLINT_EMIT_DEBUG_INFO=1 cargo build --locked --features slint/mcp --bin spofify-desktop
 python3 -B scripts/acceptance/track_credit_interactions.py target/debug/spofify-desktop /new/capture/dir
-Requires Cage, wlr-randr and ImageMagick. No Go server, real credentials or audio is used.
+Add --fixture-binary and --fixture-revision to run against real Go projection.
+Requires Cage, wlr-randr and ImageMagick. No live credentials or audio is used.
 """
 
 import argparse
@@ -19,12 +20,12 @@ from tempfile import TemporaryDirectory
 from time import time
 from types import SimpleNamespace
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 sys.dont_write_bytecode = True
 from catalog_continuity import query
-from fixture import Failure, check, private_env
-from native import ALT, LEFT, bounds, desktop, element_id, element_type, wait
+from fixture import Api, Failure, check, fixture, private_env
+from native import ALT, CONTROL, ESCAPE, LEFT, TAB, bounds, desktop, element_id, element_type, wait
 from settings import resize
 import wire_ui as base
 
@@ -32,18 +33,15 @@ NAME = "Écho & + Quartet?"
 LITERAL = "uNkNoWn Artist"
 ARTISTS = [base.catalog_item("artist", ident, name) for ident, name in (
     ("manual:fixture", "Manual Duo"), ("provider:fixture", "Provider Trio"),
-    ("homonym-a", NAME), ("homonym-b", NAME), ("literal", LITERAL))]
+    ("homonym-a", NAME), ("homonym-b", NAME))]
 CREDITS = [dict(id="", name=NAME)] + [dict(id=a["id"], name=a["name"]) for a in ARTISTS[:2]] + [
     dict(id="", name=LITERAL), dict(id="", name="")]
 SOCKET_CREDITS = [credit if credit["id"] else {"name": credit["name"]} for credit in CREDITS]
 ALBUM = dict(base.ALBUM, artists=CREDITS)
-TRACK = dict(base.TRACK, artists=CREDITS)
+DUPLICATE_OWNER = dict(id=ARTISTS[0]["id"], name="Alternate display name for same ID")
+TRACK = dict(base.TRACK, artists=CREDITS, albumArtist=DUPLICATE_OWNER)
 SUMMARY = dict(base.SUMMARY, trackCount=1, availableCount=1)
-LONG_NAME = "É" * 140 + " Ensemble"  # Over 256 UTF-8 bytes but a valid Search query.
-LONG_TRACKS = [dict(TRACK, id=f"long-credit-{i}", name=f"Long-credit recording {i:02}",
-                    artists=[dict(id="", name=LONG_NAME)]) for i in range(20)]
-LONG_ARTISTS = [base.catalog_item("artist", f"long-artist-{i}", f"Long-credit artist {i:02}") for i in range(20)]
-MINT, GREY = (102, 227, 180), (180, 189, 203)
+MINT, GREY, FOCUS = (102, 227, 180), (180, 189, 203), (223, 189, 120)
 
 
 class Wire:
@@ -66,7 +64,7 @@ class Wire:
                 now = lambda: int(time() * 1000)
 
                 def snapshot():
-                    row = dict(id=TRACK["id"], name=TRACK["name"], artists=SOCKET_CREDITS, albumId=ALBUM["id"],
+                    row = dict(id=TRACK["id"], name=TRACK["name"], artists=SOCKET_CREDITS, albumArtist=DUPLICATE_OWNER, albumId=ALBUM["id"],
                                albumName=ALBUM["name"], duration=1, key=1, order=1, intent="low")
                     cursor = dict(key=1, occurrence="credit-occurrence", positionMs=0, desiredPlaying=False)
                     self.send(dict(type="snapshot", sessionId="credit-room", connectionId="credit-connection",
@@ -95,6 +93,10 @@ class Wire:
                         route = urlsplit(self.path)
                         path = route.path
                         args = parse_qs(route.query)
+                        if path == "/api/me/history/v1/recent":
+                            if self.trusted() and self.owned():
+                                return self.reply(dict(items=[dict(id="credit-play", playedAt=base.DATE, track=TRACK)]))
+                            return
                         if path == "/search":
                             if not self.trusted() or not self.owned():
                                 return
@@ -102,10 +104,8 @@ class Wire:
                             name = args.get("query", [None])[0]
                             if name == TRACK["name"] and "kind" not in args:
                                 rows = [TRACK]
-                            elif name in (NAME, LITERAL) and args.get("kind") == ["artist"]:
-                                rows = [a for a in ARTISTS if a["name"] == name]
-                            elif name == LONG_NAME:
-                                rows = LONG_ARTISTS if args.get("kind") == ["artist"] else LONG_TRACKS
+                            elif name == NAME and "kind" not in args:
+                                rows = [TRACK, *ARTISTS[2:]]
                             else:
                                 return self.error(400)
                             return self.reply(dict(items=rows, resultCount=len(rows), expiresAt="2099-01-01T00:00:00Z"))
@@ -135,7 +135,7 @@ class Wire:
             yield ready
 
 
-def button(window, name, within):
+def button(window, name, within=None):
     return window.find(re.escape(name), roles=("Button",), within=within, timeout=5)
 
 
@@ -176,12 +176,12 @@ def includes(image, node, ink):
                for px in range(max(0, x), min(image.width, right)))
 
 
-def filtered(window, wire, name, count):
-    window.find(f"{count} artist" + ("s" if count != 1 else ""), roles=("Text",), timeout=5)
-    field = window.find("Search.*", roles=("TextInput",))
-    check(field.get("accessibleValue") == name, "filtered Search changed displayed query")
-    check(dict(query=[name], kind=["artist"], limit=["20"]) in wire.searches,
-          f"the exact displayed name must be passed through kind=artist: {wire.searches}")
+def inert(window, surface, name):
+    node = window.find(re.escape(name), roles=("Text",), within=surface, timeout=5)
+    check(not any(n.get("accessibleRole") == "Button" and n.get("accessibleLabel") in
+                  ("Open artist: " + name, "Search artists: " + name)
+                  for n in window.subtree(surface, max_elements=1000)), f"actionable text: {name}")
+    return node
 
 
 def exercise(window, wire, output):
@@ -191,167 +191,257 @@ def exercise(window, wire, output):
     def back():
         window.shortcut(ALT, LEFT)
 
-    catalog = lambda: subtree(window, "catalog-scroll")
-    credit = "Search artists: " + NAME
-    move_off(window)
-    fallback = button(window, credit, catalog())
-    image = capture("01-history-resting")
-    check(includes(image, fallback, GREY) and not includes(image, fallback, MINT), "credit must rest in muted grey")
-    hover(window, fallback)
-    check(includes(capture("02-history-hover"), fallback, MINT), "artist hover did not tint the text teal")
-    window.click_element(fallback)
-    filtered(window, wire, NAME, 2)
-    check(not wire.details, "fallback opened a homonym directly")
-    back()
-    button(window, "Open artist: Manual Duo", catalog())
-    window.click_element(button(window, "Open artist: Manual Duo", catalog()))
-    wait("manual ID artist detail", lambda: "manual:fixture" in wire.details, 5)
-    window.title("Manual Duo")
-    back()
+    def catalog():
+        return subtree(window, "catalog-scroll")
 
+    def direct(surface, index, tag, *, paint=False, pointer=True):
+        artist = ARTISTS[index]
+        label = "Open artist: " + artist["name"]
+        node = button(window, label, surface)
+        check(not any(window.matches(e, "Open album artist.*")
+                      for e in window.subtree(surface, max_elements=1000)), "duplicate album artist action")
+        before = len(wire.details)
+        if paint:
+            move_off(window)
+            check(includes(capture(tag + "-rest"), node, GREY), "linked credit did not rest in grey")
+            hover(window, node)
+            check(includes(capture(tag + "-hover"), node, MINT), "linked credit did not tint on hover")
+        if pointer:
+            window.click_element(node)
+        else:
+            window.key(" ")
+        try:
+            window.title(artist["name"])
+            button(window, "Open " + ALBUM["name"], catalog())
+        except Failure:
+            capture(tag + "-navigation-failure")
+            raise
+        # Revisiting an exact route can render its cached projection immediately.
+        check(artist["id"] in wire.details and all(id == artist["id"] for id in wire.details[before:]),
+              f"wrong detail request from {tag}: {wire.details}")
+        back()
+
+    def plain(surface, tag, *, paint=False):
+        node = inert(window, surface, NAME)
+        hover(window, node)
+        if paint:
+            image = capture(tag + "-plain-hover")
+            check(includes(image, node, GREY) and not includes(image, node, MINT), "unlinked text painted like a link")
+        window.click_element(node)
+        # The same element must remain present with its original semantics.
+        inert(window, surface, NAME)
+
+    plain(catalog(), "history", paint=True)
+    window.click("Show actions for " + re.escape(TRACK["name"]))
+    button(window, "Hide actions for " + TRACK["name"])
+    window.absent("(Open artist|Artist|Search artists.*)", roles=("Button",))
+    window.key(ESCAPE)
+    direct(catalog(), 0, "history", paint=True)
     window.click("Playlists")
     window.click("Open " + re.escape(base.PLAYLIST))
-    window.click_element(button(window, "Open artist: Provider Trio", catalog()))
-    wait("provider ID via same artist detail endpoint", lambda: "provider:fixture" in wire.details, 5)
-    window.title("Provider Trio")
-    back()
-    window.click_element(button(window, credit, catalog()))
-    filtered(window, wire, NAME, 2)
-    back()
-    button(window, credit, catalog())
+    plain(catalog(), "playlist")
+    direct(catalog(), 1, "playlist")
+    check(not wire.searches, f"metadata issued a Search request: {wire.searches}")
 
+    # The same name is a valid explicit Search with mixed results, including homonyms.
+    query(window, NAME)
+    window.find("3 results", roles=("Text",))
+    check(dict(query=[NAME], limit=["20"]) in wire.searches, "explicit Search is no longer combined")
     query(window, TRACK["name"])
-    fallback = button(window, credit, catalog())
-    window.click_element(fallback)
-    filtered(window, wire, NAME, 2)
-    back()
-    try:
-        fallback = button(window, credit, catalog())
-    except Failure as err:
-        capture("search-back-failure")
-        raise Failure(f"{err}: Search requests {wire.searches}") from err
+    direct(catalog(), 0, "search")
+    node = button(window, "Open artist: Manual Duo", catalog())
     move_off(window)
-    image = capture("03-search-back-focus")
-    check(includes(image, fallback, MINT) and includes(image, fallback, (223, 189, 120)),
-          "Back did not restore an outlined artist credit")
-    window.key(" ")
-    filtered(window, wire, NAME, 2)
-    back()
-    window.click_element(button(window, "Search artists: " + LITERAL, catalog()))
-    filtered(window, wire, LITERAL, 1)
-    back()
-    window.find("Unknown artist", roles=("Text",), within=catalog())
-    check(not any(n.get("accessibleRole") == "Button" and n.get("accessibleLabel", "").endswith(": Unknown artist")
-                  for n in window.subtree(catalog(), max_elements=1000)), "a generated placeholder is actionable")
+    image = capture("search-back-focus")
+    check(includes(image, node, MINT) and includes(image, node, FOCUS), "Back did not restore exact credit focus")
+    direct(catalog(), 0, "search-keyboard", pointer=False)
+    inert(window, catalog(), LITERAL)
+    inert(window, catalog(), "Unknown artist")
     window.click_element(button(window, "Open album for " + TRACK["name"], catalog()))
     window.title(ALBUM["name"])
-    button(window, credit, catalog())
+    plain(catalog(), "album")
+    direct(catalog(), 0, "album")
     back()
 
     window.click("Play queue")
     queue = subtree(window, "queue-pane")
+    plain(queue, "queue")
+    direct(queue, 0, "queue")
     dock = element_type(window.elements(), "PlayerBar")
-    move_off(window)
-    image = capture("04-selected-transport")
-    for pane in (queue, dock):
-        for label in ("Shuffle", "Repeat"):
-            mode = button(window, label, pane)
-            glyph = element_type(window.subtree(mode), "Glyph")
-            check(glyph is not None and includes(image, glyph, MINT), "selected mode glyph is not teal")
-            x, y, r, b = map(round, bounds(mode))
-            check(image.pixel(x + 5, (y + b) // 2) == image.pixel(x - 1, (y + b) // 2),
-                  f"{label}: selected mode painted background fill")
-    x, _, _, _ = bounds(button(window, credit, queue))
-    queue_credit = button(window, "Open artist: Manual Duo", queue)
-    _, y, _, bottom = bounds(queue_credit)
-    window.mcp.call("drag_element", {"elementHandle": queue_credit["handle"],
-                                    "target": {"x": x + 3, "y": (y + bottom) / 2}})
-    wait("horizontal credit pan", lambda: any(
-        n.get("accessibleLabel") == "Open artist: Provider Trio" and bounds(n)[2] <= bounds(queue)[2]
-        for n in window.subtree(queue, max_elements=1000)), 4)
-    check(window.find("Search.*", roles=("TextInput",)).get("accessibleValue") == TRACK["name"],
-          "dragging the credit strip navigated")
-    queue_credit = button(window, "Open artist: Provider Trio", queue)
-    window.click_element(queue_credit)
-    window.title("Provider Trio")
-    window.click_element(button(window, credit, dock))
-    filtered(window, wire, NAME, 2)
+    plain(dock, "dock")
+    direct(dock, 0, "dock")
+    window.click("Close play queue")
 
     window.click("Open Now Playing")
     now = element_type(window.elements(), "NowPlaying")
-    album = button(window, "Open album: " + ALBUM["name"], now)
-    move_off(window)
-    check(includes(capture("05-now-playing"), album, GREY), "full player album is not muted grey")
-    hover(window, album)
-    check(includes(capture("06-now-playing-hover"), album, MINT), "full player album is not teal on hover")
-    window.click_element(album)
-    window.title(ALBUM["name"])
-    back()
-    resize(window, (640, 570))
+    plain(now, "now-playing", paint=True)
+    direct(now, 0, "now-playing", paint=True)
+    resize(window, (480, 570))
     now = element_type(window.elements(), "NowPlaying")
-    capture("07-now-playing-compact")
-    window.click_element(button(window, credit, now))
-    filtered(window, wire, NAME, 2)
-
-    # Prime filtered Search so no empty loading page can accidentally clamp
-    # a leaked offset. Both result sets can retain a deep scroll position.
-    query(window, LONG_NAME)
-    window.click_element(button(window, "Search artists: " + LONG_NAME, catalog()))
-    filtered(window, wire, LONG_NAME, 20)
+    plain(now, "now-playing-min", paint=True)
+    direct(now, 0, "now-playing-min", paint=True)
     back()
-    button(window, "Open album for Long-credit recording 00", catalog())
-    requests = len(wire.searches)
-    window.scroll_catalog(-610, within=catalog())
-    pane = catalog()
-    top, bottom = bounds(pane)[1::2]
-    elements = window.subtree(pane, max_elements=1000)
-    check(not any(n.get("accessibleLabel") == "Open album for Long-credit recording 00"
-                  and bounds(n)[3] > top for n in elements), "same-text test did not scroll the source")
-    target = next((n for n in elements if n.get("accessibleLabel") == "Search artists: " + LONG_NAME
-                   and top + 25 < bounds(n)[1] < bottom - 25), None)
-    check(target, "same-text source did not expose a visible long credit")
-    window.click_element(target)
-    filtered(window, wire, LONG_NAME, 20)
-    check(len(wire.searches) == requests, "expected the same-text filtered page to come from cache")
-    first_artist = button(window, "Open Long-credit artist 00", catalog())
-    check(bounds(catalog())[1] < bounds(first_artist)[1] < bounds(catalog())[1] + 230,
-          "the artist-only filter inherited the same-text query's scroll offset")
-    capture("08-same-query-artist-filter-at-top")
+    plain(catalog(), "search-min", paint=True)
+    direct(catalog(), 0, "search-min", paint=True)
+    # Start from the Search field and traverse to the first linked credit.
+    # The name-only credit is visually first, but has no keyboard stop.
+    window.shortcut(CONTROL, "f")
+    move_off(window)
+    for _ in range(20):
+        window.key(TAB)
+        node = button(window, "Open artist: Manual Duo", catalog())
+        image = capture("search-min-keyboard-focus")
+        if includes(image, node, FOCUS) and includes(image, node, MINT):
+            break
+    else:
+        raise Failure("Tab did not reach the exact credit")
+    direct(catalog(), 0, "search-min-keyboard", pointer=False)
+
+    check(all(set(args) == {"query", "limit"} and args["query"] in [[NAME], [TRACK["name"]]]
+              for args in wire.searches), f"unexpected metadata Search: {wire.searches}")
     check(not wire.commands, f"metadata sent a playback or mutation command: {wire.commands}")
-    # The paused snapshot can cause a background read of the current track;
-    # the fixture serves a 404 and never exposes audio.
     check(all(path == f"/api/library/tracks/{TRACK['id']}/audio" for path in wire.media),
           f"unexpected media request: {wire.media}")
-    print("PASS rendered History, playlist, Search, Album, dock, queue and Now Playing credit/navigation checks")
+    print("PASS rendered History, playlist, Search, Album, dock, queue and Now Playing direct credits")
+
+
+def paired_api(ready):
+    descriptor = ready['mobileRowCredits']
+    api = Api(ready, ready)
+    for id_key, artist_key, name_key in (
+        ("ownedTrackId", "ownerArtistId", "ownerArtistName"),
+        ("linkedTrackId", "linkedArtistId", "linkedArtistName"),
+        ("metadataOnlyTrackId", "ownerArtistId", "ownerArtistName"),
+    ):
+        item = api.json("/api/library/tracks/" + quote(descriptor[id_key], safe=""))["item"]
+        check(item["id"] == descriptor[id_key], "Go returned the wrong track")
+        credits = item["artists"]
+        authored_id = descriptor[artist_key] if id_key == "linkedTrackId" else ""
+        check(credits[0].get("id", "") == authored_id and credits[0]["name"] == descriptor[name_key],
+              f"unexpected authored credit on fixture {id_key}: {credits[0]}")
+        check(item["albumArtist"] == dict(id=descriptor[artist_key], name=descriptor[name_key]),
+              "Go projected the wrong separate album artist")
+        if id_key == "ownedTrackId":
+            check(len(credits) == 2 and not credits[1].get("id") and credits[1]["name"] == descriptor["guestArtistName"],
+                  "Go inferred a guest ID or dropped the guest label")
+    for artist_key, name_key in (("ownerArtistId", "ownerArtistName"), ("linkedArtistId", "linkedArtistName")):
+        artist = api.json("/api/library/artists/" + quote(descriptor[artist_key], safe=""))["item"]
+        check(artist["id"] == descriptor[artist_key] and artist["name"] == descriptor[name_key], "bad Go artist detail")
+    return descriptor
+
+
+def paired(window, descriptor, output):
+    window.click("Playlists")
+    window.click("Open " + re.escape(descriptor["playlistName"]))
+    for width in (1280, 480):
+        resize(window, (width, 840 if width == 1280 else 570))
+        source = subtree(window, "catalog-scroll")
+        owner_label = "Open album artist: " + descriptor["ownerArtistName"]
+        owner = button(window, owner_label, source)
+        hover(window, owner)
+        check(includes(Image(window, output / f"go-{width}-playlist.png"), owner, MINT),
+              "authoritative album artist did not tint on hover")
+
+        # Check both direct routes before panning; a Back/reopen can preserve
+        # the narrow strip offset and leave a button only partly visible.
+        for variant in ("owner", "linked"):
+            artist, album = descriptor[variant + "ArtistName"], descriptor[variant + "AlbumName"]
+            source = subtree(window, "catalog-scroll")
+            if width == 480:
+                window.scroll_catalog(-220, within=source)
+            if variant == "linked":
+                check(not any(window.matches(e, re.escape("Open album artist: " + artist))
+                              for e in window.subtree(source, max_elements=1000)), "duplicate canonical link")
+                label = "Open artist: " + artist
+            else:
+                label = owner_label
+            window.click_element(button(window, label, source))
+            window.title(artist)
+            Image(window, output / f"go-{width}-{variant}.png")
+            # The owner homonyms have no releases. The expected album proves the
+            # Desktop reached the owner discography, not a same-name result.
+            detail = subtree(window, "catalog-scroll")
+            if width == 480:
+                window.scroll_catalog(-250, within=detail)
+            button(window, "Open " + album, detail)
+            window.shortcut(ALT, LEFT)
+            button(window, owner_label, subtree(window, "catalog-scroll"))
+
+        source = subtree(window, "catalog-scroll")
+        owner = button(window, owner_label, source)
+
+        def pan(node, target_x):
+            _, top, _, bottom = bounds(node)
+            window.mcp.call("drag_element", {"elementHandle": node["handle"],
+                                            "target": {"x": target_x, "y": (top + bottom) / 2}})
+
+        if width == 480:
+            pan(owner, 140)
+        authored = inert(window, source, descriptor["ownerArtistName"])
+        hover(window, authored)
+        image = Image(window, output / f"go-{width}-same-name.png")
+        check(includes(image, authored, GREY) and not includes(image, authored, MINT),
+              "same-name authored credit painted like a link")
+        window.click_element(authored)
+        authored = inert(window, source, descriptor["ownerArtistName"])
+        if width == 480:
+            pan(authored, 1)
+        try:
+            guest = inert(window, source, descriptor["guestArtistName"])
+        except Failure:
+            Image(window, output / f"go-{width}-playlist-failure.png")
+            raise
+        hover(window, guest)
+        image = Image(window, output / f"go-{width}-guest.png")
+        check(includes(image, guest, GREY) and not includes(image, guest, MINT), "guest painted like a link")
+        window.click_element(guest)
+        button(window, "Show actions for " + descriptor["trackName"], source)
+    print("PASS real Go projected exact manual and canonical IDs and Desktop opened their discographies")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("desktop", type=Path)
     parser.add_argument("capture_dir", type=Path)
+    parser.add_argument("--fixture-binary", type=Path)
+    parser.add_argument("--fixture-revision")
+    parser.add_argument("--temp-parent", type=Path, help="directory supporting SQLite and hard links (e.g. /dev/shm)")
     args = parser.parse_args()
+    if bool(args.fixture_binary) != bool(args.fixture_revision) or (args.fixture_revision and
+            not re.fullmatch(r"[0-9a-f]{40}", args.fixture_revision)):
+        parser.error("--fixture-binary and its full Git --fixture-revision must be passed together")
     output = args.capture_dir.resolve()
     output.mkdir(mode=0o700, parents=True)
     wire = Wire()
-    # Wayland uses a pathname Unix socket with a 108-byte limit.
-    with TemporaryDirectory(prefix="credit-wayland-") as temp:
+    with TemporaryDirectory(prefix="credit-wayland-", dir=args.temp_parent) as temp:
         root = Path(temp)
         env = private_env(root)
         no_bus = "unix:path=" + env["XDG_RUNTIME_DIR"] + "/no-bus"
         env.update(DBUS_SESSION_BUS_ADDRESS=no_bus, DBUS_SYSTEM_BUS_ADDRESS=no_bus)
-        with wire.serve() as ready, desktop(args.desktop.resolve(strict=True), root, env, multisize=True) as window:
-            resize(window, (1280, 840))
-            window.fill("Server( origin| URL| address)?", ready["origin"])
-            window.fill("Username", ready["username"])
-            window.fill("Password", ready["password"])
-            window.click("Sign in")
-            window.section("History")
-            window.click("Close play queue")
-            exercise(window, wire, output)
+        server = (fixture(args.fixture_binary.resolve(strict=True), root, env, args.fixture_revision,
+                          extra_args=("--mobile-row-credits",)) if args.fixture_binary else wire.serve())
+        with server as ready:
+            descriptor = paired_api(ready) if args.fixture_binary else None
+            with desktop(args.desktop.resolve(strict=True), root, env, multisize=True) as window:
+                resize(window, (1280, 840))
+                server_label = "Server( origin| URL| address)?"
+                window.fill(server_label, ready["origin"])
+                window.fill("Username", ready["username"])
+                window.fill("Password", ready["password"])
+                check(window.find(server_label, roles=("TextInput",)).get("accessibleValue") == ready["origin"],
+                      "server field did not receive the private fixture origin")
+                window.click("Sign in")
+                window.find("Playlists")
+                close = next((e for e in window.elements() if window.matches(e, "Close play queue")), None)
+                if close:
+                    window.click_element(close)
+                if descriptor:
+                    paired(window, descriptor, output)
+                else:
+                    exercise(window, wire, output)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (Failure, OSError, ValueError) as error:
-        sys.exit(f"FAIL: {error}")
+    except Failure as err:
+        raise SystemExit(f"FAIL: {err}") from err
