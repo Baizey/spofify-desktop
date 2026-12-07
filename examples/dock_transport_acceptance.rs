@@ -18,6 +18,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_now_credits(ModelRc::new(VecModel::from(vec![ArtistCredit {
         id: "ensemble".into(),
         name: "Synthetic ensemble".into(),
+        album_artist: false,
     }])));
     ui.set_now_album_id("fixture-album".into());
     ui.set_now_album_name("Synthetic album".into());

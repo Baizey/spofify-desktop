@@ -2559,6 +2559,37 @@ mod tests {
     }
 
     #[test]
+    fn queue_album_artist_is_separate_read_only_metadata_and_dedupes_by_id() {
+        let mut track: socket::Track = serde_json::from_value(serde_json::json!({
+            "id": "recording", "key": 1, "order": 1, "intent": "low",
+            "artists": [{"name": "Same name"}],
+            "albumArtist": {"id": "exact-owner", "name": "Same name"}
+        }))
+        .unwrap();
+        let credits = online_credit_views(&track);
+        assert_eq!(credits.len(), 2);
+        assert!(credits[0].album_artist);
+        assert_eq!(credits[0].id, "exact-owner");
+        assert!(credits[1].id.is_empty());
+        assert_eq!(artist_subtitle(&credits), "Same name");
+        assert!(
+            serde_json::to_value(&track)
+                .unwrap()
+                .get("albumArtist")
+                .is_none()
+        );
+        track.artists.push(socket::Artist {
+            id: Some("exact-owner".into()),
+            name: "Different label".into(),
+        });
+        assert!(
+            online_credit_views(&track)
+                .iter()
+                .all(|credit| !credit.album_artist)
+        );
+    }
+
+    #[test]
     fn queue_projection_detects_track_identity_album_and_credit_changes() {
         let entry = || QueueEntryView {
             key: "7".into(),
@@ -2876,7 +2907,9 @@ mod tests {
             name: "Saved fixture".into(),
             kind: "track".into(),
             artists: String::new(),
+            artist_credits: vec![],
             album_artist: None,
+            album_id: String::new(),
             album_name: String::new(),
             duration_ms: 10000,
             has_audio: true,

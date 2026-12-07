@@ -33,7 +33,10 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use crate::{
     api::{
         Api, ApiError, Item, Session,
-        catalog::{ArtistCredit, valid_album_artist},
+        catalog::{
+            ArtistCredit, MAX_SAVED_ARTIST_CREDITS, segment_id, valid_album_artist,
+            valid_artist_credit,
+        },
     },
     audio_input::AudioInput,
     storage::{self as local_storage, DIR_FLAGS},
@@ -64,7 +67,9 @@ impl SavedProof {
             .is_ok_and(|after| unchanged_entry(&self.stat, &after))
     }
 }
-const MAX_HEADER: usize = 16 * 1024;
+// Bound the existing display strings plus the 32 structured manual credits,
+// including JSON escaping. Old headers simply have no structured fields.
+const MAX_HEADER: usize = 128 * 1024;
 const MAGIC: &[u8; 8] = b"SPOFDL01";
 const PREFIX_BYTES: usize = 12;
 const LOCK: &str = ".download-lock";
@@ -1302,8 +1307,12 @@ struct Track {
     id: String,
     name: String,
     artists: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    artist_credits: Vec<ArtistCredit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     album_artist: Option<ArtistCredit>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    album_id: String,
     album_name: String,
     duration_ms: u64,
     track_number: u32,
@@ -1315,7 +1324,9 @@ impl From<&Item> for Track {
             id: item.id.clone(),
             name: item.name.clone(),
             artists: item.artists.clone(),
+            artist_credits: item.artist_credits.clone(),
             album_artist: item.album_artist.clone(),
+            album_id: item.album_id.clone(),
             album_name: item.album_name.clone(),
             duration_ms: item.duration_ms,
             track_number: item.track_number,
@@ -1330,7 +1341,9 @@ impl Track {
             name: self.name,
             kind: "track".into(),
             artists: self.artists,
+            artist_credits: self.artist_credits,
             album_artist: self.album_artist,
+            album_id: self.album_id,
             album_name: self.album_name,
             duration_ms: self.duration_ms,
             has_audio: true,
@@ -1342,10 +1355,11 @@ impl Track {
     fn validate_item(item: &Item) -> Result<(), Error> {
         if item.kind != "track"
             || !item.has_audio
-            || item
-                .album_artist
-                .as_ref()
-                .is_some_and(|owner| !valid_album_artist(owner))
+            || !valid_artist_refs(
+                &item.album_id,
+                &item.artist_credits,
+                item.album_artist.as_ref(),
+            )
             || !valid_track_fields(
                 &item.id,
                 &item.name,
@@ -1362,17 +1376,31 @@ impl Track {
     }
 
     fn valid(&self) -> bool {
-        self.album_artist.as_ref().is_none_or(valid_album_artist)
-            && valid_track_fields(
-                &self.id,
-                &self.name,
-                &self.artists,
-                &self.album_name,
-                self.duration_ms,
-                self.track_number,
-                self.disc_number,
-            )
+        valid_artist_refs(
+            &self.album_id,
+            &self.artist_credits,
+            self.album_artist.as_ref(),
+        ) && valid_track_fields(
+            &self.id,
+            &self.name,
+            &self.artists,
+            &self.album_name,
+            self.duration_ms,
+            self.track_number,
+            self.disc_number,
+        )
     }
+}
+
+fn valid_artist_refs(
+    album_id: &str,
+    artists: &[ArtistCredit],
+    owner: Option<&ArtistCredit>,
+) -> bool {
+    (album_id.is_empty() || segment_id(album_id))
+        && artists.len() <= MAX_SAVED_ARTIST_CREDITS
+        && artists.iter().all(valid_artist_credit)
+        && owner.is_none_or(valid_album_artist)
 }
 
 fn open_entry(dir: &OwnedFd, name: &str, scope: &Scope) -> Result<(File, Header, u64), Error> {
@@ -1574,12 +1602,54 @@ mod tests {
     fn api(url: &str) -> Api {
         Api::new(Origin::parse(url).unwrap()).unwrap()
     }
+    #[test]
+    fn downloaded_album_artist_and_authored_id_survive_cold_header_reload() {
+        let owner = ArtistCredit {
+            id: "real-owner".into(),
+            name: "Album artist label".into(),
+        };
+        let authored = ArtistCredit {
+            id: owner.id.clone(),
+            name: "Authored alias".into(),
+        };
+        let mut item = track("cold").item();
+        item.album_id = "exact-album".into();
+        item.album_artist = Some(owner.clone());
+        item.artist_credits = vec![
+            authored.clone(),
+            ArtistCredit {
+                id: String::new(),
+                name: "Guest".into(),
+            },
+        ];
+        Track::validate_item(&item).unwrap();
+        let persisted = serde_json::to_vec(&Track::from(&item)).unwrap();
+        let header: Track = serde_json::from_slice(&persisted).unwrap();
+        assert!(header.valid());
+        let read = header.item();
+        assert_eq!(read.album_id, "exact-album");
+        assert_eq!(read.album_artist, Some(owner));
+        assert_eq!(read.artist_credits[0], authored);
+        let music = crate::pages::MusicMetadata::track_credits(
+            &read.artist_credits,
+            read.album_artist.as_ref(),
+        );
+        assert_eq!(
+            music.credits[0].target,
+            Some(crate::pages::Route::Artist("real-owner".into()))
+        );
+        assert_eq!(music.credits[1].target, None);
+        assert_eq!(music.album_artist_action(), None);
+    }
+
     fn track(id: &str) -> Track {
         Track {
             id: id.into(),
             name: "Fixture track".into(),
             artists: "Fixture artist".into(),
+            artist_credits: Vec::new(),
             album_artist: None,
+            album_id: String::new(),
             album_name: String::new(),
             duration_ms: 10,
             track_number: 1,

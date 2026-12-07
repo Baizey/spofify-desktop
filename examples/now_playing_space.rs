@@ -117,6 +117,7 @@ fn select(ui: &AppWindow, selected: usize) {
     let credit = model(vec![ArtistCredit {
         id: "lantern-house-artist".into(),
         name: ARTIST.into(),
+        album_artist: false,
     }]);
     // Leave the outgoing lyrics bound to their old ID until the driver releases
     // delivery. AppWindow must hide them during the new track's loading state.

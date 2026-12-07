@@ -994,11 +994,16 @@ fn catalog_row(item: CatalogItem, context: Option<&Arc<PlaybackContext>>) -> Row
                     name: row.title.clone(),
                     kind: row.kind.clone(),
                     artists: row.subtitle.clone(),
-                    album_artist: catalog::distinct_album_artist(
-                        item.album_artist.as_ref(),
+                    artist_credits: catalog::saved_artist_credits(
                         &item.artists,
-                    )
-                    .cloned(),
+                        item.album_artist.as_ref(),
+                    ),
+                    album_artist: item.album_artist.clone(),
+                    album_id: if catalog::segment_id(&item.album_id) {
+                        item.album_id.clone()
+                    } else {
+                        String::new()
+                    },
                     album_name: ui_text(&item.album_name),
                     duration_ms: item.duration_ms,
                     has_audio: true,
@@ -1450,6 +1455,58 @@ mod tests {
         let multibyte = "音".repeat(190);
         assert_eq!(artist_label(&multibyte), multibyte);
         assert_eq!(legacy_artist_label("Unknown artist"), "");
+    }
+
+    #[test]
+    fn album_artist_survives_cache_without_identifying_same_name_credit() {
+        let owner = ArtistCredit {
+            id: "manual-owner".into(),
+            name: "Same name".into(),
+        };
+        let mut item = track();
+        item.artists = vec![
+            ArtistCredit {
+                id: "".into(),
+                name: owner.name.clone(),
+            },
+            ArtistCredit {
+                id: "homonym".into(),
+                name: owner.name.clone(),
+            },
+        ];
+        item.album_artist = Some(owner.clone());
+        let cached: CatalogItem =
+            serde_json::from_slice(&serde_json::to_vec(&item).unwrap()).unwrap();
+        let row = catalog_row(cached, None);
+        assert_eq!(row.music.credits[0].target, None);
+        assert_eq!(
+            row.music.credits[1].target,
+            Some(Route::Artist("homonym".into()))
+        );
+        assert_eq!(
+            row.music.album_artist_action(),
+            Some(("manual-owner", "Same name"))
+        );
+        assert_eq!(row.item.unwrap().album_artist, Some(owner.clone()));
+
+        // A different display name for the same ID still suppresses the extra action.
+        item.artists.push(ArtistCredit {
+            id: owner.id,
+            name: "Alias".into(),
+        });
+        let row = catalog_row(item, None);
+        assert_eq!(row.music.album_artist_action(), None);
+        let saved = row.item.unwrap();
+        assert_eq!(
+            saved.album_artist.as_ref().map(|artist| artist.id.as_str()),
+            Some("manual-owner")
+        );
+        assert!(
+            saved
+                .artist_credits
+                .iter()
+                .any(|artist| artist.id == "manual-owner")
+        );
     }
 
     #[test]

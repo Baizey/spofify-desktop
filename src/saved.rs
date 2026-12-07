@@ -129,7 +129,10 @@ pub async fn page(access: &Access) -> Result<Page, ApiError> {
                 playable: true,
                 id: item.id.clone(),
                 key: RowKey::Track(item.id.clone()),
-                music: MusicMetadata::track_credits(&[], item.album_artist.as_ref()),
+                music: MusicMetadata::track_credits(
+                    &item.artist_credits,
+                    item.album_artist.as_ref(),
+                ),
                 item: Some(item),
                 local_recording: Some(download.recording),
                 ..Row::default()
@@ -414,7 +417,9 @@ mod tests {
                 name: id.into(),
                 kind: "track".into(),
                 artists: String::new(),
+                artist_credits: vec![],
                 album_artist: None,
+                album_id: String::new(),
                 album_name: String::new(),
                 duration_ms: 0,
                 has_audio: true,

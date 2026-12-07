@@ -61,6 +61,7 @@ impl Default for PageRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtistCredit {
     /// Empty for a name-only credit; it has no detail ID.
+    #[serde(default)]
     pub id: String,
     pub name: String,
 }
@@ -73,15 +74,41 @@ pub struct Coverage {
     pub albums: u64,
 }
 
-pub(crate) fn distinct_album_artist<'a>(
-    owner: Option<&'a ArtistCredit>,
-    credits: &[ArtistCredit],
-) -> Option<&'a ArtistCredit> {
-    owner.filter(|owner| valid_album_artist(owner) && !credits.iter().any(|a| a.id == owner.id))
+pub(crate) fn valid_artist_credit(credit: &ArtistCredit) -> bool {
+    (credit.id.is_empty() || valid_id(&credit.id))
+        && (credit.name.is_empty() || valid_text(&credit.name, 1024))
 }
 
 pub(crate) fn valid_album_artist(owner: &ArtistCredit) -> bool {
-    segment_id(&owner.id) && (owner.name.is_empty() || valid_text(&owner.name, 1024))
+    segment_id(&owner.id) && valid_artist_credit(owner)
+}
+
+pub(crate) const MAX_SAVED_ARTIST_CREDITS: usize = 32;
+
+pub(crate) fn saved_artist_credits(
+    credits: &[ArtistCredit],
+    owner: Option<&ArtistCredit>,
+) -> Vec<ArtistCredit> {
+    let Some(owner) = owner else {
+        return Vec::new();
+    };
+    // Manual sources allow 32 authors. If a legacy row exceeds that bound,
+    // still retain the exact owner credit (if authored) for UI deduplication.
+    let mut saved: Vec<_> = credits
+        .iter()
+        .take(MAX_SAVED_ARTIST_CREDITS)
+        .cloned()
+        .collect();
+    if credits.len() > saved.len()
+        && !saved.iter().any(|credit| credit.id == owner.id)
+        && let Some(authored) = credits[saved.len()..]
+            .iter()
+            .find(|credit| credit.id == owner.id)
+        && let Some(last) = saved.last_mut()
+    {
+        *last = authored.clone();
+    }
+    saved
 }
 
 /// Positive presentation projection only; no filesystem paths or external URLs.
@@ -411,10 +438,7 @@ impl WireItem {
             } else {
                 !optional_text(&name, 1024)
             })
-            || self.artists.iter().any(|a| {
-                // Empty names are legal on catalog references with a saved ID.
-                (!a.id.is_empty() && !valid_id(&a.id)) || !optional_text(&a.name, 1024)
-            })
+            || self.artists.iter().any(|a| !valid_artist_credit(a))
             || self.album_artist.as_ref().is_some_and(|artist| {
                 self.kind != CatalogKind::Track || metadata_missing || !valid_album_artist(artist)
             })
