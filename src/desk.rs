@@ -689,7 +689,7 @@ fn page_key(route: &Route, keys: Option<&RandomState>) -> String {
 fn label(route: &Route) -> &'static str {
     match route {
         Route::History => "History",
-        Route::Search(_) | Route::ArtistSearch(_) => "Search",
+        Route::Search(_) => "Search",
         Route::Playlists => "Playlists",
         Route::Picker(_) => "Add to a playlist",
         Route::Offline => "Downloads",
@@ -2670,7 +2670,7 @@ impl Browser {
             visit.page.map(|page| (page, visit.continuation))
         });
         let retry_personal = !changed && self.error && matches!(next, Route::Playlist(_));
-        if (back || add_songs || matches!(next, Route::ArtistSearch(_)))
+        if (back || add_songs)
             && let Some(query) = next.search_query()
         {
             let query = query.to_owned();
@@ -2926,11 +2926,9 @@ impl Browser {
                 }
                 Route::Offline => downloads_page(&access).await,
                 Route::SavedCollection(id) => playlist_browser::detail(&access, id).await,
-                Route::Search(_) | Route::ArtistSearch(_) | Route::Album(_) | Route::Artist(_) => {
-                    saved::inventory(&access).await.map(|records| {
-                        catalog_page(&next, &records, &known, history.as_ref(), false)
-                    })
-                }
+                Route::Search(_) | Route::Album(_) | Route::Artist(_) => saved::inventory(&access)
+                    .await
+                    .map(|records| catalog_page(&next, &records, &known, history.as_ref(), false)),
                 _ => Ok(Page::default()),
             }
             .map(|page| {
@@ -3285,7 +3283,7 @@ impl Browser {
         if offline && !page.local_audio && !saved_route(&route) {
             return; // The previous online projection may still be painted, but is inert.
         }
-        let is_credit = matches!(op.as_str(), "album" | "artist" | "artist-search");
+        let is_credit = matches!(op.as_str(), "album" | "artist");
         let saved_action = saved_route(&route) && matches!(op.as_str(), "play" | "queue");
         let local_action = offline
             && (saved_action || page.local_audio && matches!(op.as_str(), "play" | "queue"));
@@ -3308,7 +3306,7 @@ impl Browser {
             return;
         }
         if is_credit {
-            if let Some(target) = pages::credit_route(&op, &val).filter(|target| *target != route) {
+            if let Some(target) = pages::music_route(&op, &val).filter(|target| *target != route) {
                 let origin = i.title_origin.filter(|origin| {
                     origin.source != TitleSource::Playlist
                         || origin.playlist_index(&page.rows, &route).is_some()
@@ -3964,7 +3962,7 @@ fn catalog_page(
         .collect();
     let mut page = crate::local_catalog::project(route, &items, known, recent).unwrap_or_default();
     if route.search_query().is_some_and(|q| !q.trim().is_empty()) {
-        page.subtitle = pages::search_count(route, page.rows.len() as u64);
+        page.subtitle = pages::search_count(page.rows.len() as u64);
     }
     if resolve_artist_tracks && let Route::Artist(id) = route {
         page.rows = crate::local_catalog::artist_tracks(id, &items, known, recent);
