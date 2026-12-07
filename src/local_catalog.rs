@@ -87,6 +87,16 @@ pub(crate) fn project(
             let artist = known.artists.get(id.as_str());
             let title = artist
                 .and_then(|artist| artist.display.name())
+                .or_else(|| {
+                    verified
+                        .keys()
+                        .filter_map(|track| {
+                            let owner = local_track(verified, track)?.album_artist.as_ref()?;
+                            (owner.id == *id && !owner.name.is_empty())
+                                .then_some(owner.name.as_str())
+                        })
+                        .min()
+                })
                 .unwrap_or("Artist");
             let rows = artist
                 .into_iter()
@@ -510,7 +520,12 @@ impl<'a> Known<'a> {
             .and_then(|links| links.display_credits)
             .map(|credits| self.local_credits(credits))
             .unwrap_or_default();
-        MusicMetadata { credits, album }
+        MusicMetadata {
+            credits,
+            album,
+            album_artist: MusicMetadata::track_credits(&[], item.album_artist.as_ref())
+                .album_artist,
+        }
     }
 
     fn track_row(&self, item: &Item) -> Row {
@@ -549,7 +564,7 @@ impl<'a> Known<'a> {
             .unwrap_or_default();
         MusicMetadata {
             credits,
-            album: None,
+            ..MusicMetadata::default()
         }
     }
 
@@ -771,6 +786,7 @@ mod tests {
             name: format!("Recording {id}"),
             kind: "track".into(),
             artists: "Fixture Duo".into(),
+            album_artist: None,
             album_name: "Fixture Release".into(),
             duration_ms: 64_000,
             has_audio: true,
@@ -799,6 +815,7 @@ mod tests {
                     target: Some(Route::Album(id.into())),
                     name: "Fixture Release".into(),
                 }),
+                album_artist: None,
                 credits: artist
                     .into_iter()
                     .map(|id| Credit {
@@ -1249,6 +1266,7 @@ mod tests {
                 name: item.album_name,
                 target: Some(Route::Album("saved-album".into())),
             }),
+            album_artist: None,
         };
         let mut row = Row {
             music: stored.clone(),

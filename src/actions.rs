@@ -1187,6 +1187,7 @@ mod tests {
             id: "same-track".into(),
             name: "Same track".into(),
             artists: Vec::new(),
+            album_artist: None,
             genres: Vec::new(),
             album_id: String::new(),
             album_name: String::new(),

@@ -874,6 +874,7 @@ fn artist_credits(
             ArtistCredit {
                 id: id.into(),
                 name: pages::artist_label(name).into(),
+                album_artist: false,
             }
         })
         .collect();
@@ -885,8 +886,19 @@ fn artist_credits(
             credits.push(ArtistCredit {
                 id: Default::default(),
                 name: name.into(),
+                album_artist: false,
             });
         }
+    }
+    if let Some((id, name)) = music.album_artist_action() {
+        credits.insert(
+            0,
+            ArtistCredit {
+                id: id.into(),
+                name: name.into(),
+                album_artist: true,
+            },
+        );
     }
     ModelRc::new(VecModel::from(credits))
 }
@@ -4451,6 +4463,7 @@ mod tests {
                 name: id.into(),
                 kind: "track".into(),
                 artists: "Artist".into(),
+                album_artist: None,
                 album_name: "Album".into(),
                 has_audio: true,
                 duration_ms: 1000,

@@ -31,7 +31,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 use crate::{
-    api::{Api, ApiError, Item, Session},
+    api::{
+        Api, ApiError, Item, Session,
+        catalog::{ArtistCredit, valid_album_artist},
+    },
     audio_input::AudioInput,
     storage::{self as local_storage, DIR_FLAGS},
 };
@@ -1299,6 +1302,8 @@ struct Track {
     id: String,
     name: String,
     artists: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    album_artist: Option<ArtistCredit>,
     album_name: String,
     duration_ms: u64,
     track_number: u32,
@@ -1310,6 +1315,7 @@ impl From<&Item> for Track {
             id: item.id.clone(),
             name: item.name.clone(),
             artists: item.artists.clone(),
+            album_artist: item.album_artist.clone(),
             album_name: item.album_name.clone(),
             duration_ms: item.duration_ms,
             track_number: item.track_number,
@@ -1324,6 +1330,7 @@ impl Track {
             name: self.name,
             kind: "track".into(),
             artists: self.artists,
+            album_artist: self.album_artist,
             album_name: self.album_name,
             duration_ms: self.duration_ms,
             has_audio: true,
@@ -1335,6 +1342,10 @@ impl Track {
     fn validate_item(item: &Item) -> Result<(), Error> {
         if item.kind != "track"
             || !item.has_audio
+            || item
+                .album_artist
+                .as_ref()
+                .is_some_and(|owner| !valid_album_artist(owner))
             || !valid_track_fields(
                 &item.id,
                 &item.name,
@@ -1351,15 +1362,16 @@ impl Track {
     }
 
     fn valid(&self) -> bool {
-        valid_track_fields(
-            &self.id,
-            &self.name,
-            &self.artists,
-            &self.album_name,
-            self.duration_ms,
-            self.track_number,
-            self.disc_number,
-        )
+        self.album_artist.as_ref().is_none_or(valid_album_artist)
+            && valid_track_fields(
+                &self.id,
+                &self.name,
+                &self.artists,
+                &self.album_name,
+                self.duration_ms,
+                self.track_number,
+                self.disc_number,
+            )
     }
 }
 
@@ -1567,6 +1579,7 @@ mod tests {
             id: id.into(),
             name: "Fixture track".into(),
             artists: "Fixture artist".into(),
+            album_artist: None,
             album_name: String::new(),
             duration_ms: 10,
             track_number: 1,

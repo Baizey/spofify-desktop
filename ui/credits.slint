@@ -1,15 +1,21 @@
 import { Caption, Theme } from "theme.slint";
 
-export struct ArtistCredit { id: string, name: string }
+export struct ArtistCredit { id: string, name: string, album-artist: bool }
 
 export global CreditTarget {
     public pure function artist-key(credit: ArtistCredit) -> string {
         return "artist:" + credit.id;
     }
     public pure function display-name(credit: ArtistCredit) -> string {
+        if credit.album-artist {
+            return credit.name == "" ? "Album artist" : "Album artist: " + credit.name;
+        }
         return credit.name != "" ? credit.name : credit.id == "" ? "Unknown artist" : "Artist details";
     }
     public pure function artist-label(credit: ArtistCredit) -> string {
+        if credit.album-artist {
+            return credit.name == "" ? "Open album artist" : "Open album artist: " + credit.name;
+        }
         return credit.name == "" ? "Open artist details" : "Open artist: " + credit.name;
     }
 }
@@ -53,6 +59,7 @@ component CreditName inherits Rectangle {
             }
             clicked => {
                 if self.pressed-credit.id == root.credit.id && self.pressed-credit.name == root.credit.name
+                    && self.pressed-credit.album-artist == root.credit.album-artist
                     && self.pressed-scope == root.click-scope {
                     key.focus(); root.activated(root.credit);
                 }
@@ -241,6 +248,7 @@ component DetailCredit inherits Text {
             }
             clicked => {
                 if self.pressed-credit.id == root.credit.id && self.pressed-credit.name == root.credit.name
+                    && self.pressed-credit.album-artist == root.credit.album-artist
                     && self.pressed-scope == root.click-scope {
                     key.focus(); root.activated(root.credit);
                 }

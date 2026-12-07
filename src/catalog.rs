@@ -73,6 +73,17 @@ pub struct Coverage {
     pub albums: u64,
 }
 
+pub(crate) fn distinct_album_artist<'a>(
+    owner: Option<&'a ArtistCredit>,
+    credits: &[ArtistCredit],
+) -> Option<&'a ArtistCredit> {
+    owner.filter(|owner| valid_album_artist(owner) && !credits.iter().any(|a| a.id == owner.id))
+}
+
+pub(crate) fn valid_album_artist(owner: &ArtistCredit) -> bool {
+    segment_id(&owner.id) && (owner.name.is_empty() || valid_text(&owner.name, 1024))
+}
+
 /// Positive presentation projection only; no filesystem paths or external URLs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogItem {
@@ -80,6 +91,7 @@ pub struct CatalogItem {
     pub id: String,
     pub name: String,
     pub artists: Vec<ArtistCredit>,
+    pub album_artist: Option<ArtistCredit>,
     pub genres: Vec<String>,
     pub album_id: String,
     pub album_name: String,
@@ -347,6 +359,7 @@ pub(crate) struct WireItem {
     name: Option<String>,
     #[serde(default)]
     artists: Vec<ArtistCredit>,
+    album_artist: Option<ArtistCredit>,
     #[serde(default)]
     genres: Vec<String>,
     #[serde(default)]
@@ -402,6 +415,9 @@ impl WireItem {
                 // Empty names are legal on catalog references with a saved ID.
                 (!a.id.is_empty() && !valid_id(&a.id)) || !optional_text(&a.name, 1024)
             })
+            || self.album_artist.as_ref().is_some_and(|artist| {
+                self.kind != CatalogKind::Track || metadata_missing || !valid_album_artist(artist)
+            })
             || self.genres.len() > 128
             || self.genres.iter().any(|g| !valid_text(g, 1024))
             || (!self.album_id.is_empty() && !valid_id(&self.album_id))
@@ -430,6 +446,7 @@ impl WireItem {
             id: self.id,
             name,
             artists: self.artists,
+            album_artist: self.album_artist,
             genres: self.genres,
             album_id: self.album_id,
             album_name: self.album_name,

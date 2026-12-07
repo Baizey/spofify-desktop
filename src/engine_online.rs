@@ -2,8 +2,8 @@
 //! authorizes the native executor. The optimistic controller is never an input
 //! to that executor.
 use super::{
-    Engine, PlayerView, QueueEntryView, Reply, artist_subtitle, context_kind, credit_views,
-    metadata_id, native,
+    Engine, PlayerView, QueueEntryView, Reply, artist_subtitle, context_kind, metadata_id, native,
+    online_credit_views,
 };
 use crate::{
     DeviceRow,
@@ -1086,6 +1086,7 @@ impl Engine {
                             name: credit.name,
                         })
                         .collect(),
+                    album_artist: None,
                     album_name: t.album_name.clone(),
                     album_id: super::local_album(t),
                     duration: t.duration,
@@ -1182,7 +1183,7 @@ impl Engine {
         if let Some(track) = pos.and_then(|i| state.queue.get(i)) {
             p.track = track.id.clone();
             p.title = track.name.clone();
-            p.credits = credit_views(&track.artists);
+            p.credits = online_credit_views(track);
             p.detail = artist_subtitle(&p.credits);
             p.album = metadata_id(&track.album_id).into();
             p.album_name = track.album_name.clone();
@@ -1242,10 +1243,10 @@ impl Engine {
                 key: t.key.to_string(),
                 track_id: t.id.clone(),
                 title: t.name.clone(),
-                subtitle: artist_subtitle(&credit_views(&t.artists)),
+                subtitle: artist_subtitle(&online_credit_views(t)),
                 album_name: t.album_name.clone(),
                 album_id: metadata_id(&t.album_id).into(),
-                credits: credit_views(&t.artists),
+                credits: online_credit_views(t),
                 current: pos == Some(i),
                 upcoming: pos.is_some_and(|p| i > p),
             })
@@ -1736,6 +1737,7 @@ mod tests {
                 order: 1,
                 duration: 1.0,
                 artists: vec![],
+                album_artist: None,
                 album_name: String::new(),
                 album_id: String::new(),
                 intent: socket::Intent::Low,

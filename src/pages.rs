@@ -128,23 +128,47 @@ pub struct Credit {
 pub struct MusicMetadata {
     pub credits: Vec<Credit>,
     pub album: Option<Credit>,
+    /// Album-owner relation, independent of the authored track credits.
+    pub album_artist: Option<Credit>,
 }
 
 impl MusicMetadata {
+    pub(crate) fn album_artist_action(&self) -> Option<(&str, &str)> {
+        let owner = self.album_artist.as_ref()?;
+        let route @ Route::Artist(id) = owner.target.as_ref()? else {
+            return None;
+        };
+        (catalog::segment_id(id)
+            && !self
+                .credits
+                .iter()
+                .any(|c| c.target.as_ref() == Some(route)))
+        .then_some((id, &owner.name))
+    }
+
+    pub(crate) fn track_credits(
+        artists: &[catalog::ArtistCredit],
+        owner: Option<&catalog::ArtistCredit>,
+    ) -> Self {
+        let to_credit = |credit: &catalog::ArtistCredit| Credit {
+            // Keep a missing name missing; Slint supplies fallback copy.
+            name: artist_label(&credit.name),
+            target: music_route("artist", &credit.id),
+        };
+        Self {
+            credits: artists.iter().map(to_credit).collect(),
+            album_artist: owner
+                .map(to_credit)
+                .filter(|credit| credit.target.is_some()),
+            album: None,
+        }
+    }
+
     fn from_catalog(item: &CatalogItem) -> Self {
-        let credits = item
-            .artists
-            .iter()
-            .map(|credit| Credit {
-                // Keep a missing name missing. Slint supplies fallback copy;
-                // a real artist can have exactly the same displayed spelling.
-                name: artist_label(&credit.name),
-                target: music_route("artist", &credit.id),
-            })
-            .collect();
+        let mut music = Self::track_credits(&item.artists, item.album_artist.as_ref());
         // A release card already opens its own album; its metadata only links
         // the credited artists, not its own title.
-        let album = (item.kind == CatalogKind::Track)
+        music.album = (item.kind == CatalogKind::Track)
             .then(|| {
                 let name = ui_text(&item.album_name);
                 let target = music_route("album", &item.album_id);
@@ -158,7 +182,7 @@ impl MusicMetadata {
                 })
             })
             .flatten();
-        Self { credits, album }
+        music
     }
 }
 
@@ -970,6 +994,11 @@ fn catalog_row(item: CatalogItem, context: Option<&Arc<PlaybackContext>>) -> Row
                     name: row.title.clone(),
                     kind: row.kind.clone(),
                     artists: row.subtitle.clone(),
+                    album_artist: catalog::distinct_album_artist(
+                        item.album_artist.as_ref(),
+                        &item.artists,
+                    )
+                    .cloned(),
                     album_name: ui_text(&item.album_name),
                     duration_ms: item.duration_ms,
                     has_audio: true,
@@ -1341,6 +1370,7 @@ mod tests {
                     name: "Guest".into(),
                 },
             ],
+            album_artist: None,
             genres: vec![],
             album_id: "album%2F1".into(),
             album_name: "Album".into(),

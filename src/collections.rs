@@ -26,7 +26,11 @@ use rustix::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    api::{ApiError, Item, PAGE_SIZE, library::PlaylistKind},
+    api::{
+        ApiError, Item, PAGE_SIZE,
+        catalog::{ArtistCredit, valid_album_artist},
+        library::PlaylistKind,
+    },
     desk::Access,
     offline::{self, Download, OfflineStore},
     pages::{self, Credit, MusicMetadata, Page, Route, Row, RowKey},
@@ -243,7 +247,7 @@ pub(crate) fn local_track_row(download: &Download, key: RowKey, position: u64) -
                 name: album_name,
                 target: None,
             }),
-            ..MusicMetadata::default()
+            ..MusicMetadata::track_credits(&[], item.album_artist.as_ref())
         },
         key,
         position: Some(position),
@@ -1103,6 +1107,7 @@ struct WireTrack {
     has_audio: bool,
     #[serde(default)]
     artists: Vec<WireArtist>,
+    album_artist: Option<ArtistCredit>,
     #[serde(default)]
     album_name: String,
     #[serde(default)]
@@ -1114,6 +1119,8 @@ struct WireTrack {
 }
 #[derive(Deserialize)]
 struct WireArtist {
+    #[serde(default)]
+    id: String,
     name: String,
 }
 
@@ -1124,6 +1131,10 @@ impl WireTrack {
             || !valid_title(&self.name)
             || self.artists.len() > 32
             || self.artists.iter().any(|a| !valid_title(&a.name))
+            || self
+                .album_artist
+                .as_ref()
+                .is_some_and(|owner| !valid_album_artist(owner))
             || (!self.album_name.is_empty() && !valid_title(&self.album_name))
             || self.duration_ms > 7 * 24 * 60 * 60 * 1000
             || self.track_number > 100_000
@@ -1146,6 +1157,9 @@ impl WireTrack {
             kind: self.kind,
             has_audio: self.has_audio,
             artists,
+            album_artist: self
+                .album_artist
+                .filter(|owner| !self.artists.iter().any(|a| a.id == owner.id)),
             album_name: self.album_name,
             duration_ms: self.duration_ms,
             track_number: self.track_number,

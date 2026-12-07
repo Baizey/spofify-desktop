@@ -445,6 +445,8 @@ pub struct Item {
     pub name: String,
     pub kind: String,
     pub artists: String,
+    /// Explicit non-redundant album artist destination, separate from display-only `artists`.
+    pub album_artist: Option<catalog::ArtistCredit>,
     pub album_name: String,
     pub duration_ms: u64,
     pub has_audio: bool,
