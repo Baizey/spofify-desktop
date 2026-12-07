@@ -195,6 +195,7 @@ impl Binding {
 #[derive(Default)]
 struct IngressSequence {
     personal: u64,
+    incomplete: Option<Generation>,
 }
 
 /// Primary personal ingress fence. Call while holding the Personal state lock,
@@ -462,6 +463,30 @@ impl Socket {
         )
     }
 
+    /// Commit an actor-local transition only after all published events have
+    /// been applied. Ingress holds this same gate from binding changes through
+    /// enqueue, so an empty receiver alone is not enough. Keep `commit` local
+    /// and nonblocking; it must not re-enter the socket.
+    pub(crate) fn when_ingress_caught_up(
+        &self,
+        generation: Generation,
+        commit: impl FnOnce(),
+    ) -> bool {
+        let gate = self.order_gate.lock().expect("socket order admission gate");
+        let link = self.link.borrow();
+        let mode = self.session.network_changes();
+        let mode = mode.borrow();
+        if *link != Link::Connected(generation)
+            || (*mode & 1) != 0
+            || gate.incomplete == Some(generation)
+            || !self.events.is_empty()
+        {
+            return false;
+        }
+        commit();
+        true
+    }
+
     pub(crate) fn personal_order(
         &self,
         generation: Generation,
@@ -605,9 +630,17 @@ impl TestPeer {
 #[cfg(test)]
 impl Socket {
     pub(crate) fn test_peer(session: Session, generation: Generation) -> (Self, TestPeer) {
+        Self::test_peer_with_capacity(session, generation, EVENT_CAPACITY)
+    }
+
+    pub(crate) fn test_peer_with_capacity(
+        session: Session,
+        generation: Generation,
+        capacity: usize,
+    ) -> (Self, TestPeer) {
         let (link_out, link) = watch::channel(Link::Connected(generation));
         let (owner_out, last_owner) = watch::channel(None);
-        let (event_out, events) = mpsc::channel(EVENT_CAPACITY);
+        let (event_out, events) = mpsc::channel(capacity);
         let (outbound, input) = mpsc::channel(OUTBOUND_CAPACITY);
         let binding = Arc::new(Mutex::new(Some(Binding::new(
             generation,
@@ -791,7 +824,15 @@ impl Signals {
                 }
             }
         }
-        let permit = self.events.try_reserve().map_err(event_error)?;
+        let permit = match self.events.try_reserve() {
+            Ok(permit) => permit,
+            Err(err) => {
+                // The receiver may drain before the worker retires the link.
+                // No local rejoin can trust this generation after a lost event.
+                gate.incomplete = Some(generation);
+                return Err(event_error(err));
+            }
+        };
         if first {
             let EventKind::Snapshot(s) = &kind else {
                 unreachable!("first frame is a snapshot")
