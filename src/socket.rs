@@ -195,6 +195,7 @@ impl Binding {
 #[derive(Default)]
 struct IngressSequence {
     personal: u64,
+    incomplete: Option<Generation>,
 }
 
 /// Primary personal ingress fence. Call while holding the Personal state lock,
@@ -471,11 +472,15 @@ impl Socket {
         generation: Generation,
         commit: impl FnOnce(),
     ) -> bool {
-        let _gate = self.order_gate.lock().expect("socket order admission gate");
+        let gate = self.order_gate.lock().expect("socket order admission gate");
         let link = self.link.borrow();
         let mode = self.session.network_changes();
         let mode = mode.borrow();
-        if *link != Link::Connected(generation) || (*mode & 1) != 0 || !self.events.is_empty() {
+        if *link != Link::Connected(generation)
+            || (*mode & 1) != 0
+            || gate.incomplete == Some(generation)
+            || !self.events.is_empty()
+        {
             return false;
         }
         commit();
@@ -819,7 +824,15 @@ impl Signals {
                 }
             }
         }
-        let permit = self.events.try_reserve().map_err(event_error)?;
+        let permit = match self.events.try_reserve() {
+            Ok(permit) => permit,
+            Err(err) => {
+                // The receiver may drain before the worker retires the link.
+                // No local rejoin can trust this generation after a lost event.
+                gate.incomplete = Some(generation);
+                return Err(event_error(err));
+            }
+        };
         if first {
             let EventKind::Snapshot(s) = &kind else {
                 unreachable!("first frame is a snapshot")

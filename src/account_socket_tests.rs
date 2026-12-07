@@ -1226,6 +1226,46 @@ async fn reconnect_is_a_new_transport_not_an_owner_generation_and_superseded_is_
 }
 
 #[tokio::test]
+async fn dropped_playing_frame_blocks_rejoin_before_link_retirement() {
+    let (mut socket, signals, _) = fixture();
+    let mut paused = snapshot(OLD, Some(DEVICE));
+    paused["player"]["cursor"]["desiredPlaying"] = false.into();
+    let paused = decode(&paused.to_string(), DEVICE).unwrap();
+    let mut connection = Connection::begin(paused, DEVICE, &signals).unwrap();
+    socket.events.try_recv().unwrap();
+    assert!(socket.when_ingress_caught_up(connection.generation, || {}));
+    for _ in 0..EVENT_CAPACITY {
+        connection
+            .receive(
+                Incoming::Personal {
+                    update: json!({"change":{}}),
+                },
+                DEVICE,
+                &signals,
+            )
+            .unwrap();
+    }
+    let mut playing = snapshot(OLD, Some(DEVICE));
+    playing["revision"] = 9.into();
+    let playing = decode(&playing.to_string(), DEVICE).unwrap();
+    assert_eq!(
+        connection.receive(playing, DEVICE, &signals),
+        Err(End::Backpressure)
+    );
+    while socket.events.try_recv().is_ok() {}
+    assert_eq!(
+        *socket.link.borrow(),
+        Link::Connected(connection.generation)
+    );
+    assert!(!socket.when_ingress_caught_up(connection.generation, || panic!("lost frame")));
+
+    signals.retire(Link::Disconnected);
+    let next = Connection::begin(initial(NEW, Some(DEVICE)), DEVICE, &signals).unwrap();
+    socket.events.try_recv().unwrap();
+    assert!(socket.when_ingress_caught_up(next.generation, || {}));
+}
+
+#[tokio::test]
 async fn full_event_queue_cannot_hide_a_known_demotion() {
     let (socket, signals, _) = fixture();
     let mut connection = Connection::begin(initial(OLD, Some(DEVICE)), DEVICE, &signals).unwrap();
