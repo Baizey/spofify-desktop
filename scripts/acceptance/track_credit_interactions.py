@@ -337,6 +337,9 @@ def paired(window, descriptor, output):
         source = subtree(window, "catalog-scroll")
         owner_label = "Open album artist: " + descriptor["ownerArtistName"]
         owner = button(window, owner_label, source)
+        hover(window, owner)
+        check(includes(Image(window, output / f"go-{width}-playlist.png"), owner, MINT),
+              "authoritative album artist did not tint on hover")
 
         def pan(node, target_x):
             _, top, _, bottom = bounds(node)
@@ -345,6 +348,8 @@ def paired(window, descriptor, output):
 
         if width == 480:
             pan(owner, 1)
+        authored = inert(window, source, descriptor["ownerArtistName"])
+        window.click_element(authored)
         inert(window, source, descriptor["ownerArtistName"])
         try:
             guest = inert(window, source, descriptor["guestArtistName"])
@@ -355,8 +360,13 @@ def paired(window, descriptor, output):
         image = Image(window, output / f"go-{width}-guest.png")
         check(includes(image, guest, GREY) and not includes(image, guest, MINT), "guest painted like a link")
         window.click_element(guest)
+        button(window, "Show actions for " + descriptor["trackName"], source)
         if width == 480:
-            pan(guest, width - 1)
+            # Reopen the playlist to reset its horizontally panned credit strip.
+            # A clipped item's accessibility bounds can include offscreen pixels.
+            window.shortcut(ALT, LEFT)
+            window.click("Open " + re.escape(descriptor["playlistName"]))
+            source = subtree(window, "catalog-scroll")
         button(window, owner_label, source)
         for variant in ("owner", "linked"):
             artist, album = descriptor[variant + "ArtistName"], descriptor[variant + "AlbumName"]
@@ -371,10 +381,13 @@ def paired(window, descriptor, output):
                 label = owner_label
             window.click_element(button(window, label, source))
             window.title(artist)
+            Image(window, output / f"go-{width}-{variant}.png")
             # The owner homonyms have no releases. The expected album proves the
             # Desktop reached the owner discography, not a same-name result.
-            button(window, "Open " + album, subtree(window, "catalog-scroll"))
-            Image(window, output / f"go-{width}-{variant}.png")
+            detail = subtree(window, "catalog-scroll")
+            if width == 480:
+                window.scroll_catalog(-250, within=detail)
+            button(window, "Open " + album, detail)
             window.shortcut(ALT, LEFT)
             button(window, owner_label, subtree(window, "catalog-scroll"))
     print("PASS real Go projected exact manual and canonical IDs and Desktop opened their discographies")
