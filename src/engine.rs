@@ -1847,6 +1847,10 @@ impl Engine {
         self.tick_online(event);
     }
     fn publish(&self) {
+        self.player_view()
+            .publish(self.window.clone(), self.shared_epoch.clone(), self.epoch);
+    }
+    fn player_view(&self) -> PlayerView {
         let mut p = PlayerView {
             offline: self.offline,
             local_playback: self.local_transport(),
@@ -1948,7 +1952,7 @@ impl Engine {
             }
         }
         p.queue_order_writable = !p.queue_order_token.is_empty();
-        p.publish(self.window.clone(), self.shared_epoch.clone(), self.epoch);
+        p
     }
 }
 

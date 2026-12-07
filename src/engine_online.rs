@@ -278,7 +278,27 @@ impl Engine {
             };
             self.apply_event(event);
         }
+        self.restore_paused_shared_transport();
     }
+
+    fn restore_paused_shared_transport(&mut self) {
+        // A live room alone doesn't retire independent playback. Rejoin only
+        // when there is no private playback to preserve, and going back to the
+        // confirmed room changes neither the queue nor its paused cursor. The
+        // next Play is a new intent; nothing from the detached queue is sent.
+        if self.online.detached_owner
+            && self.local_store.is_none()
+            && self.online_generation().is_some()
+            && let (Some(shared), Some(audio)) = (self.online.projection.confirmed(), &self.audio)
+            && self.online.native.can_yield_paused(shared, audio)
+        {
+            self.retire_private_audio();
+            // Clear the retired native failure and bind to confirmed intent,
+            // not the optimistic controller. A paused snapshot cannot start.
+            self.drive_native(NativeEvent::Snapshot);
+        }
+    }
+
     pub(super) fn leave_link(&mut self) {
         let departed = self.online.transport.take();
         self.disconnect_personal();
@@ -905,6 +925,7 @@ impl Engine {
         }
         *slot = None;
         self.drive_native(NativeEvent::Media(&request, source));
+        self.restore_paused_shared_transport();
     }
     pub(super) fn drive_native(&mut self, event: NativeEvent<'_>) {
         if self.local_store.is_some() || self.online.claim_pending.is_some() {
@@ -1827,5 +1848,238 @@ mod tests {
     #[tokio::test]
     async fn follower_keeps_confirmed_b_paused_in_manual_offline_then_can_play_it() {
         follower_takes_confirmed_queue_offline(true).await;
+    }
+
+    #[derive(PartialEq, Eq)]
+    enum RecoveryCase {
+        Failed,
+        StillLoading,
+        Idle,
+        WorkOffline,
+        SharedPlaying,
+        PrivateEdit,
+    }
+
+    async fn undownloaded_at_recovery(case: RecoveryCase) {
+        let mut e = crate::engine::tests::engine();
+        let api = Arc::new(connection("http://127.0.0.1:1").unwrap());
+        let session = api.test_session();
+        // Stop workers before either media path can access disk or HTTP. This
+        // fixture drives the actor's real completion path with generated audio.
+        e.local_read_slot = Arc::new(tokio::sync::Semaphore::new(0));
+        e.account = Some(Account {
+            api,
+            session: session.clone(),
+        });
+        let mut audio = Audio::new_account_scoped(
+            session.clone(),
+            e.shared_epoch.clone(),
+            e.epoch,
+            e.master_gain.clone(),
+        );
+        let (mixer, mut samples) = rodio::mixer::mixer(1, 8000);
+        audio.use_test_output(mixer, "unrelated".into(), wav());
+        e.audio = Some(audio);
+        let mut snapshot = socket::Snapshot {
+            session_id: "room".into(),
+            connection_id: "before".into(),
+            ordered_track_play: false,
+            revision: 1,
+            owner: socket::Owner {
+                generation: 1,
+                device_id: Some(e.device_id.clone()),
+            },
+            devices: vec![socket::Device {
+                device_id: e.device_id.clone(),
+                name: "Desktop".into(),
+                can_play: true,
+            }],
+            player: State {
+                queue: vec![socket::Track {
+                    id: "undownloaded".into(),
+                    name: "Undownloaded".into(),
+                    duration: 1.0,
+                    key: 1,
+                    order: 1,
+                    intent: socket::Intent::Low,
+                    artists: vec![],
+                    album_artist: None,
+                    album_name: String::new(),
+                    album_id: String::new(),
+                    entry_id: None,
+                    target_id: None,
+                    occurrence_id: None,
+                    playback_context: None,
+                }],
+                cursor: socket::Cursor {
+                    key: 1,
+                    occurrence: Some("visit".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            observation: None,
+            server_time_ms: 100,
+        };
+        let (socket, peer) = socket::Socket::test_peer(session.clone(), 11);
+        peer.set_opening_snapshot(&snapshot, true);
+        e.socket = Some(socket);
+        e.tick_with_event(Some(Event {
+            generation: 11,
+            kind: EventKind::Snapshot(snapshot.clone()),
+            personal_stamp: None,
+        }));
+        assert!(!e.online.primary.as_ref().unwrap().0.portable_only);
+        if case == RecoveryCase::WorkOffline {
+            e.mode.request(e.access.borrow().as_ref().unwrap(), true);
+        } else {
+            peer.link.send_replace(Link::Disconnected);
+        }
+        e.tick();
+        let detached_room = e.player_view().room_token;
+        if case != RecoveryCase::Idle {
+            e.command(crate::engine::Command::GuardedToggle(detached_room.clone()).scoped(e.epoch));
+        }
+        let (portable, task) = e.online.primary.as_ref().unwrap();
+        let portable = portable.clone();
+        assert!(portable.portable_only);
+        task.abort();
+        if case != RecoveryCase::StillLoading && case != RecoveryCase::Idle {
+            e.complete_online(portable.clone(), None);
+            let view = e.player_view();
+            assert_eq!(view.status, "Audio unavailable offline.");
+            assert_eq!(view.track, "undownloaded");
+            assert_eq!(view.elapsed, 0.0);
+            assert!(view.control && !view.wants_pause && !view.playing);
+            if case == RecoveryCase::WorkOffline {
+                assert!(view.offline && !view.reconnecting && e.socket.is_none());
+                return;
+            }
+            assert!(!view.offline && view.reconnecting);
+        }
+
+        if case == RecoveryCase::PrivateEdit {
+            e.action(Action::Repeat(crate::player::Repeat::One));
+        }
+        let (socket, mut peer) = socket::Socket::test_peer(session, 12);
+        e.socket = Some(socket);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        e.tick_with_event(Some(Event {
+            generation: 12,
+            kind: EventKind::ClaimRequested(tx),
+            personal_stamp: None,
+        }));
+        let claim = rx.await.unwrap();
+        assert!(claim.local.is_none() && claim.reattach_basis.is_none());
+        snapshot.connection_id = "after".into();
+        snapshot.player.cursor.desired_playing = case == RecoveryCase::SharedPlaying;
+        peer.set_opening_snapshot(&snapshot, true);
+        e.tick_with_event(Some(Event {
+            generation: 12,
+            kind: EventKind::Snapshot(snapshot.clone()),
+            personal_stamp: None,
+        }));
+        if case == RecoveryCase::StillLoading {
+            assert!(e.player_view().local_playback);
+            e.complete_online(portable.clone(), None);
+        }
+        let view = e.player_view();
+        // These are the production player flags that Settings maps to
+        // “Online” and “Work offline”, independent of the playback route.
+        assert!(!view.offline && !view.reconnecting && !view.connection_unavailable);
+        assert!(!view.playing && !view.wants_pause);
+        assert!(std::iter::from_fn(|| peer.read()).all(|frame| frame.get("action").is_none()));
+        assert!(samples.by_ref().take(80).all(|s| s == 0.0));
+        if matches!(
+            case,
+            RecoveryCase::SharedPlaying | RecoveryCase::PrivateEdit
+        ) {
+            // Never auto-start shared playback or discard private edits.
+            assert!(view.local_playback);
+            assert_eq!(view.status, "Audio unavailable offline.");
+            if case == RecoveryCase::PrivateEdit {
+                assert_eq!(view.repeat, "one");
+            }
+            return;
+        }
+        assert!(
+            !view.local_playback,
+            "Online with detached status {:?}",
+            view.status
+        );
+        assert!(view.status.is_empty() && view.control);
+        assert_eq!(view.track, "undownloaded");
+        assert_ne!(view.room_token, detached_room);
+
+        let (online, task) = e.online.primary.as_ref().unwrap();
+        let online = online.clone();
+        assert!(!online.portable_only);
+        assert_ne!(online, portable);
+        task.abort();
+        e.complete_online(portable, None); // The local-only reply cannot poison the replacement.
+        let dir =
+            Fixture(std::env::temp_dir().join(format!("spofify-stream-{}", uuid::Uuid::new_v4())));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir.0)
+            .unwrap();
+        let path = dir.0.join("audio");
+        let bytes = wav();
+        std::fs::write(&path, &bytes).unwrap();
+        let stream =
+            AudioInput::completed_stream(std::fs::File::open(path).unwrap(), bytes.len() as u64);
+        e.complete_online(online, Some(stream));
+        e.command(crate::engine::Command::GuardedToggle(detached_room).scoped(e.epoch));
+        assert!(std::iter::from_fn(|| peer.read()).all(|frame| frame.get("action").is_none()));
+        e.command(crate::engine::Command::GuardedToggle(view.room_token).scoped(e.epoch));
+        let frame = std::iter::from_fn(|| peer.read())
+            .find(|frame| frame["action"]["type"] == "resume")
+            .unwrap();
+        assert!(samples.by_ref().take(80).all(|s| s == 0.0)); // Optimism isn't native authority.
+        snapshot.player.cursor.desired_playing = true;
+        let command = socket::Command {
+            id: frame["id"].as_str().unwrap().into(),
+            issued_at_ms: 100,
+            basis: serde_json::from_value(frame["basis"].clone()).unwrap(),
+            action: socket::Action::Resume,
+        };
+        e.tick_with_event(Some(Event {
+            generation: 12,
+            kind: EventKind::State(socket::StateUpdate {
+                generation: 1,
+                revision: 2,
+                delta: socket::PlayerDelta {
+                    cursor: Some(snapshot.player.cursor),
+                    ..Default::default()
+                },
+                command: Some(command),
+            }),
+            personal_stamp: None,
+        }));
+        assert!(samples.by_ref().take(320).any(|s| s != 0.0));
+        let view = e.player_view();
+        assert!(view.playing && view.status.is_empty());
+    }
+
+    #[tokio::test]
+    async fn online_recovery_releases_failed_or_idle_identical_paused_queue() {
+        for case in [
+            RecoveryCase::Failed,
+            RecoveryCase::StillLoading,
+            RecoveryCase::Idle,
+        ] {
+            undownloaded_at_recovery(case).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn work_offline_retains_real_missing_download_failure() {
+        undownloaded_at_recovery(RecoveryCase::WorkOffline).await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_preserves_private_pause_and_edits() {
+        undownloaded_at_recovery(RecoveryCase::SharedPlaying).await;
+        undownloaded_at_recovery(RecoveryCase::PrivateEdit).await;
     }
 }

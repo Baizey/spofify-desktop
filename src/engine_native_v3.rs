@@ -489,6 +489,20 @@ impl NativeV3 {
             .is_some_and(|a| a.phase == Phase::Failed)
     }
 
+    /// Nothing private would be lost by returning the controls to this paused
+    /// shared state. Exact equality preserves offline seeks and queue edits.
+    pub(crate) fn can_yield_paused(&self, shared: &State, audio: &Audio) -> bool {
+        !shared.cursor.desired_playing
+            && self.active.as_ref().is_some_and(|active| {
+                active.track_id.is_some()
+                    && active.cursor == shared.cursor
+                    && matches!(active.phase, Phase::Anchored | Phase::Failed)
+            })
+            && audio.run_identity().is_none()
+            && self.stable_primary(audio).is_none()
+            && self.state() == Some(shared)
+    }
+
     /// Local transport, settings and keyed queue edits never replay as commands.
     pub(crate) fn act_detached(
         &mut self,
