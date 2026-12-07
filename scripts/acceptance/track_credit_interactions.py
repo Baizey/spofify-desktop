@@ -341,33 +341,8 @@ def paired(window, descriptor, output):
         check(includes(Image(window, output / f"go-{width}-playlist.png"), owner, MINT),
               "authoritative album artist did not tint on hover")
 
-        def pan(node, target_x):
-            _, top, _, bottom = bounds(node)
-            window.mcp.call("drag_element", {"elementHandle": node["handle"],
-                                            "target": {"x": target_x, "y": (top + bottom) / 2}})
-
-        if width == 480:
-            pan(owner, 1)
-        authored = inert(window, source, descriptor["ownerArtistName"])
-        window.click_element(authored)
-        inert(window, source, descriptor["ownerArtistName"])
-        try:
-            guest = inert(window, source, descriptor["guestArtistName"])
-        except Failure:
-            Image(window, output / f"go-{width}-playlist-failure.png")
-            raise
-        hover(window, guest)
-        image = Image(window, output / f"go-{width}-guest.png")
-        check(includes(image, guest, GREY) and not includes(image, guest, MINT), "guest painted like a link")
-        window.click_element(guest)
-        button(window, "Show actions for " + descriptor["trackName"], source)
-        if width == 480:
-            # Reopen the playlist to reset its horizontally panned credit strip.
-            # A clipped item's accessibility bounds can include offscreen pixels.
-            window.shortcut(ALT, LEFT)
-            window.click("Open " + re.escape(descriptor["playlistName"]))
-            source = subtree(window, "catalog-scroll")
-        button(window, owner_label, source)
+        # Check both direct routes before panning; a Back/reopen can preserve
+        # the narrow strip offset and leave a button only partly visible.
         for variant in ("owner", "linked"):
             artist, album = descriptor[variant + "ArtistName"], descriptor[variant + "AlbumName"]
             source = subtree(window, "catalog-scroll")
@@ -390,6 +365,36 @@ def paired(window, descriptor, output):
             button(window, "Open " + album, detail)
             window.shortcut(ALT, LEFT)
             button(window, owner_label, subtree(window, "catalog-scroll"))
+
+        source = subtree(window, "catalog-scroll")
+        owner = button(window, owner_label, source)
+
+        def pan(node, target_x):
+            _, top, _, bottom = bounds(node)
+            window.mcp.call("drag_element", {"elementHandle": node["handle"],
+                                            "target": {"x": target_x, "y": (top + bottom) / 2}})
+
+        if width == 480:
+            pan(owner, 140)
+        authored = inert(window, source, descriptor["ownerArtistName"])
+        hover(window, authored)
+        image = Image(window, output / f"go-{width}-same-name.png")
+        check(includes(image, authored, GREY) and not includes(image, authored, MINT),
+              "same-name authored credit painted like a link")
+        window.click_element(authored)
+        authored = inert(window, source, descriptor["ownerArtistName"])
+        if width == 480:
+            pan(authored, 1)
+        try:
+            guest = inert(window, source, descriptor["guestArtistName"])
+        except Failure:
+            Image(window, output / f"go-{width}-playlist-failure.png")
+            raise
+        hover(window, guest)
+        image = Image(window, output / f"go-{width}-guest.png")
+        check(includes(image, guest, GREY) and not includes(image, guest, MINT), "guest painted like a link")
+        window.click_element(guest)
+        button(window, "Show actions for " + descriptor["trackName"], source)
     print("PASS real Go projected exact manual and canonical IDs and Desktop opened their discographies")
 
 
