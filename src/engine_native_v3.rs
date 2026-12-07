@@ -501,6 +501,9 @@ impl NativeV3 {
             && audio.run_identity().is_none()
             && self.stable_primary(audio).is_none()
             && self.state() == Some(shared)
+            // A confirmed Pause can retain measured progress at an anchor
+            // different from the cursor. Use the same clamp as local_snapshot.
+            && compatible_position(audio.facts(), shared.current()) == shared.cursor.position_ms
     }
 
     /// Local transport, settings and keyed queue edits never replay as commands.
