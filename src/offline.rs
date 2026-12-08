@@ -89,10 +89,12 @@ impl SavedContent {
     /// Watch the exact open inode, not a later file at the same name. An
     /// unlink (including rename-over) changes its link count, so ATTRIB is
     /// needed even while the decoder keeps it open. Treat any event as final.
-    pub(crate) fn retirement_events(&self) -> Option<OwnedFd> {
+    pub(crate) fn retirement_events(&self) -> rustix::io::Result<Option<OwnedFd>> {
         use fs::inotify::{self, CreateFlags, WatchFlags};
-        self.proof.supplemental?;
-        let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).ok()?;
+        if self.proof.supplemental.is_none() {
+            return Ok(None);
+        }
+        let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
         inotify::add_watch(
             &fd,
             format!("/proc/self/fd/{}", self.file.as_raw_fd()),
@@ -100,11 +102,15 @@ impl SavedContent {
                 | WatchFlags::MODIFY
                 | WatchFlags::MOVE_SELF
                 | WatchFlags::DELETE_SELF,
-        )
-        .ok()?;
+        )?;
         // Catch name changes that predate watch registration. Later changes
         // leave a readiness event even if the caller has not begun waiting.
-        self.proof.current().then_some(fd)
+        let proof = &self.proof;
+        match fs::statat(&proof.root, proof.name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(after) => Ok(unchanged_entry(&proof.stat, &after).then_some(fd)),
+            Err(Errno::NOENT) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn read(&self, api: &Api, session: &Session) -> SavedExtras {

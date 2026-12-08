@@ -12,6 +12,7 @@ use crate::{
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fd::OwnedFd,
+    io::Errno,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedPixelBuffer, Timer, TimerMode, VecModel};
 use std::{
@@ -494,13 +495,70 @@ struct Projection {
 /// must see retirement, regardless of which runs first.
 struct SavedWatch(AsyncFd<OwnedFd>);
 
+/// Timeout or transient setup error. `Ok(None)` is terminal for this run:
+/// absent/retired content or an unsupported watch, not a retry signal.
+#[derive(Debug)]
+struct RetryWatch;
+
+fn transient_watch_setup(errno: Errno) -> bool {
+    matches!(
+        errno,
+        Errno::AGAIN
+            | Errno::INTR
+            | Errno::NOSPC
+            | Errno::NOMEM
+            | Errno::NFILE
+            | Errno::MFILE
+            | Errno::BUSY
+            | Errno::IO
+            | Errno::STALE
+            | Errno::TIMEDOUT
+    )
+}
+
+async fn retry_saved_watch<T>(
+    mut attempt: impl AsyncFnMut() -> Result<Option<T>, RetryWatch>,
+) -> Result<Option<T>, RetryWatch> {
+    for delay_ms in [100, 400] {
+        if let Ok(result) = attempt().await {
+            return Ok(result);
+        }
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
+    attempt().await
+}
+
 impl SavedWatch {
-    async fn open(content: SavedContent) -> Option<Arc<Self>> {
-        let events = saved_disk(move || content.retirement_events()).await??;
+    async fn open(content: SavedContent) -> Result<Option<Arc<Self>>, RetryWatch> {
+        retry_saved_watch(async || Self::try_open(content.clone()).await).await
+    }
+
+    async fn try_open(content: SavedContent) -> Result<Option<Arc<Self>>, RetryWatch> {
+        let events = match saved_disk(move || content.retirement_events())
+            .await
+            .ok_or(RetryWatch)?
+        {
+            Ok(Some(events)) => events,
+            Err(error) if transient_watch_setup(error) => return Err(RetryWatch),
+            _ => return Ok(None),
+        };
         // SAFETY: AsyncFd owns this private OwnedFd for its whole lifetime;
         // nothing swaps, closes or repurposes it while registered.
-        let events = unsafe { AsyncFd::register_with_interest(events, Interest::READABLE) }.ok()?;
-        Some(Arc::new(Self(events)))
+        match unsafe { AsyncFd::register_with_interest(events, Interest::READABLE) } {
+            Ok(events) => Ok(Some(Arc::new(Self(events)))),
+            Err(error) => {
+                let (_, cause) = error.into_parts();
+                if cause
+                    .raw_os_error()
+                    .map(Errno::from_raw_os_error)
+                    .is_none_or(transient_watch_setup)
+                {
+                    Err(RetryWatch)
+                } else {
+                    Ok(None)
+                }
+            }
+        }
     }
 
     fn current(&self) -> bool {
@@ -867,6 +925,8 @@ async fn run_media(
     let mut satisfied: Option<(Account, Demand, &'static str, Arc<AtomicBool>)> = None;
     let mut watched_run = None;
     let mut watch = None;
+    let mut watch_setup_failed = false;
+    let mut was_visible = false;
     loop {
         access.mark_unchanged();
         let account = Account::current(&access);
@@ -885,8 +945,10 @@ async fn run_media(
         }
         let saved = request.playback.saved.as_ref();
         let selected = saved.map(|s| s.run);
-        if watched_run != selected {
-            watch = if let Some(saved) = saved {
+        // Only a new run or reopening Now Playing can restart an exhausted
+        // temporary setup budget.
+        if watched_run != selected || (watch_setup_failed && request.visible && !was_visible) {
+            let opened = if let Some(saved) = saved {
                 tokio::select! {
                     biased;
                     change = scope_changed(&mut access, account.as_ref()) => { if !change { break } continue; }
@@ -894,10 +956,13 @@ async fn run_media(
                     opened = SavedWatch::open(saved.content.clone()) => opened,
                 }
             } else {
-                None
+                Ok(None)
             };
+            watch_setup_failed = opened.is_err();
+            watch = opened.ok().flatten();
             watched_run = selected;
         }
+        was_visible = request.visible;
         if watch.as_ref().is_some_and(|w| !w.current()) {
             watch = None;
         }
@@ -1148,6 +1213,42 @@ mod tests {
     use crate::api::Origin;
 
     #[tokio::test]
+    async fn saved_watch_setup_retries_only_temporary_failures_with_a_fixed_budget() {
+        let mut attempts = 0;
+        let recovered = retry_saved_watch(async || {
+            attempts += 1;
+            if attempts == 1 {
+                Err(RetryWatch)
+            } else {
+                Ok(Some(()))
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!((attempts, recovered), (2, Some(())));
+
+        let mut attempts = 0;
+        let terminal = retry_saved_watch(async || {
+            attempts += 1;
+            Ok::<_, RetryWatch>(None::<()>)
+        })
+        .await
+        .unwrap();
+        assert_eq!((attempts, terminal), (1, None));
+
+        let mut attempts = 0;
+        let exhausted = retry_saved_watch::<()>(async || {
+            attempts += 1;
+            Err(RetryWatch)
+        })
+        .await;
+        assert!(exhausted.is_err());
+        assert_eq!(attempts, 3);
+        assert!(transient_watch_setup(Errno::NOSPC));
+        assert!(!transient_watch_setup(Errno::ACCESS));
+    }
+
+    #[tokio::test]
     async fn held_saved_projection_retires_on_remove_or_replacement_while_pcm_drains() {
         use crate::{
             audio::Audio,
@@ -1209,7 +1310,10 @@ mod tests {
             .await
             .unwrap();
             let display = audio.saved_playback(id, Some(input.recording)).unwrap();
-            let watch = SavedWatch::open(display.content.clone()).await.unwrap();
+            let watch = SavedWatch::open(display.content.clone())
+                .await
+                .unwrap()
+                .unwrap();
             let held = display.content.read(&api, &session);
             assert!(held.artwork.is_some() && held.waveform.is_some() && held.lyrics.is_some());
             let held_delivery = watch.clone();
@@ -1249,6 +1353,7 @@ mod tests {
             assert!(
                 SavedWatch::open(input.source.saved_content().unwrap())
                     .await
+                    .unwrap()
                     .is_none()
             );
             assert!(
