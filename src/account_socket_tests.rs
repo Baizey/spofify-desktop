@@ -713,7 +713,17 @@ async fn picker_wire_revision_does_not_restore_targets_from_older_snapshots() {
                 &signals,
             )
             .unwrap();
-        socket.events.recv().await.unwrap();
+        let different_owner = json!({"type":"ownership","owner":{"generation":OWNER_GENERATION + 1,"deviceId":"alternate"},"devices":opening["devices"]});
+        connection
+            .receive(
+                decode(&different_owner.to_string(), DEVICE).unwrap(),
+                DEVICE,
+                &signals,
+            )
+            .unwrap();
+        assert!(socket.events.is_empty());
+        assert_eq!(socket.last_owner(generation), Some(true));
+        assert_eq!(connection.owner_generation, Some(OWNER_GENERATION));
         socket.sync(generation).unwrap();
         let session = socket.session.clone();
         let (mut client, mut server) = peers().await;
@@ -734,11 +744,27 @@ async fn picker_wire_revision_does_not_restore_targets_from_older_snapshots() {
                 ..basis()
             };
             let fresh_id = socket
-                .picker_select(generation, fresh, owner, "alternate")
+                .picker_select(generation, fresh.clone(), owner.clone(), "alternate")
                 .unwrap();
             let wire = read_json(&mut server).await;
             assert_eq!(wire["id"], fresh_id);
             assert_eq!(wire["action"]["deviceId"], "alternate");
+
+            // No revision bump is required for a same-owner roster refresh.
+            send_json(&mut server, json!({"type":"ownership","owner":{"generation":OWNER_GENERATION,"deviceId":DEVICE},"devices":[{"deviceId":DEVICE,"name":"Desk","canPlay":true}]})).await;
+            assert!(matches!(
+                socket.events.recv().await.unwrap().kind,
+                EventKind::Ownership(_)
+            ));
+            assert_eq!(socket.last_owner(generation), Some(true));
+            let removed_id = socket
+                .picker_select(generation, fresh, owner, "alternate")
+                .unwrap();
+            socket.sync(generation).unwrap();
+            assert_eq!(read_json(&mut server).await, json!({"type":"sync"}));
+            assert!(
+                matches!(socket.events.recv().await.unwrap().kind, EventKind::PickerWriteDropped(Some(id)) if id == removed_id)
+            );
             drop(server);
         };
         let (result, ()) = time::timeout(Duration::from_secs(1), async {

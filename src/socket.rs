@@ -701,8 +701,51 @@ pub(crate) struct TestPeer {
     outbound: mpsc::Receiver<WriteFrame>,
 }
 
+/// Drive the same receive path as a real socket without starting a network worker.
+#[cfg(test)]
+pub(crate) struct TestReceive {
+    connection: Connection,
+    signals: Signals,
+    device: String,
+}
+
+#[cfg(test)]
+impl TestReceive {
+    pub(crate) fn generation(&self) -> Generation {
+        self.connection.generation
+    }
+
+    pub(crate) fn snapshot(&mut self, snapshot: Snapshot) {
+        self.connection
+            .receive(Incoming::Snapshot(snapshot), &self.device, &self.signals)
+            .unwrap();
+    }
+}
+
 #[cfg(test)]
 impl TestPeer {
+    pub(crate) fn begin_receive(
+        &self,
+        socket: &Socket,
+        snapshot: Snapshot,
+        device: &str,
+    ) -> TestReceive {
+        let signals = Signals {
+            order_gate: socket.order_gate.clone(),
+            personal_applied: socket.personal_applied.clone(),
+            link: self.link.clone(),
+            last_owner: self.last_owner.clone(),
+            binding: self.binding.clone(),
+            events: self.events.clone(),
+        };
+        let connection = Connection::begin(Incoming::Snapshot(snapshot), device, &signals).unwrap();
+        TestReceive {
+            connection,
+            signals,
+            device: device.into(),
+        }
+    }
+
     pub(crate) fn read(&mut self) -> Option<Value> {
         self.outbound
             .try_recv()
@@ -826,18 +869,27 @@ impl WireOutputs {
             revision: snapshot.revision,
             playable: Vec::new(),
         };
-        outputs.observe(&snapshot.owner, &snapshot.devices);
+        outputs.replace_roster(&snapshot.devices);
         outputs
     }
 
-    fn observe_snapshot(&mut self, snapshot: &Snapshot) {
+    // This is the ingress decision for the entire snapshot, not merely the
+    // picker roster. Rejected frames must not reach Signals or the projection.
+    fn observe_snapshot(&mut self, snapshot: &Snapshot) -> bool {
         if self.session_id != snapshot.session_id {
             *self = Self::snapshot(snapshot);
-        } else if snapshot.revision >= self.revision
-            && self.observe(&snapshot.owner, &snapshot.devices)
-        {
-            self.revision = snapshot.revision;
+            return true;
         }
+        if snapshot.revision < self.revision
+            || snapshot.owner.generation < self.owner.generation
+            || (snapshot.owner.generation == self.owner.generation && snapshot.owner != self.owner)
+        {
+            return false;
+        }
+        self.owner.clone_from(&snapshot.owner);
+        self.revision = snapshot.revision;
+        self.replace_roster(&snapshot.devices);
+        true
     }
 
     fn observe_state(&mut self, state: &StateUpdate) {
@@ -846,13 +898,17 @@ impl WireOutputs {
         }
     }
 
-    fn observe(&mut self, owner: &Owner, devices: &[Device]) -> bool {
-        if owner.generation < self.owner.generation
-            || (owner.generation == self.owner.generation && *owner != self.owner)
-        {
+    fn observe_ownership(&mut self, update: &Ownership) -> bool {
+        // Ownership frames have no revision and only refresh a roster. Owner
+        // changes arrive atomically with the player's intent in a snapshot.
+        if update.owner != self.owner {
             return false;
         }
-        self.owner.clone_from(owner);
+        self.replace_roster(&update.devices);
+        true
+    }
+
+    fn replace_roster(&mut self, devices: &[Device]) {
         self.playable.clear();
         self.playable.extend(
             devices
@@ -860,7 +916,6 @@ impl WireOutputs {
                 .filter(|d| d.can_play)
                 .map(|d| d.device_id.clone()),
         );
-        true
     }
 
     fn permits(&self, scope: &PickerScope, write: &PickerWrite) -> bool {
@@ -981,13 +1036,8 @@ impl Signals {
         first: bool,
     ) -> Result<(), End> {
         let mut gate = self.order_gate.lock().expect("socket order admission gate");
-        let owner = match &kind {
-            EventKind::Snapshot(s) => Some(&s.owner),
-            EventKind::Ownership(o) => Some(&o.owner),
-            _ => None,
-        };
-        if let Some(owner) = owner {
-            let own_generation = owner_generation(owner, device);
+        if let EventKind::Snapshot(snapshot) = &kind {
+            let own_generation = owner_generation(&snapshot.owner, device);
             // Publish the fence before attempting to enqueue its display projection.
             // Retirement leaves this value intact. A fresh hello must obtain the
             // engine's claim before a new transport can replace it.
@@ -996,9 +1046,7 @@ impl Signals {
             if !first {
                 let mut binding = self.binding.lock().expect("socket binding");
                 if let Some(b) = binding.as_mut().filter(|b| b.transport == generation) {
-                    if let EventKind::Snapshot(snapshot) = &kind {
-                        b.ordered_track_play = snapshot.ordered_track_play;
-                    }
+                    b.ordered_track_play = snapshot.ordered_track_play;
                     if b.owner_generation != own_generation {
                         b.report_sequence = 0;
                         b.reconcile_basis = None;
@@ -1751,14 +1799,17 @@ impl Connection {
                 if s.connection_id != self.id {
                     return Err(End::Protocol);
                 }
+                if !self.wire_outputs.observe_snapshot(&s) {
+                    return Ok(());
+                }
                 self.owner_generation = owner_generation(&s.owner, device);
-                self.wire_outputs.observe_snapshot(&s);
                 self.ordered_track_play = s.ordered_track_play;
                 EventKind::Snapshot(s)
             }
             Incoming::Ownership(o) => {
-                self.owner_generation = owner_generation(&o.owner, device);
-                self.wire_outputs.observe(&o.owner, &o.devices);
+                if !self.wire_outputs.observe_ownership(&o) {
+                    return Ok(());
+                }
                 EventKind::Ownership(o)
             }
             Incoming::State(s) => {

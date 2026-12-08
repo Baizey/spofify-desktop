@@ -1934,20 +1934,21 @@ mod tests {
         let mut e = crate::engine::tests::engine();
         let api = Arc::new(connection("http://127.0.0.1:19433").unwrap());
         let session = api.test_session();
-        e.audio = Some(Audio::new_account_scoped(
+        let mut audio = Audio::new_account_scoped(
             session.clone(),
             e.shared_epoch.clone(),
             e.epoch,
             e.master_gain.clone(),
-        ));
+        );
+        let (mixer, mut samples) = rodio::mixer::mixer(1, 8000);
+        audio.use_test_output(mixer, "picker-song".into(), wav_seconds(4));
+        e.audio = Some(audio);
         e.account = Some(Account {
             api,
             session: session.clone(),
         });
         e.publish_access();
-        let generation = 11;
-        let (socket, mut peer) = socket::Socket::test_peer(session, generation);
-        e.socket = Some(socket);
+        let (socket, mut peer) = socket::Socket::test_peer(session, 11);
         let target = e.device_id.clone();
         let mut snapshot = socket::Snapshot {
             session_id: "room".into(),
@@ -1964,17 +1965,24 @@ mod tests {
                 can_play: true,
                 device_kind: socket::DeviceKind::Desktop,
             }],
-            player: State::default(),
+            player: serde_json::from_value(serde_json::json!({
+                "queue":[{"key":1,"order":1,"id":"picker-song","name":"Synthetic picker song","intent":"low","duration":4.0}],
+                "cursor":{"key":1,"occurrence":"picker-visit","positionMs":0,"desiredPlaying":true},
+                "repeat":"off","shuffle":false
+            })).unwrap(),
             observation: None,
             server_time_ms: now_ms(),
         };
+        let mut receive = peer.begin_receive(&socket, snapshot.clone(), &target);
+        let generation = receive.generation();
+        e.socket = Some(socket);
         let event = |kind| Event {
             generation,
             kind,
             personal_stamp: None,
         };
-        peer.set_opening_snapshot(&snapshot, false);
-        e.tick_with_event(Some(event(EventKind::Snapshot(snapshot.clone()))));
+        let old_owner = snapshot.owner.clone();
+        e.tick_with_event(None);
         while peer.read().is_some() {}
         e.online.detached = true;
         e.online.detached_owner = true;
@@ -2023,11 +2031,53 @@ mod tests {
             generation: 2,
             device_id: Some(target.clone()),
         };
-        peer.set_opening_snapshot(&snapshot, true);
-        e.drain_online_events(Some(event(EventKind::Snapshot(snapshot))));
+        receive.snapshot(snapshot.clone());
+        e.drain_online_events(None);
         assert!(e.online.is_owner(&target) && e.private_audio());
         e.drain_online_events(Some(result(socket::ResultStatus::Applied)));
         assert!(e.online.is_owner(&target) && !e.private_audio());
+        let native_run = e
+            .audio
+            .as_ref()
+            .unwrap()
+            .run_identity()
+            .expect("native starts after settlement");
+        assert!(samples.by_ref().take(320).any(|s| s != 0.0));
+
+        let mut stale = snapshot.clone();
+        stale.revision = 11;
+        stale.owner = old_owner;
+        receive.snapshot(stale.clone());
+        // A lower revision cannot publish authority even if it claims a
+        // higher owner generation. A fresh snapshot may use that generation later.
+        stale.owner.generation = 3;
+        receive.snapshot(stale);
+        assert_eq!(
+            e.socket.as_ref().unwrap().last_owner(generation),
+            Some(true)
+        );
+        assert!(e.socket.as_ref().unwrap().events.is_empty());
+        e.drive_native(NativeEvent::Tick);
+        assert_eq!(e.audio.as_ref().unwrap().run_identity(), Some(native_run));
+
+        // Legitimate ownership changes need not advance the player's revision.
+        snapshot.owner = socket::Owner {
+            generation: 3,
+            device_id: Some("new-owner".into()),
+        };
+        receive.snapshot(snapshot);
+        assert_eq!(
+            e.socket.as_ref().unwrap().last_owner(generation),
+            Some(false)
+        );
+        assert!(
+            e.online.is_owner(&target),
+            "actor has not drained the valid demotion"
+        );
+        e.drive_native(NativeEvent::Tick);
+        assert_eq!(e.audio.as_ref().unwrap().run_identity(), None);
+        e.drain_online_events(None);
+        assert!(e.online.is_owner("new-owner"));
     }
 
     #[tokio::test]
