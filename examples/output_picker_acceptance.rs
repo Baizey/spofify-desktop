@@ -198,7 +198,14 @@ fn exercise(ui: &Fixture, actions: &RefCell<Vec<RowAction>>, output: PathBuf, de
         glyph(&normal, first_y + one)
     );
     set(ui, baseline());
-    assert!(band(current_y - 20., 40., left + 10., 308., &normal, MINT) > 40);
+    assert_eq!(
+        glyph(&normal, last_y),
+        glyph(&normal, last_y - two),
+        "empty kind uses the same neutral glyph as an explicit neutral row"
+    );
+    // Check the leading-independent selection marker; outline SVGs can have
+    // different numbers of fully covered mint pixels at the same size.
+    assert!(band(current_y - 10., 20., left + 252., 24., &normal, MINT) > 0);
     click(ui, (left + 92., current_y));
     no_action(actions);
     pointer(ui, first, None);
