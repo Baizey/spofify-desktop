@@ -2148,6 +2148,7 @@ struct PlayerView {
     queue_order_writable: bool,
     queue_order_awaiting_echo: bool,
     media_track_token: String,
+    loudness_source_token: String,
     lyric_seek_before_ms: i32,
     playing: bool,
     wants_pause: bool,
@@ -2185,6 +2186,7 @@ impl PlayerView {
             ui.set_room_token(self.room_token.into());
             ui.set_queue_room_key(self.queue_room_key.into());
             ui.set_media_track_token(self.media_track_token.into());
+            ui.set_loudness_source_token(self.loudness_source_token.into());
             ui.set_shuffle(self.shuffle);
             ui.set_repeat_mode(
                 if self.repeat.is_empty() {

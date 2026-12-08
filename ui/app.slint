@@ -28,6 +28,7 @@ export struct QueueRow {
     credits: [ArtistCredit], album-id: string, album-name: string,
 }
 
+export struct TrackLoudness { binding: string, text: string, min-seconds: float, max-seconds: float }
 export struct PlaylistSourceRestore { y: float, before: int, after: int, control: string, occurrence: string, serial: int }
 export struct PlaylistActions {
     play: bool, queue: bool, offline-action: string, rename: bool, rules: bool, remove-action: string,
@@ -230,6 +231,12 @@ export component AppWindow inherits Window {
     pure callback step-lyric-seek([TimedLyricLine], int, int, bool) -> int;
     pure callback resolve-active-lyric([TimedLyricLine], float, float) -> int;
     in property <[float]> waveform;
+    in property <string> loudness-source-token;
+    in property <TrackLoudness> track-loudness;
+    out property <string> current-track-loudness: !root.local-mode && root.loudness-source-token != ""
+        && root.track-loudness.binding == root.loudness-source-token
+        && root.duration > 0 && root.duration >= root.track-loudness.min-seconds
+        && root.duration <= root.track-loudness.max-seconds ? root.track-loudness.text : "";
     in property <string> media-status;
     in property <string> account-label;
     in property <string> build-version;
