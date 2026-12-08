@@ -1944,15 +1944,12 @@ mod tests {
         let mut e = crate::engine::tests::engine();
         let api = Arc::new(connection("http://127.0.0.1:19433").unwrap());
         let session = api.test_session();
-        let mut audio = Audio::new_account_scoped(
+        e.audio = Some(Audio::new_account_scoped(
             session.clone(),
             e.shared_epoch.clone(),
             e.epoch,
             e.master_gain.clone(),
-        );
-        let (mixer, mut samples) = rodio::mixer::mixer(1, 8000);
-        audio.use_test_output(mixer, "picker-song".into(), wav_seconds(4));
-        e.audio = Some(audio);
+        ));
         e.account = Some(Account {
             api,
             session: session.clone(),
@@ -1994,6 +1991,13 @@ mod tests {
         let old_owner = snapshot.owner.clone();
         e.tick_with_event(None);
         while peer.read().is_some() {}
+        // Follower setup clears cached media. Stage synthetic PCM only after
+        // that setup so the new native owner can start without network or hardware.
+        let (mixer, mut samples) = rodio::mixer::mixer(1, 8000);
+        e.audio
+            .as_mut()
+            .unwrap()
+            .use_test_output(mixer, "picker-song".into(), wav_seconds(4));
         e.online.detached = true;
         e.online.detached_owner = true;
         let binding = e.device_binding(generation).unwrap();
