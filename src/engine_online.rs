@@ -1526,6 +1526,16 @@ impl Engine {
             }
             if let Some(occurrence) = cursor.occurrence.as_ref() {
                 p.media_track_token = format!("online:{}:{occurrence}", self.room_incarnation);
+                if live
+                    && !self.online.detached
+                    && self.online.claim_pending.is_none()
+                    && let Some(owner) = self.online.projection.owner()
+                {
+                    p.loudness_source_token = format!(
+                        "{}:{}:{}:{}",
+                        p.media_track_token, self.online.connection_id, owner.generation, track.id,
+                    );
+                }
             }
         }
         if self.online.detached || self.online.is_owner(&self.device_id) {

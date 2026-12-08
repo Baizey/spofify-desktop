@@ -3,7 +3,7 @@
 //! offline fence. The worker never infers a track ID from presentation text.
 
 use crate::{
-    AppWindow, TimedLyricLine,
+    AppWindow, TimedLyricLine, TrackLoudness,
     api::{Api, ApiError, Session},
     desk::Access,
     media,
@@ -198,6 +198,7 @@ struct Demand {
     track: String,
     visible: bool,
     display_revision: u64,
+    loudness_binding: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -237,6 +238,7 @@ fn demand(ui: &AppWindow, display_revision: u64) -> Demand {
         track: ui.get_now_track_id().to_string(),
         visible: ui.get_page_kind() == "now",
         display_revision,
+        loudness_binding: ui.get_loudness_source_token().to_string(),
     }
 }
 
@@ -259,6 +261,7 @@ pub(crate) fn clear(ui: &AppWindow) {
     ui.set_lyrics_attribution(Default::default());
     ui.set_lyrics_status(Default::default());
     ui.set_waveform(Default::default());
+    ui.set_track_loudness(Default::default());
     ui.set_media_status(Default::default());
 }
 
@@ -409,7 +412,7 @@ fn bind_display(
 
 struct Projection {
     art: Option<media::Artwork>,
-    waveform: Option<media::Envelope>,
+    waveform: Option<(media::Envelope, Option<f64>)>,
     status: &'static str,
     settled: bool,
 }
@@ -451,7 +454,10 @@ async fn load_media(account: &Account, id: &str, expanded: bool) -> Projection {
             )
         });
     let art = art.ok().flatten();
-    let waveform = waveform.ok().and_then(|v| v.envelope);
+    let waveform = waveform.ok().and_then(|v| {
+        v.envelope
+            .map(|envelope| (envelope, v.integrated_loudness_lufs))
+    });
     let usable = art.is_some() as usize + waveform.is_some() as usize;
     Projection {
         art,
@@ -672,6 +678,7 @@ async fn run_media(
             account.as_ref().is_some_and(|b| a.same_network(b))
                 && loaded.track == request.track
                 && loaded.display_revision == request.display_revision
+                && loaded.loudness_binding == request.loudness_binding
                 && (loaded.visible || !request.visible)
                 && delivered.load(Ordering::Acquire)
         }) {
@@ -775,11 +782,14 @@ impl Delivery {
         delivered: Option<Arc<AtomicBool>>,
     ) {
         let visible = request.visible;
+        let binding = request.loudness_binding.clone();
+        let current_binding = binding.clone();
         self.update(
             request,
             move |ui| {
                 matches!(wanted.has_changed(), Ok(false))
                     && (ui.get_page_kind() == "now") == visible
+                    && ui.get_loudness_source_token() == current_binding
             },
             move |ui, _| {
                 let mut complete = true;
@@ -790,7 +800,21 @@ impl Delivery {
                         );
                         ui.set_cover_art(slint::Image::from_rgba8(buffer));
                     }
-                    if let Some(envelope) = data.waveform {
+                    if visible {
+                        let loudness = data.waveform.as_ref().and_then(|(envelope, level)| {
+                            (!binding.is_empty()).then_some(())?;
+                            let duration = envelope.duration.as_secs_f32();
+                            let tolerance = 0.25_f32.max(duration / envelope.bins.len() as f32);
+                            Some(TrackLoudness {
+                                binding: binding.into(),
+                                text: format_loudness((*level)?).into(),
+                                min_seconds: duration - tolerance,
+                                max_seconds: duration + tolerance,
+                            })
+                        });
+                        ui.set_track_loudness(loudness.unwrap_or_default());
+                    }
+                    if let Some((envelope, _)) = data.waveform {
                         let actual = Duration::try_from_secs_f32(ui.get_duration()).ok();
                         if actual.is_some_and(|duration| envelope.matches_duration(duration)) {
                             ui.set_waveform(ModelRc::new(VecModel::from(timeline_peaks(
@@ -811,6 +835,16 @@ impl Delivery {
                 }
             },
         );
+    }
+}
+
+fn format_loudness(value: f64) -> String {
+    // Use the real minus glyph; normalize signed zero at display precision.
+    let sign = if value <= -0.05 { "−" } else { "" };
+    if value.abs() >= 1e6 {
+        format!("{sign}{:.1e} LUFS", value.abs())
+    } else {
+        format!("{sign}{:.1} LUFS", value.abs())
     }
 }
 
@@ -855,6 +889,7 @@ mod tests {
                 track: "same-track".into(),
                 visible: true,
                 display_revision: 1,
+                loudness_binding: String::new(),
             },
             occurrence: "online:1:chain:1".into(),
             open_generation: 1,
