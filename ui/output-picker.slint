@@ -1,7 +1,56 @@
 import { ScrollView } from "std-widgets.slint";
-import { Action, Caption, Divider, Field, Theme } from "theme.slint";
+import { Glyph } from "icon.slint";
+import { Action, Caption, Divider, Theme } from "theme.slint";
 
 export struct DeviceRow { id: string, name: string, selected: bool, available: bool, can-play: bool }
+
+component OutputDeviceVisuals inherits Rectangle {
+    in property <DeviceRow> device;
+    in property <bool> current;
+    in property <bool> eligible;
+    in property <bool> offline;
+    in property <bool> show-arrow;
+    out property <string> reason: offline ? "" : !device.available ? "Not available" : !device.can-play ? "Cannot play audio" : "";
+    out property <string> detail: current ? "Selected output" : reason;
+    in property <length> action-size;
+    property <color> icon-ink: current ? Theme.primary : eligible ? Theme.muted : Theme.subtle;
+    height: detail == "" ? max(38px, 30px * Theme.density) : max(46px, 40px * Theme.density);
+    accessible-role: none;
+
+    Glyph {
+        // The only row-glyph mapping: use authoritative device.kind here when available.
+        name: "◫"; ink: root.icon-ink;
+        x: 8px; y: (parent.height - self.height) / 2;
+        width: 18px; height: self.width;
+    }
+    labels := VerticalLayout {
+        x: 36px; width: max(0px, parent.width - self.x - root.action-size * 2 - 4px);
+        y: (parent.height - self.height) / 2; height: self.preferred-height;
+        spacing: 2px;
+        Text {
+            text: root.device.name;
+            color: root.current || root.eligible ? Theme.text : Theme.muted;
+            font-size: 14px * Theme.density;
+            font-weight: root.current ? 700 : 400;
+            overflow: elide; min-width: 0px;
+            accessible-role: none;
+        }
+        if root.detail != "": Caption {
+            text: root.detail; color: root.current ? Theme.primary : Theme.subtle;
+            min-width: 0px; accessible-role: none;
+        }
+    }
+    if root.current: Text {
+        x: parent.width - 2 * root.action-size; width: root.action-size; height: parent.height;
+        text: "✓"; color: Theme.primary; font-size: 16px * Theme.density; font-weight: 700;
+        horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
+    }
+    if root.show-arrow: Text {
+        x: parent.width - root.action-size; width: root.action-size; height: parent.height;
+        text: "→"; color: Theme.muted; font-size: 16px;
+        horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
+    }
+}
 
 export component OutputPicker inherits Action {
     in property <[DeviceRow]> devices;
@@ -10,7 +59,7 @@ export component OutputPicker inherits Action {
     in property <string> context-key;
     in property <bool> offline;
     in property <length> window-width;
-    property <bool> open: picker.is-open;
+    out property <bool> open: picker.is-open;
     callback device-action(string, string, string);
 
     icon: "◫";
@@ -41,8 +90,10 @@ export component OutputPicker inherits Action {
 
     picker := PopupWindow {
         width: min(326px, root.window-width - 16px);
-        height: min(286px, max(42px, root.anchor-y - 14px),
-            header.height + selected-row.preferred-height + rows.preferred-height + 2px);
+        // Slint positions the PopupWindow once per open. Bottom-align the panel
+        // inside a fixed envelope so rename and roster refresh cannot grow it over
+        // the trigger or push it below the viewport.
+        height: min(max(286px, 222px * Theme.density), max(header.height, root.anchor-y - 14px));
         x: clamp((root.width - self.width) / 2, 8px - root.anchor-x,
             root.window-width - root.anchor-x - self.width - 8px);
         y: -self.height - 6px;
@@ -52,119 +103,134 @@ export component OutputPicker inherits Action {
             else { close-button.take-focus(); }
         }
 
+        TouchArea {
+            x: 0px; y: 0px; width: parent.width; height: panel.y;
+            clicked => { picker.close(); }
+        }
         panel := Rectangle {
-            width: 100%; height: 100%;
+            x: 0px; y: parent.height - self.height;
+            width: parent.width;
+            height: min(parent.height, header.height + selected-row.preferred-height + rows.preferred-height + 1px);
             background: Theme.panel;
             border-color: Theme.line; border-width: 1px; border-radius: Theme.container-radius;
-            // Panel-local guides. Keep the check in its own gutter, whether or
-            // not there is a selected output, and align the two icon actions.
-            property <length> text-guide: 32px;
-            property <length> check-inset: 12px;
-            property <length> action-inset: 8px;
-            property <length> action-size: 36px;
-            property <length> row-height: 42px;
+            // Keep the 14px overlay scrollbar out of the action gutter, even before it appears.
+            property <length> row-left: 9px;
+            property <length> row-right: 14px;
+            property <length> edge: 16px;
+            property <length> action-size: 32px;
+            property <length> editor-button-height: max(32px, 27px * Theme.density);
+            property <int> edit-index: -1;
+            property <string> edit-id;
+            property <string> draft;
+            property <DeviceRow> edit-device: self.edit-index >= 0 && self.edit-index < root.devices.length
+                ? root.devices[self.edit-index] : { id: "", name: "", selected: false, available: false, can-play: false };
+            // A repeater slot can be reused on refresh. Never carry a draft onto a
+            // different ID; if its slot disappears or moves, return focus to Close.
+            property <bool> editing: self.edit-id != "" && self.edit-device.id == self.edit-id
+                && self.edit-device.selected && self.edit-device.available && !root.offline;
+            changed editing => {
+                if !self.editing && self.edit-id != "" {
+                    self.edit-id = "";
+                    self.edit-index = -1;
+                    close-button.take-focus();
+                }
+            }
             header := Rectangle {
-                x: 1px; y: 1px; width: parent.width - 2px; height: panel.row-height;
+                x: 0px; y: 0px; width: parent.width; height: max(46px, 37px * Theme.density);
                 Text {
-                    x: panel.text-guide - header.x; width: close-button.x - self.x - 8px; height: parent.height;
+                    x: panel.edge; width: close-button.x - self.x - 4px; height: parent.height;
                     text: "Playback devices"; color: Theme.text;
-                    font-size: 14px * Theme.density; font-weight: 700; vertical-alignment: center;
+                    font-size: 15px * Theme.density; font-weight: 700;
+                    vertical-alignment: center; overflow: elide;
                 }
                 close-button := Action {
-                    x: panel.width - header.x - panel.action-inset - self.width;
+                    x: parent.width - panel.row-right - self.width;
                     y: (parent.height - self.height) / 2;
                     width: panel.action-size; height: self.width;
                     icon: "×"; quiet: true; pointer-focus-visible: false;
                     accessible-label: "Close playback devices";
                     clicked => { picker.close(); }
                 }
-                Divider { y: parent.height - 1px; }
             }
             scroll := ScrollView {
                 x: 1px; y: selected-row.y + selected-row.height; width: parent.width - 2px;
                 height: max(0px, parent.height - self.y - 1px);
                 content-width: self.visible-width;
+                content-height: rows.preferred-height;
                 horizontal-scrollbar-policy: always-off;
                 function reveal(y: length, h: length) {
-                    if y < -self.content-y { self.content-y = -y; }
-                    else if y + h > -self.content-y + self.visible-height {
-                        self.content-y = min(0px, self.visible-height - y - h);
+                    let margin = min(4px, max(0px, (self.visible-height - h) / 2));
+                    if y - margin < -self.content-y { self.content-y = min(0px, margin - y); }
+                    else if y + h + margin > -self.content-y + self.visible-height {
+                        self.content-y = max(min(0px, self.visible-height - self.content-height), self.visible-height - y - h - margin);
                     }
                 }
+                changed content-height => { self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px); }
+                changed visible-height => { self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px); }
                 rows := VerticalLayout {
-                    property <length> label-inset: panel.text-guide - scroll.x - self.padding-left;
-                    width: scroll.visible-width; padding-left: 5px; padding-right: 15px;
-                    padding-bottom: root.message != "" || choices.preferred-height > 0px ? 7px : 0px;
+                    x: panel.row-left - scroll.x; width: panel.width - panel.row-left - panel.row-right;
+                    height: self.preferred-height;
+                    padding-bottom: 10px;
                     if root.message != "": Rectangle {
-                        height: status-text.preferred-height + 12px;
+                        height: status-text.preferred-height + 10px;
                         status-text := Caption {
-                            x: rows.label-inset; width: parent.width - self.x; height: parent.height;
+                            x: panel.edge - panel.row-left; width: parent.width - self.x; height: parent.height;
                             text: root.message; wrap: word-wrap; min-width: 0px;
                         }
                     }
-                    choices := VerticalLayout {
-                        for eligible in [true, false]: VerticalLayout {
-                            for device in root.devices: VerticalLayout {
-                                if !device.selected && eligible == (!root.offline && device.available && device.can-play): choice := VerticalLayout {
-                                    property <string> reason: root.offline ? "" : !device.available ? "Not available"
-                                        : !device.can-play ? "Cannot play audio" : "";
-                                    Action {
-                                        height: 34px; min-width: 0px;
-                                        text: device.name; leading: true; leading-inset: rows.label-inset; quiet: true;
-                                        enabled: eligible;
-                                        accessible-label: "Select output: " + device.name;
-                                        accessible-description: choice.reason;
-                                        click-scope: device.id;
-                                        changed has-focus => {
-                                            if self.has-focus { scroll.reveal(self.absolute-position.y - rows.absolute-position.y, self.height); }
-                                        }
-                                        clicked => {
-                                            root.device-action("select", device.id, "");
-                                            picker.close();
-                                        }
+                    for eligible in [true, false]: VerticalLayout {
+                        for device in root.devices: VerticalLayout {
+                            if !device.selected && eligible == (!root.offline && device.available && device.can-play): Action {
+                                height: choice-visuals.height; min-width: 0px;
+                                quiet: true; enabled: eligible && !panel.editing;
+                                // Disabled rows have their own readable inks. Focus is a
+                                // gold border, not the neutral hover face.
+                                opacity: 1;
+                                pointer-focus-visible: false;
+                                background: self.enabled && self.has-hover ? Theme.raised : transparent;
+                                accessible-label: eligible ? "Select output: " + device.name : device.name;
+                                accessible-description: choice-visuals.reason;
+                                click-scope: device.id;
+                                changed click-scope => { if self.has-focus { close-button.take-focus(); } }
+                                changed has-focus => {
+                                    if self.has-focus { scroll.reveal(self.absolute-position.y - rows.absolute-position.y, self.height); }
+                                }
+                                clicked => {
+                                    if self.enabled {
+                                        root.device-action("select", device.id, "");
+                                        picker.close();
                                     }
-                                    if choice.reason != "": Caption {
-                                        x: rows.label-inset; width: parent.width - self.x;
-                                        text: choice.reason; height: self.preferred-height + 3px;
-                                        accessible-role: none;
-                                    }
+                                }
+                                choice-visuals := OutputDeviceVisuals {
+                                    width: parent.width; device: device; action-size: panel.action-size;
+                                    eligible: eligible; offline: root.offline;
+                                    show-arrow: parent.enabled && (parent.has-hover || parent.focus-visible);
                                 }
                             }
                         }
                     }
                 }
             }
-            // Positioned at the top, but after the roster in Tab order: selection
-            // is the primary action. Leave the current name visible while scrolling.
+            // The current output remains visible while scrolling, but eligible
+            // choices come first in Tab order. There is no deselect action.
             selected-row := VerticalLayout {
-                x: 1px; y: header.y + header.height; width: parent.width - 2px;
+                x: panel.row-left; y: header.height; width: parent.width - self.x - panel.row-right;
                 height: self.preferred-height;
-                for device in root.devices: VerticalLayout {
+                for device[index] in root.devices: VerticalLayout {
                     if device.selected: row := FocusScope {
-                        height: panel.row-height + (self.editing && self.stack-editor ? panel.action-size + 4px
-                            : self.reason != "" && !self.editing ? reason-text.height : 0px);
+                        height: self.editing ? editor-host.preferred-height : current-visuals.height;
                         focus-on-click: false; focus-on-tab-navigation: false;
-                        property <bool> current: device.available && !root.offline;
-                        property <string> reason: root.offline ? "" : !device.available ? "Not available"
-                            : !device.can-play ? "Cannot play audio" : "";
-                        property <string> device-id: device.id;
-                        property <string> editing-id;
-                        property <bool> editing: self.current && self.editing-id == self.device-id;
-                        // Larger text needs the whole line to show an ordinary name.
-                        property <bool> stack-editor: Theme.density >= 1.1;
-                        property <string> draft;
-                        changed device-id => { self.editing-id = ""; }
-                        changed current => {
-                            if !self.current && self.editing-id != "" {
-                                self.editing-id = "";
-                                close-button.take-focus();
-                            }
-                        }
+                        property <bool> renameable: device.available && !root.offline;
+                        property <bool> editing: panel.editing && panel.edit-id == device.id;
                         function finish(save: bool) {
-                            if !self.editing || (save && self.draft == "") { return; }
-                            self.editing-id = "";
+                            if !self.editing || (save && panel.draft == "") { return; }
+                            let id = panel.edit-id;
+                            let name = panel.draft;
+                            let changed-name = name != device.name;
+                            panel.edit-id = "";
+                            panel.edit-index = -1;
                             pencil.take-focus();
-                            if save && self.draft != device.name { root.device-action("rename", device.id, self.draft); }
+                            if save && changed-name { root.device-action("rename", id, name); }
                         }
                         capture-key-pressed(event) => {
                             if self.editing && event.text == Key.Escape {
@@ -173,70 +239,68 @@ export component OutputPicker inherits Action {
                             }
                             return reject;
                         }
-                        if row.current && !row.editing: checkmark := Text {
-                            x: panel.check-inset - selected-row.x; y: 0px;
-                            width: panel.text-guide - panel.check-inset - 4px; height: panel.row-height;
-                            text: "✓"; color: Theme.primary;
-                            font-size: 14px * Theme.density; font-weight: 600;
-                            horizontal-alignment: center; vertical-alignment: center;
-                            accessible-role: none;
-                        }
-                        selected-name := Text {
-                            visible: !row.editing;
-                            x: panel.text-guide - selected-row.x; y: 0px; height: panel.row-height;
-                            width: max(0px, pencil.x - 8px - self.x);
-                            text: device.name; color: row.current ? Theme.primary : Theme.muted;
-                            font-size: 14px * Theme.density; font-weight: 600;
-                            vertical-alignment: center; overflow: elide;
+                        current-visuals := OutputDeviceVisuals {
+                            visible: !row.editing; width: parent.width;
+                            device: device; action-size: panel.action-size;
+                            current: row.renameable && device.can-play; offline: root.offline;
+                            accessible-role: text;
                             accessible-label: device.name;
-                            accessible-item-selectable: row.current;
-                            accessible-item-selected: row.current;
-                            accessible-description: !row.current ? row.reason
-                                : row.reason == "" ? "Selected output" : "Selected output · " + row.reason;
+                            accessible-item-selectable: self.current;
+                            accessible-item-selected: self.current;
+                            accessible-description: self.detail;
                         }
                         pencil := Action {
-                            x: panel.width - selected-row.x - panel.action-inset - panel.action-size;
-                            y: (panel.row-height - self.height) / 2;
-                            visible: row.current && !row.editing; enabled: self.visible;
+                            x: parent.width - self.width; y: (parent.height - self.height) / 2;
+                            visible: row.renameable && !row.editing; enabled: self.visible;
                             width: panel.action-size; height: self.width; icon: "rename"; quiet: true;
+                            pointer-focus-visible: false; secondary-ink: Theme.muted;
                             accessible-label: "Rename device: " + device.name;
                             click-scope: device.id;
-                            clicked => { row.draft = device.name; row.editing-id = device.id; }
+                            changed click-scope => { if self.has-focus { close-button.take-focus(); } }
+                            clicked => { panel.draft = device.name; panel.edit-index = index; panel.edit-id = device.id; }
                         }
-                        if row.editing: editor := Rectangle {
-                            // Align the typed text (not the field border) to the names.
-                            x: panel.text-guide - selected-row.x - name-field.text-inset;
-                            y: (panel.row-height - panel.action-size) / 2;
-                            width: panel.width - selected-row.x - self.x - panel.action-inset;
-                            height: cancel-button.y + panel.action-size;
-                            name-field := Field {
-                                x: 0px; y: 0px; height: panel.action-size;
-                                width: row.stack-editor ? parent.width : max(0px, save-button.x - 4px);
-                                text <=> row.draft; field-label: "Device name";
-                                init => { self.take-focus(); }
-                                accepted => { row.finish(true); }
+                        editor-host := VerticalLayout {
+                            x: panel.edge - panel.row-left;
+                            width: panel.width - 2 * panel.edge;
+                            height: self.preferred-height;
+                            if row.editing: VerticalLayout {
+                                spacing: 8px; padding-top: 5px; padding-bottom: 6px;
+                                Caption { text: "Device name"; font-weight: 600; accessible-role: none; }
+                                Rectangle {
+                                    height: max(34px, 29px * Theme.density);
+                                    background: Theme.bg; clip: true;
+                                    border-width: name-field.has-focus ? 2px : 1px;
+                                    border-color: Theme.field-border(name-field.has-focus);
+                                    border-radius: Theme.control-radius;
+                                    name-field := TextInput {
+                                        x: 10px; height: parent.height; width: parent.width - 2 * self.x;
+                                        text <=> panel.draft;
+                                        single-line: true; vertical-alignment: center;
+                                        color: Theme.text; font-size: 14px * Theme.density;
+                                        selection-background-color: Theme.primary.with-alpha(0.3);
+                                        selection-foreground-color: Theme.text;
+                                        accessible-label: "Device name";
+                                        init => { self.focus(); self.select-all(); }
+                                        accepted => { row.finish(true); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Action {
+                                        height: panel.editor-button-height; text: "Cancel";
+                                        accessible-label: "Cancel device rename"; click-scope: panel.edit-id;
+                                        clicked => { row.finish(false); }
+                                    }
+                                    Action {
+                                        height: panel.editor-button-height; text: "Save"; primary: true;
+                                        enabled: panel.draft != "";
+                                        accessible-label: "Save device name"; click-scope: panel.edit-id;
+                                        clicked => { row.finish(true); }
+                                    }
+                                }
+                                Divider { }
                             }
-                            save-button := Action {
-                                x: cancel-button.x - self.width - 4px; y: cancel-button.y;
-                                width: self.min-width; height: panel.action-size;
-                                text: "Save"; primary: true; enabled: row.draft != "";
-                                accessible-label: "Save device name";
-                                clicked => { row.finish(true); }
-                            }
-                            cancel-button := Action {
-                                x: parent.width - self.width;
-                                y: row.stack-editor ? panel.action-size + 4px : 0px;
-                                width: self.min-width; height: panel.action-size;
-                                text: "Cancel"; quiet: true;
-                                accessible-label: "Cancel device rename";
-                                clicked => { row.finish(false); }
-                            }
-                        }
-                        reason-text := Caption {
-                            visible: row.reason != "" && !row.editing;
-                            x: selected-name.x; y: panel.row-height - 3px;
-                            width: parent.width - self.x - panel.action-inset; height: self.preferred-height + 3px;
-                            text: row.reason; accessible-role: none;
                         }
                     }
                 }
