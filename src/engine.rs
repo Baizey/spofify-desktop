@@ -202,6 +202,7 @@ struct Engine {
     #[cfg(test)]
     manual_mode_path: Option<std::path::PathBuf>,
     access: watch::Sender<Option<Access>>,
+    saved_playback: watch::Sender<crate::presentation::PlaybackSlot>,
     results: mpsc::Sender<Reply>,
     window: slint::Weak<AppWindow>,
     device_id: String,
@@ -1852,8 +1853,12 @@ impl Engine {
         self.tick_online(event);
     }
     fn publish(&self) {
-        self.player_view()
-            .publish(self.window.clone(), self.shared_epoch.clone(), self.epoch);
+        self.player_view().publish(
+            self.window.clone(),
+            self.shared_epoch.clone(),
+            self.epoch,
+            self.saved_playback.clone(),
+        );
     }
     fn player_view(&self) -> PlayerView {
         let mut p = PlayerView {
@@ -1876,6 +1881,7 @@ impl Engine {
         let saved = p.local_playback && !self.online.detached;
         if saved {
             p.media_track_token.clear();
+            p.saved_playback = None;
             p.output = "This desktop".into();
             p.status = self.action_status;
             p.playing = false;
@@ -1907,6 +1913,11 @@ impl Engine {
                     p.context_name.clone_from(&context.name);
                 }
                 p.duration = entry.track.duration;
+                if self.local.desired
+                    && let Some(audio) = &self.audio
+                {
+                    p.saved_playback = audio.saved_playback(&p.track, entry.track.recording);
+                }
                 p.control = true;
                 p.transport = true;
             }
@@ -1955,6 +1966,9 @@ impl Engine {
             } else if let Some(generation) = self.online_generation() {
                 p.queue_room_key = format!("online:{}:{generation}", self.room_incarnation);
             }
+        }
+        if let Some(saved) = &p.saved_playback {
+            p.loudness_source_token = format!("saved:{}:{}", p.media_track_token, saved.run);
         }
         p.queue_order_writable = !p.queue_order_token.is_empty();
         p
@@ -2154,6 +2168,7 @@ struct PlayerView {
     queue_order_awaiting_echo: bool,
     media_track_token: String,
     loudness_source_token: String,
+    saved_playback: Option<crate::presentation::SavedPlayback>,
     lyric_seek_before_ms: i32,
     playing: bool,
     wants_pause: bool,
@@ -2177,7 +2192,13 @@ struct PlayerView {
     device_binding: String,
 }
 impl PlayerView {
-    fn publish(self, weak: slint::Weak<AppWindow>, shared: Arc<AtomicU64>, epoch: u64) {
+    fn publish(
+        self,
+        weak: slint::Weak<AppWindow>,
+        shared: Arc<AtomicU64>,
+        epoch: u64,
+        saved_playback: watch::Sender<crate::presentation::PlaybackSlot>,
+    ) {
         let _ = slint::invoke_from_event_loop(move || {
             if shared.load(Ordering::SeqCst) != epoch {
                 return;
@@ -2185,6 +2206,19 @@ impl PlayerView {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
+            if ui.get_now_track_id() != self.track.as_str()
+                || ui.get_local_playback() != self.local_playback
+                || saved_playback
+                    .borrow()
+                    .saved
+                    .as_ref()
+                    .map(|saved| saved.run)
+                    != self.saved_playback.as_ref().map(|saved| saved.run)
+            {
+                crate::presentation::clear(&ui);
+            }
+            ui.set_saved_playback(self.saved_playback.is_some());
+            saved_playback.send_if_modified(|slot| slot.update(self.saved_playback));
             ui.set_manual_offline(self.offline);
             ui.set_local_playback(self.local_playback);
             ui.set_reconnecting(self.reconnecting);
@@ -2416,6 +2450,7 @@ pub fn start(
     window: slint::Weak<AppWindow>,
     epoch: Arc<AtomicU64>,
     access: watch::Sender<Option<Access>>,
+    saved_playback: watch::Sender<crate::presentation::PlaybackSlot>,
     mode: ModeControl,
     mut auth_intents: mpsc::UnboundedReceiver<AuthCommand>,
     auth_tx: mpsc::UnboundedSender<AuthCommand>,
@@ -2448,6 +2483,7 @@ pub fn start(
                 #[cfg(test)]
                 manual_mode_path: None,
                 access,
+                saved_playback,
                 results,
                 window,
                 device_id: uuid::Uuid::new_v4().to_string(),
@@ -2708,6 +2744,7 @@ mod tests {
             mode: ModeControl::default(),
             manual_mode_path: None,
             access,
+            saved_playback: watch::channel(Default::default()).0,
             results,
             window: slint::Weak::default(),
             device_id: "synthetic".into(),

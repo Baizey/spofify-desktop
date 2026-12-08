@@ -187,6 +187,20 @@ impl AudioInput {
         self.len
     }
 
+    pub(crate) fn saved_content(&self) -> Option<crate::offline::SavedContent> {
+        match &self.backing {
+            Backing::File {
+                file,
+                saved: Some(proof),
+                ..
+            } => Some(crate::offline::SavedContent {
+                file: file.clone(),
+                proof: proof.clone(),
+            }),
+            _ => None,
+        }
+    }
+
     pub(crate) fn cacheable(&self) -> bool {
         match &self.backing {
             Backing::Online(progress) => progress.state.load(Ordering::Acquire) == COMPLETE,

@@ -233,8 +233,9 @@ export component AppWindow inherits Window {
     pure callback resolve-active-lyric([TimedLyricLine], float, float) -> int;
     in property <[float]> waveform;
     in property <string> loudness-source-token;
+    in property <bool> saved-playback;
     in property <TrackLoudness> track-loudness;
-    out property <string> current-track-loudness: !root.local-mode && root.loudness-source-token != ""
+    out property <string> current-track-loudness: (!root.local-mode || root.saved-playback) && root.loudness-source-token != ""
         && root.track-loudness.binding == root.loudness-source-token
         && root.duration > 0 && root.duration >= root.track-loudness.min-seconds
         && root.duration <= root.track-loudness.max-seconds ? root.track-loudness.text : "";
@@ -838,7 +839,7 @@ export component AppWindow inherits Window {
                         lyric-seek-before-ms: self.lyrics-current && root.can-seek-lyrics ? root.lyric-seek-before-ms : 0;
                         seek-lyric(index, room, snapshot) => { root.seek-lyric(index, room, snapshot); }
                         step-lyric-seek(lines, before, index, down) => { root.step-lyric-seek(lines, before, index, down) }
-                        offline: root.local-mode;
+                        offline: root.local-mode && !root.saved-playback;
                         active-lyric-line: !self.offline && self.lyrics-lines.length > 0
                             ? root.resolve-active-lyric(self.lyrics-lines, root.elapsed, root.duration) : -1;
                         page-action(op, id) => { shell.entity(op, id, -1); }

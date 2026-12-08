@@ -1557,6 +1557,11 @@ impl Engine {
                         && actual.position_ms == cursor.position_ms
                 })
             {
+                if self.online.claim_pending.is_none()
+                    && self.online.native.matches_playback(cursor, audio)
+                {
+                    p.saved_playback = audio.saved_playback(&p.track, None);
+                }
                 let facts = audio.facts();
                 p.elapsed = facts.elapsed;
                 p.playing = facts.playing;

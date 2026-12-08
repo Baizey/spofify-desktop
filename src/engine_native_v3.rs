@@ -483,6 +483,13 @@ impl NativeV3 {
             .flatten()
     }
 
+    /// A projected online visit may not yet be the visit using the local sink.
+    pub(crate) fn matches_playback(&self, cursor: &Cursor, audio: &Audio) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            active.cursor == *cursor && active.run.is_some() && active.run == audio.run_identity()
+        })
+    }
+
     pub(crate) fn failed(&self) -> bool {
         self.active
             .as_ref()
@@ -1658,6 +1665,7 @@ mod tests {
         store.test_install(&api, &session, "a", &wav());
 
         // A new shared occurrence of the same queue row still needs source admission.
+        let previous = shared.cursor.clone();
         shared.cursor = new_visit(1);
         let next = Context {
             revision: 11,
@@ -1667,9 +1675,30 @@ mod tests {
         assert_eq!(readmit.id, "a");
         assert!(!readmit.portable_only);
         assert!(audio.cached("a").is_none() && audio.run_identity().is_none());
-        let verified = store.read(&api, &session, "a").unwrap().source;
-        native.complete(&shared, next, &mut audio, &readmit, Some(verified));
+        let verified = store.read(&api, &session, "a").unwrap();
+        let recording = verified.recording;
+        native.complete(&shared, next, &mut audio, &readmit, Some(verified.source));
         assert!(audio.cached("a").unwrap().is_saved());
+        assert!(native.matches_playback(&shared.cursor, &audio));
+        assert!(!native.matches_playback(&previous, &audio));
+        assert!(audio.saved_playback("a", Some(recording)).is_some());
+        assert!(audio.saved_playback("b", Some(recording)).is_none());
+        assert!(
+            audio
+                .saved_playback("a", Some(crate::offline::Recording::fixture()))
+                .is_none()
+        );
+        native.reconcile(
+            &shared,
+            Context {
+                mode: Mode::Follower,
+                snapshot: true,
+                ..next
+            },
+            &mut audio,
+        );
+        assert!(!native.matches_playback(&shared.cursor, &audio));
+        assert!(audio.saved_playback("a", Some(recording)).is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -42,6 +42,12 @@ Offline Mode v2 replaces the previous client offline mode. Clients do not import
 - When the user explicitly selects an unavailable track, show why it cannot play. Do not substitute a different track. During automatic queue advance, skip unavailable entries in queue order and stop if none can play. Repeat must not spin through an unavailable queue indefinitely.
 - Keep Downloads easy to reach. Indicate unavailable tracks in saved views without obscuring their metadata.
 
+### Desktop track extras
+
+New explicit track, album, artist and playlist saves request the pinned v1 track bundle. An unavailable bundle can fall back to the existing media descriptor. Missing, invalid or oversized optional details do not decide whether verified audio is playable. On Desktop, Now Playing uses retained art, waveform, measured loudness text and transferable plain/timed lyrics for the verified local decoder run. Timed highlighting and waveform/loudness use decoder duration, not catalog fallback timing. Offline lyrics are read-only; ordinary transport and shared lyric seek authority are unchanged. Browse art is unchanged.
+
+The scoped audio file remains the only retained record. `SPOFDL02` uses the same bounded header followed by exactly the original audio extent and a bounded supplemental trailer. The decoder and digest are limited to the audio extent. The trailer is read on demand for the matching verified descriptor, and binds the scoped track and recording SHA-256. Missing, truncated, oversized or corrupt trailers behave as no extras; removing the audio also removes the trailer. The client still reads original `SPOFDL01` records, which have no extras. Current and older Desktop binaries must not share a writable Downloads root: an older binary cannot read `SPOFDL02` and can fail a Downloads listing if the root contains one. There is no migration or backfill; remove and save an existing download again to obtain extras when available.
+
 ## 4. Account isolation
 
 - A returning user with an eligible saved session can cold-start offline and access that account's local content without waiting for a network check. The manual offline preference alone does not establish an identity.
@@ -50,6 +56,8 @@ Offline Mode v2 replaces the previous client offline mode. Clients do not import
 ## 5. Acceptance tests
 
 Run on both clients. Use an injectable clock, controlled responses, and network request counts where applicable. Cover the relaunch path on a running client as well as in automated tests.
+
+For the Desktop track-content trajectory, build the trusted Go `./cmd/offline-fixture` with `-ldflags "-X main.sourceRevision=<full Go commit>"` and build Desktop with `cargo test --locked --bin spofify-desktop --no-run`. Run `python3 scripts/acceptance/offline_track_content.py --fixture-binary <Go binary> --fixture-revision <full Go commit> --desktop-test-binary <Cargo test executable>`. The runner creates a private profile and disposable accounts, enables transfer only for the synthetic fixture, and starts server and client on worker-local loopback.
 
 | Scenario | Expected result |
 | --- | --- |

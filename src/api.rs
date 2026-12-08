@@ -603,13 +603,18 @@ impl Api {
 
     #[cfg(test)]
     pub(crate) fn test_session_with_deadline(&self, deadline: Instant) -> Session {
+        self.test_session_for("synthetic", deadline)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_session_for(&self, account_id: &str, deadline: Instant) -> Session {
         Session {
-            account_id: "synthetic".into(),
+            account_id: account_id.into(),
             username: "synthetic".into(),
             role: "admin".into(),
             secrets: Arc::new(SessionSecrets {
                 owner: self.identity.clone(),
-                account_id: "synthetic".into(),
+                account_id: account_id.into(),
                 network: watch::Sender::new(0),
                 credentials: Some(NetworkCredentials {
                     cookie: HeaderValue::from_static("spofify_session=synthetic"),
@@ -1009,17 +1014,46 @@ impl Api {
         session: &Session,
         track_id: &str,
     ) -> Result<Vec<u8>, ApiError> {
+        self.offline_track_json(session, track_id, "media", OFFLINE_MEDIA_BODY)
+            .await
+    }
+
+    /// None means the bundle route/representation is unavailable. Do not mask
+    /// authentication, admission or authoritative transport failures with local data.
+    pub(crate) async fn offline_bundle(
+        &self,
+        session: &Session,
+        track_id: &str,
+    ) -> Result<Option<Vec<u8>>, ApiError> {
+        match self
+            .offline_track_json(session, track_id, "bundle", crate::media::saved::MAX_BUNDLE)
+            .await
+        {
+            Ok(body) => Ok(Some(body)),
+            // Legacy route absence or an incompatible/oversized representation.
+            // /media remains authoritative (including on a genuine track 404).
+            Err(err) if err == INVALID_RESPONSE || matches!(err.status, 404 | 405 | 501) => {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn offline_track_json(
+        &self,
+        session: &Session,
+        track_id: &str,
+        resource: &'static str,
+        bound: usize,
+    ) -> Result<Vec<u8>, ApiError> {
         self.with_authenticated_network(session, async {
-            let url = self.offline_track_url(track_id, "media")?;
+            let url = self.offline_track_url(track_id, resource)?;
             let response = self
                 .send_audio_headers(session, url, "application/json", AudioRequest::Offline)
                 .await?;
-            tokio::time::timeout(
-                BODY_STALL,
-                self.offline_json_body(session, response, OFFLINE_MEDIA_BODY),
-            )
-            .await
-            .map_err(|_| api_auth::TRANSIENT_NETWORK)?
+            tokio::time::timeout(BODY_STALL, self.offline_json_body(session, response, bound))
+                .await
+                .map_err(|_| api_auth::TRANSIENT_NETWORK)?
         })
         .await
     }
@@ -2621,6 +2655,48 @@ mod tests {
             bytes.extend_from_slice(&chunk);
         }
         bytes
+    }
+
+    #[tokio::test]
+    async fn offline_bundle_is_bounded_and_only_marks_unavailable_representations() {
+        let wire = Wire::new(vec![
+            json(r#"{"media":{},"content":{}}"#),
+            reply(404, &[], "endpoint missing"),
+            reply(200, &[("Content-Type", "text/plain")], "incompatible"),
+            json(&"x".repeat(crate::media::saved::MAX_BUNDLE + 1)),
+            reply(403, &[], "denied"),
+            reply(409, &[], "media changed"),
+            reply(429, &[("Retry-After", "60")], "admission busy"),
+            reply(503, &[], "temporarily unavailable"),
+            reply(401, &[], "no grant"),
+        ]);
+        let api = wire.api();
+        let session = api.test_session();
+        let id = "track% ?#";
+        assert_eq!(
+            api.offline_bundle(&session, id).await.unwrap().unwrap(),
+            br#"{"media":{},"content":{}}"#
+        );
+        for _ in 0..3 {
+            assert_eq!(api.offline_bundle(&session, id).await.unwrap(), None);
+        }
+        for status in [403, 409, 429, 503, 401] {
+            assert_eq!(
+                failure(api.offline_bundle(&session, id).await).status,
+                status
+            );
+        }
+        assert!(failure(api.offline_bundle(&session, id).await).expired);
+        let requests = wire.recorded();
+        assert_eq!(requests.len(), 9);
+        for request in &requests {
+            assert_eq!(
+                request.first_line,
+                "GET /api/me/offline/v1/tracks/track%25%20%3F%23/bundle HTTP/1.1"
+            );
+            assert_eq!(request.header("accept"), Some("application/json"));
+            assert!(request.header("cookie").is_some());
+        }
     }
 
     #[tokio::test]

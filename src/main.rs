@@ -82,6 +82,7 @@ fn clear(ui: &AppWindow) {
     ui.set_room_token("".into());
     ui.set_queue_room_key("".into());
     ui.set_media_track_token("".into());
+    ui.set_saved_playback(false);
     ui.set_now_album_id("".into());
     ui.set_now_album_name("".into());
     ui.set_now_credits(Default::default());
@@ -127,6 +128,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     let epoch = Arc::new(AtomicU64::new(0));
     let (access_tx, access) = watch::channel(None);
+    let (saved_playback_tx, saved_playback) = watch::channel(Default::default());
     let mode = mode::ModeControl::default();
     let (auth_tx, auth_rx) = mpsc::unbounded_channel();
     ui.set_busy(true);
@@ -141,6 +143,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.as_weak(),
         epoch.clone(),
         access_tx,
+        saved_playback_tx,
         mode.clone(),
         auth_rx,
         auth_tx.clone(),
@@ -155,6 +158,7 @@ fn main() -> Result<(), slint::PlatformError> {
         presentation::install(
             &ui,
             access.clone(),
+            saved_playback,
             epoch.clone(),
             move |ui, room, snapshot, start_ms| {
                 send(

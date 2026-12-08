@@ -7,6 +7,7 @@ use crate::{
     api::{Api, ApiError, Session},
     desk::Access,
     media,
+    offline::SavedContent,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedPixelBuffer, Timer, TimerMode, VecModel};
 use std::{
@@ -18,9 +19,42 @@ use std::{
     thread,
     time::Duration,
 };
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Semaphore, oneshot, watch};
 
 pub(crate) type AccessRx = watch::Receiver<Option<Access>>;
+type PlaybackRx = watch::Receiver<PlaybackSlot>;
+
+/// Proof from the currently selected decoder run, never from a track lookup.
+#[derive(Clone, Debug)]
+pub(crate) struct SavedPlayback {
+    pub(crate) run: u64,
+    pub(crate) content: SavedContent,
+    pub(crate) duration: Option<Duration>,
+}
+
+impl PartialEq for SavedPlayback {
+    fn eq(&self, other: &Self) -> bool {
+        self.run == other.run && self.duration == other.duration
+    }
+}
+impl Eq for SavedPlayback {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlaybackSlot {
+    revision: u64,
+    pub(crate) saved: Option<SavedPlayback>,
+}
+
+impl PlaybackSlot {
+    pub(crate) fn update(&mut self, next: Option<SavedPlayback>) -> bool {
+        if self.saved == next {
+            return false;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.saved = next;
+        true
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Account {
@@ -199,6 +233,16 @@ struct Demand {
     visible: bool,
     display_revision: u64,
     loudness_binding: String,
+    live_details: bool,
+    playback: PlaybackSlot,
+}
+
+impl Demand {
+    fn current(&self, ui: &AppWindow, playback: &PlaybackRx) -> bool {
+        self.live_details == live_details(ui)
+            && self.playback.saved.is_some() == ui.get_saved_playback()
+            && self.playback == *playback.borrow()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -222,7 +266,11 @@ impl LyricDemand {
     }
 
     fn needs_read(&self) -> bool {
-        self.view.visible && !self.view.track.is_empty() && !self.available
+        self.view.visible
+            && self.view.live_details
+            && self.view.playback.saved.is_none()
+            && !self.view.track.is_empty()
+            && !self.available
     }
 
     fn matches(&self, ui: &AppWindow) -> bool {
@@ -233,12 +281,20 @@ impl LyricDemand {
     }
 }
 
-fn demand(ui: &AppWindow, display_revision: u64) -> Demand {
+fn live_details(ui: &AppWindow) -> bool {
+    // A selected private queue can be paused or verifying a saved input while
+    // the account is online. Track-ID network details are not proof for it.
+    !ui.get_local_mode() && !ui.get_local_playback()
+}
+
+fn demand(ui: &AppWindow, display_revision: u64, playback: &PlaybackRx) -> Demand {
     Demand {
         track: ui.get_now_track_id().to_string(),
         visible: ui.get_page_kind() == "now",
         display_revision,
         loudness_binding: ui.get_loudness_source_token().to_string(),
+        live_details: live_details(ui),
+        playback: playback.borrow().clone(),
     }
 }
 
@@ -271,6 +327,7 @@ pub(crate) fn clear(ui: &AppWindow) {
 pub(crate) fn install(
     ui: &AppWindow,
     access: AccessRx,
+    playback: PlaybackRx,
     epoch: Arc<AtomicU64>,
     seek: impl Fn(&AppWindow, String, LyricSnapshot, i32) + 'static,
 ) -> Presentation {
@@ -320,7 +377,7 @@ pub(crate) fn install(
     clear(ui);
     ui.on_resolve_active_lyric(displayed_lyric_line);
     ui.on_step_lyric_seek(step_lyric_seek);
-    let initial = demand(ui, 0);
+    let initial = demand(ui, 0, &playback);
     let (tx, rx) = watch::channel(initial.clone());
     let (lyrics_tx, lyrics_rx) = watch::channel(LyricDemand::from_ui(ui, initial.clone()));
     let weak = ui.as_weak();
@@ -331,10 +388,10 @@ pub(crate) fn install(
         revision: initial.display_revision,
     }));
     {
-        let (access, shown) = (access.clone(), shown.clone());
+        let (access, shown, playback) = (access.clone(), shown.clone(), playback.clone());
         observer.start(TimerMode::Repeated, Duration::from_millis(50), move || {
             let Some(ui) = weak.upgrade() else { return };
-            let mut next = demand(&ui, 0);
+            let mut next = demand(&ui, 0, &playback);
             next.display_revision =
                 bind_display(&ui, &shown, Account::current(&access), &next.track);
             let lyrics = LyricDemand::from_ui(&ui, next.clone());
@@ -348,8 +405,15 @@ pub(crate) fn install(
     let weak = ui.as_weak();
     let worker = Worker::start("desktop-presentation", move || async move {
         tokio::join!(
-            run_media(weak.clone(), access.clone(), rx, shown.clone()),
-            run_lyrics(weak, access, lyrics_rx, shown, epoch),
+            run_media(
+                weak.clone(),
+                access.clone(),
+                rx,
+                shown.clone(),
+                playback.clone(),
+                epoch.clone()
+            ),
+            run_lyrics(weak, access, lyrics_rx, shown, playback, epoch),
         );
     });
     Presentation {
@@ -413,8 +477,76 @@ fn bind_display(
 struct Projection {
     art: Option<media::Artwork>,
     waveform: Option<(media::Envelope, Option<f64>)>,
+    lyrics: Option<LyricProjection>,
     status: &'static str,
     settled: bool,
+}
+
+async fn load_saved(account: &Account, saved: SavedPlayback, visible: bool) -> Projection {
+    static SLOT: Semaphore = Semaphore::const_new(1);
+    let duration = saved.duration;
+    let api = account.api.clone();
+    let session = account.session.clone();
+    let extras = tokio::time::timeout(Duration::from_secs(5), async {
+        let permit = SLOT.acquire().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            saved.content.read(&api, &session)
+        })
+        .await
+        .ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    project_saved(extras, duration, visible, account.offline)
+}
+
+fn project_saved(
+    extras: media::saved::SavedExtras,
+    duration: Option<Duration>,
+    visible: bool,
+    offline: bool,
+) -> Projection {
+    let waveform = extras.waveform.and_then(|waveform| {
+        let envelope = waveform.envelope?;
+        (visible && duration.is_some_and(|d| envelope.matches_duration(d)))
+            .then_some((envelope, waveform.integrated_loudness_lufs))
+    });
+    let lyrics = visible.then(|| {
+        extras
+            .lyrics
+            .filter(|lyrics| {
+                // Never use the catalog's fallback duration for a saved timeline.
+                lyrics.state != media::LyricsState::Timed
+                    || lyrics
+                        .lines
+                        .last()
+                        .zip(duration)
+                        .is_some_and(|(line, duration)| {
+                            Duration::from_millis(line.start_ms) <= duration
+                        })
+            })
+            .map_or_else(
+                || LyricProjection {
+                    status: "Lyrics unavailable.",
+                    ..Default::default()
+                },
+                |lyrics| project_lyrics(Ok(lyrics)),
+            )
+    });
+    Projection {
+        status: if visible && extras.artwork.is_none() && waveform.is_none() && offline {
+            "Offline"
+        } else {
+            ""
+        },
+        art: extras.artwork,
+        waveform,
+        lyrics,
+        settled: true,
+    }
 }
 
 async fn load_media(account: &Account, id: &str, expanded: bool) -> Projection {
@@ -428,6 +560,7 @@ async fn load_media(account: &Account, id: &str, expanded: bool) -> Projection {
             settled: art.is_ok(),
             art: art.ok().flatten(),
             waveform: None,
+            lyrics: None,
             status: "",
         };
     }
@@ -462,6 +595,7 @@ async fn load_media(account: &Account, id: &str, expanded: bool) -> Projection {
     Projection {
         art,
         waveform,
+        lyrics: None,
         status: match usable {
             2 => "",
             0 if settled => "No cover art or waveform is available.",
@@ -605,6 +739,7 @@ async fn run_lyrics(
     mut access: AccessRx,
     mut wanted: watch::Receiver<LyricDemand>,
     shown: DisplayBinding,
+    playback: PlaybackRx,
     epoch: Arc<AtomicU64>,
 ) {
     loop {
@@ -625,9 +760,9 @@ async fn run_lyrics(
                         // change right before this backoff elapsed. Check live UI
                         // state before issuing each GET, not just when publishing.
                         let (tx, live) = oneshot::channel();
-                        let demand = request.clone();
+                        let (demand, playback) = (request.clone(), playback.clone());
                         let _ = ui.upgrade_in_event_loop(move |ui| {
-                            let _ = tx.send(demand.matches(&ui));
+                            let _ = tx.send(demand.matches(&ui) && demand.view.current(&ui, &playback));
                         });
                         if live.await != Ok(true)
                             || epoch.load(Ordering::SeqCst) != account.epoch
@@ -648,8 +783,10 @@ async fn run_lyrics(
                     access: access.clone(),
                     account: account.clone(),
                     shown: shown.clone(),
+                    playback: playback.clone(),
+                    epoch: epoch.clone(),
                 }
-                .lyrics(request, project_lyrics(result), epoch.clone());
+                .lyrics(request, project_lyrics(result));
             }
         }
         // A bounded read per demand, not polling. Valid DTOs (including pending
@@ -666,6 +803,8 @@ async fn run_media(
     mut access: AccessRx,
     mut wanted: watch::Receiver<Demand>,
     shown: DisplayBinding,
+    playback: PlaybackRx,
+    epoch: Arc<AtomicU64>,
 ) {
     // Keep the last complete artwork/waveform response for the current display.
     // Lyrics have their own demand and can publish or retry independently.
@@ -679,6 +818,8 @@ async fn run_media(
                 && loaded.track == request.track
                 && loaded.display_revision == request.display_revision
                 && loaded.loudness_binding == request.loudness_binding
+                && loaded.live_details == request.live_details
+                && loaded.playback == request.playback
                 && (loaded.visible || !request.visible)
                 && delivered.load(Ordering::Acquire)
         }) {
@@ -693,16 +834,28 @@ async fn run_media(
                 access: access.clone(),
                 account: account.clone(),
                 shown: shown.clone(),
+                playback: playback.clone(),
+                epoch: epoch.clone(),
             };
-            if account.offline {
-                delivery.media(request, wanted.clone(), None, "Offline", None);
+            if request.playback.saved.is_none() && (account.offline || !request.live_details) {
+                let projected = (!account.offline && request.visible).then(|| {
+                    project_saved(media::saved::SavedExtras::default(), None, true, false)
+                });
+                let status = if account.offline { "Offline" } else { "" };
+                delivery.media(request, wanted.clone(), projected, status, None);
             } else if satisfied.is_none() {
                 // Bias invalidation before work, including an already queued access change.
                 let projected = tokio::select! {
                     biased;
                     change = scope_changed(&mut access, Some(account)) => { if !change { break } continue; }
                     change = wanted.changed() => { if change.is_err() { break } continue; }
-                    data = load_media(account, &request.track, request.visible) => data,
+                    data = async {
+                        if let Some(saved) = &request.playback.saved {
+                            load_saved(account, saved.clone(), request.visible).await
+                        } else {
+                            load_media(account, &request.track, request.visible).await
+                        }
+                    } => data,
                 };
                 let status = projected.status;
                 let delivered = projected.settled.then(|| Arc::new(AtomicBool::new(false)));
@@ -726,6 +879,8 @@ struct Delivery {
     access: AccessRx,
     account: Account,
     shown: DisplayBinding,
+    playback: PlaybackRx,
+    epoch: Arc<AtomicU64>,
 }
 
 impl Delivery {
@@ -740,9 +895,14 @@ impl Delivery {
             access,
             account,
             shown,
+            playback,
+            epoch,
         } = self;
         let _ = ui.upgrade_in_event_loop(move |ui| {
-            if !account.matches(&access) {
+            if epoch.load(Ordering::SeqCst) != account.epoch
+                || !account.matches(&access)
+                || !request.current(&ui, &playback)
+            {
                 return;
             }
             // Record a live track change even if the timer hasn't observed it.
@@ -757,19 +917,11 @@ impl Delivery {
         });
     }
 
-    fn lyrics(self, request: LyricDemand, lyrics: LyricProjection, epoch: Arc<AtomicU64>) {
-        let account_epoch = self.account.epoch;
+    fn lyrics(self, request: LyricDemand, lyrics: LyricProjection) {
         self.update(
             request.view.clone(),
-            move |ui| epoch.load(Ordering::SeqCst) == account_epoch && request.matches(ui),
-            move |ui, track| {
-                ui.invoke_renew_lyric_snapshot(!lyrics.lines.is_empty());
-                ui.set_lyrics_text(lyrics.text.unwrap_or_default().into());
-                ui.set_lyrics_lines(lyric_model(lyrics.lines));
-                ui.set_lyrics_attribution(lyrics.attribution.into());
-                ui.set_lyrics_status(lyrics.status.into());
-                ui.set_lyrics_track_id(track.into());
-            },
+            move |ui| request.matches(ui),
+            move |ui, track| apply_lyrics(&ui, track, lyrics),
         );
     }
 
@@ -791,9 +943,12 @@ impl Delivery {
                     && (ui.get_page_kind() == "now") == visible
                     && ui.get_loudness_source_token() == current_binding
             },
-            move |ui, _| {
+            move |ui, track| {
                 let mut complete = true;
                 if let Some(data) = projected {
+                    if let Some(lyrics) = data.lyrics {
+                        apply_lyrics(&ui, track, lyrics);
+                    }
                     if let Some(art) = data.art {
                         let buffer = SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
                             &art.rgba, art.width, art.height,
@@ -838,6 +993,15 @@ impl Delivery {
     }
 }
 
+fn apply_lyrics(ui: &AppWindow, track: String, lyrics: LyricProjection) {
+    ui.invoke_renew_lyric_snapshot(!lyrics.lines.is_empty());
+    ui.set_lyrics_text(lyrics.text.unwrap_or_default().into());
+    ui.set_lyrics_lines(lyric_model(lyrics.lines));
+    ui.set_lyrics_attribution(lyrics.attribution.into());
+    ui.set_lyrics_status(lyrics.status.into());
+    ui.set_lyrics_track_id(track.into());
+}
+
 fn format_loudness(value: f64) -> String {
     // Use the real minus glyph; normalize signed zero at display precision.
     let sign = if value <= -0.05 { "−" } else { "" };
@@ -852,6 +1016,31 @@ fn format_loudness(value: f64) -> String {
 mod tests {
     use super::*;
     use crate::api::Origin;
+
+    #[test]
+    fn saved_waveform_loudness_and_timed_lyrics_require_decoder_timing() {
+        let body = serde_json::to_vec(&media::saved::tests::content("track")).unwrap();
+        let project = |duration, visible| {
+            project_saved(
+                media::saved::decode_extras(&body, "track"),
+                duration,
+                visible,
+                true,
+            )
+        };
+        let playing = project(Some(Duration::from_secs(1)), true);
+        assert_eq!(playing.waveform.unwrap().1, Some(-19.4));
+        assert_eq!(playing.lyrics.unwrap().lines[1].start_ms, 500);
+        assert!(playing.art.is_some());
+        for duration in [None, Some(Duration::from_millis(300))] {
+            let wrong = project(duration, true);
+            assert!(wrong.waveform.is_none());
+            assert!(wrong.lyrics.unwrap().lines.is_empty());
+            assert!(wrong.art.is_some());
+        }
+        let dock = project(Some(Duration::from_secs(1)), false);
+        assert!(dock.art.is_some() && dock.waveform.is_none() && dock.lyrics.is_none());
+    }
 
     #[test]
     fn dock_waveform_keeps_peaks_at_both_edges_and_bounds_bar_count() {
@@ -890,6 +1079,8 @@ mod tests {
                 visible: true,
                 display_revision: 1,
                 loudness_binding: String::new(),
+                live_details: true,
+                playback: PlaybackSlot::default(),
             },
             occurrence: "online:1:chain:1".into(),
             open_generation: 1,
