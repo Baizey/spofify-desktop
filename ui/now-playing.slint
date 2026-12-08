@@ -48,11 +48,20 @@ component LyricsReader inherits Rectangle {
     in property <string> status;
     in property <string> track-id;
     in property <length> reading-height;
+    in property <length> outer-scroll-y;
     in property <bool> active;
     in property <int> seek-before-ms;
     in property <string> seek-room;
     in property <string> seek-occurrence;
     in property <string> seek-snapshot;
+    pure function lyric-time(start-ms: int) -> string {
+        let seconds = floor(start-ms / 1000);
+        let remainder = mod(seconds, 60);
+        return floor(seconds / 60) + ":" + (remainder < 10 ? "0" : "") + remainder;
+    }
+    pure function line-can-seek(line: TimedLyricLine) -> bool {
+        return root.can-seek && line.sung && line.start-ms >= 0 && line.start-ms < root.seek-before-ms;
+    }
     callback seek-line(int, string, string);
     pure callback step-seek([TimedLyricLine], int, int, bool) -> int;
     callback reveal();
@@ -64,6 +73,10 @@ component LyricsReader inherits Rectangle {
         reading-focus.activation-key = "";
     }
     changed seek-room => { root.cancel-presses(); }
+    // Retire the gesture even if the cutoff or outer scroll returns to its
+    // original value before release. Release also checks the live values.
+    changed seek-before-ms => { root.cancel-presses(); }
+    changed outer-scroll-y => { root.cancel-presses(); }
     changed seek-occurrence => { root.chosen-line = -1; root.cancel-presses(); }
     changed seek-snapshot => { root.chosen-line = -1; root.cancel-presses(); }
     changed can-seek => {
@@ -74,24 +87,45 @@ component LyricsReader inherits Rectangle {
     public function take-focus() { reading-focus.focus(); }
     function pan(step: length) { reader.content-x = clamp(reader.content-x + step, -root.horizontal-limit, 0px); }
 
-    property <length> heading-y: 14px;
-    out property <length> heading-height: 53px;
+    property <length> heading-y: 10px;
+    property <length> heading-line: max(33px, heading.preferred-height);
+    out property <length> heading-height: root.heading-y + root.heading-line + 10px;
     property <length> pan-height: root.horizontal-limit > 0px ? 22px : 0px;
     property <bool> has-lyrics: root.lyrics != "" || root.lines.length > 0;
     property <length> verse-size: 19px * Theme.density;
     property <length> horizontal-limit: max(0px, reader.content-width - reader.visible-width);
     property <length> vertical-limit: max(0px, reader.content-height - reader.visible-height);
     property <length> edge: 12px;
+    property <length> time-size: 13px * Theme.density;
+    property <length> time-width: time-sample.preferred-width;
+    property <length> rail-x: root.edge + root.time-width + 9px;
+    property <length> verse-x: root.rail-x + 15px;
+    property <length> trailing-lane: 12px;
+    property <length> bottom-inset: 10px;
     preferred-height: root.heading-height + (root.has-lyrics ? root.reading-height : 50px);
+    background: Theme.panel;
+    border-width: 1px; border-color: Theme.line; border-radius: Theme.container-radius;
     changed track-id => { reader.content-x = 0px; reader.content-y = 0px; }
     changed horizontal-limit => { reader.content-x = clamp(reader.content-x, -root.horizontal-limit, 0px); }
     changed vertical-limit => { reader.content-y = clamp(reader.content-y, -root.vertical-limit, 0px); }
 
-    Divider { y: 0px; }
+    // The validated starts are sorted. With the app's monospace font, the
+    // last stamp measures the whole gutter, without reserving four minute
+    // digits on every song or shifting the rail on a playback update.
+    time-sample := Text {
+        visible: false;
+        text: root.lines.length > 0 ? root.lyric-time(root.lines[root.lines.length - 1].start-ms) : "";
+        font-size: root.time-size; font-weight: 700;
+    }
+    line-sample := Text {
+        visible: false;
+        text: "M"; font-size: root.verse-size; font-weight: 700;
+    }
+    Divider { x: root.edge; y: root.heading-height - 5px; width: max(0px, parent.width - 2 * self.x); }
 
     heading := Text {
         x: root.edge; y: root.heading-y;
-        height: 33px;
+        height: root.heading-line;
         text: "Lyrics";
         color: Theme.text;
         font-size: 22px * Theme.density;
@@ -103,7 +137,7 @@ component LyricsReader inherits Rectangle {
         enabled: root.active;
         accessible-role: groupbox; accessible-label: "Lyrics";
         accessible-description: !root.has-lyrics ? root.status
-            : root.can-seek ? (root.horizontal-limit > 0px
+            : root.can-seek && root.step-seek(root.lines, root.seek-before-ms, -1, true) >= 0 ? (root.horizontal-limit > 0px
                 ? "Up and Down select a line; Enter seeks. Left and Right read long lines."
                 : "Up and Down select a line; Enter seeks.")
             : root.horizontal-limit > 0px ? "Use Left and Right arrows to read long lines" : "";
@@ -113,6 +147,9 @@ component LyricsReader inherits Rectangle {
         property <string> key-room;
         property <string> key-occurrence;
         property <string> key-snapshot;
+        property <int> key-revision;
+        property <int> key-cutoff;
+        property <length> key-outer-y;
         changed has-focus => {
             if self.has-focus { root.reveal(); }
             else { self.activation-key = ""; root.chosen-line = -1; }
@@ -134,6 +171,9 @@ component LyricsReader inherits Rectangle {
                     self.key-room = root.seek-room;
                     self.key-occurrence = root.seek-occurrence;
                     self.key-snapshot = root.seek-snapshot;
+                    self.key-revision = root.gesture-revision;
+                    self.key-cutoff = root.seek-before-ms;
+                    self.key-outer-y = root.outer-scroll-y;
                 }
                 return accept;
             }
@@ -161,9 +201,11 @@ component LyricsReader inherits Rectangle {
         key-released(event) => {
             if self.activation-key != "" && event.text == self.activation-key {
                 self.activation-key = "";
-                if root.can-seek && self.key-line == root.chosen-line
+                if self.key-line == root.chosen-line && self.key-line >= 0 && self.key-line < root.lines.length
+                    && root.line-can-seek(root.lines[self.key-line])
                     && self.key-room == root.seek-room && self.key-occurrence == root.seek-occurrence
-                    && self.key-snapshot == root.seek-snapshot
+                    && self.key-snapshot == root.seek-snapshot && self.key-revision == root.gesture-revision
+                    && self.key-cutoff == root.seek-before-ms && self.key-outer-y == root.outer-scroll-y
                     && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
                     root.seek-line(self.key-line, self.key-room, self.key-snapshot);
                 }
@@ -173,29 +215,30 @@ component LyricsReader inherits Rectangle {
         }
         if !root.has-lyrics: Caption {
             x: root.edge; y: root.heading-height;
-            width: parent.width - self.x;
+            width: max(0px, parent.width - 2 * self.x);
             text: root.status;
             font-size: 14px * Theme.density;
-            wrap: word-wrap;
+            wrap: word-wrap; overflow: clip;
             accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
         }
         reader := ScrollView {
-            y: root.heading-height; width: parent.width; height: parent.height - self.y - root.pan-height;
+            x: 6px; y: root.heading-height; width: max(0px, parent.width - 2 * self.x);
+            height: max(0px, parent.height - self.y - root.pan-height - root.bottom-inset);
             visible: root.has-lyrics;
             horizontal-scrollbar-policy: always-off;
             vertical-scrollbar-policy: as-needed;
-            // Reserve a little space at the far edge for the desktop scrollbars.
-            content-width: max(self.visible-width, verses.preferred-width + 16px);
-            content-height: max(self.visible-height, credit.y + credit.height + 8px);
+            content-width: max(self.visible-width, verses.preferred-width);
+            content-height: max(self.visible-height, credit.y + credit.height + 6px);
             changed content-x => { root.cancel-presses(); }
             changed content-y => { root.cancel-presses(); }
             verses := VerticalLayout {
                 x: 0px; y: 3px;
-                width: max(0px, reader.content-width - 16px);
+                width: reader.content-width;
                 height: self.preferred-height;
                 alignment: start;
                 if root.lyrics != "": VerticalLayout {
                     padding-left: root.edge;
+                    padding-right: root.edge;
                     Text {
                         text: root.lyrics; color: Theme.text;
                         font-size: root.verse-size; font-weight: 500; wrap: no-wrap;
@@ -203,14 +246,27 @@ component LyricsReader inherits Rectangle {
                     }
                 }
                 for line[index] in root.lines: lyric-row := Rectangle {
-                    property <bool> current: index == root.active-line && line.sung;
-                    property <bool> seekable: root.can-seek && line.sung && line.start-ms >= 0 && line.start-ms < root.seek-before-ms;
+                    property <bool> timed: line.sung && line.start-ms >= 0;
+                    property <bool> current: self.timed && index == root.active-line;
+                    property <bool> seekable: root.line-can-seek(line);
                     property <bool> chosen: self.seekable && reading-focus.has-focus && index == root.chosen-line;
-                    preferred-width: root.edge + words.preferred-width;
-                    height: max(root.verse-size, words.preferred-height) + 6px;
+                    property <bool> hovered: pointer.enabled && pointer.has-hover;
+                    property <string> timestamp-label: self.timed ? root.lyric-time(line.start-ms) : "";
+                    property <string> reading-label: self.timed ? line.text + ", starts at " + self.timestamp-label : line.text;
+                    property <length> row-inset: 3px;
+                    // The marker is centered on the first text line, even for an
+                    // authored cue with hard breaks. Both it and the tint scroll with this row.
+                    property <length> marker-y: 5px + line-sample.preferred-height / 2;
+                    preferred-width: root.verse-x + measure.preferred-width + root.trailing-lane;
+                    height: max(line-sample.preferred-height, measure.preferred-height) + 10px;
+                    // Playback emphasis cannot resize the scroller or move a hit target.
+                    measure := Text {
+                        visible: false;
+                        text: line.text; font-size: root.verse-size; font-weight: 700; wrap: no-wrap;
+                    }
                     if self.seekable: Rectangle {
                         accessible-role: button;
-                        accessible-label: line.text;
+                        accessible-label: lyric-row.reading-label;
                         accessible-description: lyric-row.current ? "Current line" : "";
                         accessible-item-selectable: true;
                         accessible-item-selected: lyric-row.chosen;
@@ -220,7 +276,7 @@ component LyricsReader inherits Rectangle {
                     }
                     if !self.seekable: Rectangle {
                         accessible-role: text;
-                        accessible-label: line.text;
+                        accessible-label: lyric-row.reading-label;
                         accessible-description: lyric-row.current ? "Current line" : "";
                     }
                     changed chosen => {
@@ -234,24 +290,59 @@ component LyricsReader inherits Rectangle {
                             root.reveal();
                         }
                     }
-                    if self.current: Rectangle {
-                        x: 0px; y: 0px; width: min(parent.width, words.preferred-width + 2 * root.edge); height: parent.height;
-                        border-radius: 4px; background: Theme.primary.with-alpha(0.11);
+                    row-fill := Rectangle {
+                        x: lyric-row.row-inset - reader.content-x; y: 2px;
+                        width: max(0px, reader.visible-width - 2 * lyric-row.row-inset); height: max(0px, parent.height - 4px);
+                        border-radius: Theme.control-radius;
+                        background: lyric-row.current ? Theme.primary.with-alpha(0.11)
+                            : lyric-row.hovered ? Theme.raised : transparent;
                     }
-                    words := Text {
-                        x: root.edge; width: max(0px, parent.width - self.x);
-                        height: parent.height; vertical-alignment: center;
-                        text: line.text;
-                        color: lyric-row.chosen ? Theme.tertiary
-                            : pointer.enabled && pointer.has-hover ? Theme.primary : Theme.text;
-                        font-size: root.verse-size; font-weight: 500; wrap: no-wrap;
+                    // The timeline is laid out in each row, never in proportion to elapsed time.
+                    // Only sung cues have a timestamp and dot; an authored blank cue has neither.
+                    Rectangle {
+                        x: root.rail-x - reader.content-x; width: 1px; height: parent.height;
+                        background: index < root.active-line ? Theme.primary.with-alpha(0.52) : Theme.line;
+                        if lyric-row.current: Rectangle {
+                            width: 1px; height: lyric-row.marker-y; background: Theme.primary.with-alpha(0.52);
+                        }
+                    }
+                    if lyric-row.timed: timestamp := Text {
+                        x: root.edge - reader.content-x; y: lyric-row.marker-y - self.height / 2;
+                        width: root.time-width; height: self.preferred-height;
+                        text: lyric-row.timestamp-label; horizontal-alignment: right;
+                        font-size: root.time-size; font-weight: lyric-row.current ? 700 : 500;
+                        color: lyric-row.current ? Theme.primary : Theme.muted;
                         accessible-role: none;
                     }
+                    if lyric-row.timed: marker := Rectangle {
+                        width: lyric-row.current ? 9px : 6px; height: self.width;
+                        x: root.rail-x + (1px - self.width) / 2 - reader.content-x;
+                        y: lyric-row.marker-y - self.height / 2;
+                        border-radius: self.width / 2;
+                        background: lyric-row.current ? Theme.primary : Theme.subtle;
+                    }
+                    Rectangle {
+                        x: root.verse-x - reader.content-x;
+                        width: max(0px, reader.visible-width - root.verse-x - root.trailing-lane);
+                        height: parent.height; clip: true;
+                        words := Text {
+                            x: reader.content-x; y: 5px;
+                            width: measure.preferred-width; height: measure.preferred-height;
+                            text: line.text;
+                            color: lyric-row.current || lyric-row.hovered ? Theme.text : Theme.muted;
+                            font-size: root.verse-size; font-weight: lyric-row.current ? 700 : 500;
+                            wrap: no-wrap; accessible-role: none;
+                        }
+                    }
+                    if self.chosen: Rectangle {
+                        x: row-fill.x; y: row-fill.y; width: row-fill.width; height: row-fill.height;
+                        border-width: 2px; border-color: Theme.tertiary; border-radius: Theme.control-radius;
+                    }
                     pointer := TouchArea {
-                        // Clip the actionable words to the visible reading lane,
-                        // including the fixed leading gutter when panned.
-                        x: root.edge - reader.content-x;
-                        width: max(0px, min(reader.visible-width - root.edge, words.preferred-width + reader.content-x));
+                        // Keep the existing words-only hit region, clipped to the reading lane.
+                        x: root.verse-x - reader.content-x;
+                        width: max(0px, min(reader.visible-width - root.verse-x - root.trailing-lane,
+                            measure.preferred-width + reader.content-x));
                         height: parent.height;
                         enabled: lyric-row.seekable && self.width > 0px;
                         mouse-cursor: MouseCursor.pointer;
@@ -259,6 +350,8 @@ component LyricsReader inherits Rectangle {
                         property <string> down-occurrence;
                         property <string> down-snapshot;
                         property <int> down-revision;
+                        property <int> down-cutoff;
+                        property <length> down-outer-y;
                         property <length> down-x;
                         property <length> down-y;
                         property <length> down-pan;
@@ -274,6 +367,8 @@ component LyricsReader inherits Rectangle {
                                     self.down-occurrence = root.seek-occurrence;
                                     self.down-snapshot = root.seek-snapshot;
                                     self.down-revision = root.gesture-revision;
+                                    self.down-cutoff = root.seek-before-ms;
+                                    self.down-outer-y = root.outer-scroll-y;
                                     self.down-x = self.absolute-position.x;
                                     self.down-y = self.absolute-position.y;
                                     self.down-pan = reader.content-x;
@@ -284,6 +379,7 @@ component LyricsReader inherits Rectangle {
                                     && self.down-room != "" && self.down-room == root.seek-room
                                     && self.down-occurrence == root.seek-occurrence && self.down-snapshot == root.seek-snapshot
                                     && self.down-revision == root.gesture-revision
+                                    && self.down-cutoff == root.seek-before-ms && self.down-outer-y == root.outer-scroll-y
                                     && self.down-x == self.absolute-position.x && self.down-y == self.absolute-position.y
                                     && self.down-pan == reader.content-x
                                     && self.mouse-x >= 0px && self.mouse-x < self.width
@@ -301,25 +397,15 @@ component LyricsReader inherits Rectangle {
                         }
                         scroll-event(_) => { self.down-room = ""; return reject; }
                     }
-                    // Keep the leading marker and the text gutter fixed while
-                    // the measured lyric line and its tint pan beneath them.
-                    if self.current || reader.content-x != 0px: Rectangle {
-                        x: -reader.content-x; y: 0px; width: root.edge - 1px; height: parent.height;
-                        background: Theme.bg;
-                        if lyric-row.current: Rectangle {
-                            x: 1px; y: 3px; width: 3px; height: parent.height - 6px;
-                            border-radius: 1.5px; background: Theme.primary;
-                        }
-                    }
                 }
             }
             if reader.content-x != 0px && root.lyrics != "": Rectangle {
                 x: -reader.content-x; y: verses.y; width: root.edge; height: verses.height;
-                background: Theme.bg;
+                background: Theme.panel;
             }
             credit := VerticalLayout {
                 x: root.edge - reader.content-x; y: verses.y + verses.height;
-                width: max(0px, reader.visible-width - root.edge - 16px);
+                width: max(0px, reader.visible-width - 2 * root.edge);
                 padding-top: root.attribution == "" ? 0px : 14px;
                 height: self.preferred-height;
                 if root.attribution != "": Caption {
@@ -329,14 +415,14 @@ component LyricsReader inherits Rectangle {
             }
         }
         if root.pan-height > 0px: LyricPanBar {
-            x: root.edge; y: parent.height - self.height;
+            x: root.edge; y: parent.height - self.height - root.bottom-inset / 2;
             width: max(0px, parent.width - self.x - 16px); height: root.pan-height;
             limit: root.horizontal-limit; viewport-width: reader.visible-width;
             content-x <=> reader.content-x;
             take-reading-focus => { root.take-focus(); }
         }
         if reading-focus.has-focus: Rectangle {
-            x: 0px; y: root.heading-y; width: heading.preferred-width + 2 * root.edge; height: 34px;
+            x: 6px; y: root.heading-y; width: heading.preferred-width + root.edge; height: root.heading-line;
             border-width: 2px; border-color: Theme.tertiary; border-radius: 5px;
         }
     }
@@ -508,7 +594,8 @@ export component NowPlaying inherits Rectangle {
                 width: stage.width;
                 y: deck.y + deck.height + 18px;
                 height: self.preferred-height;
-                reading-height: max(112px, scroll.visible-height - stage.y - self.y - self.heading-height - 26px);
+                reading-height: max(128px * Theme.density, scroll.visible-height - stage.y - self.y - self.heading-height - 26px);
+                outer-scroll-y: scroll.content-y;
                 active: root.has-track;
                 track-id: root.track-id; lyrics: root.offline ? "" : root.lyrics-text;
                 lines: root.offline ? [] : root.lyrics-lines;
