@@ -52,6 +52,30 @@ component OutputDeviceVisuals inherits Rectangle {
     }
 }
 
+// Slint's semantic Click targets an item, not an earlier model identity.
+// A reused item can still accept a fresh pointer gesture, but its old semantic
+// node is disarmed until remount. Keyboard activation also requires the scope
+// that received focus. Action already matches pointer-down and release scopes.
+component PickerAction inherits Action {
+    callback activated();
+    property <string> semantic-scope;
+    property <bool> semantic-retired;
+    property <string> focus-scope;
+    property <bool> semantic-current: self.enabled && !self.semantic-retired && self.click-scope == self.semantic-scope;
+    init => { self.semantic-scope = self.click-scope; }
+    changed click-scope => {
+        if self.click-scope != self.semantic-scope { self.semantic-retired = true; }
+    }
+    keyboard-focus-changed(focused) => { self.focus-scope = focused ? self.click-scope : ""; }
+    accessible-enabled: self.semantic-current;
+    accessible-action-default => {
+        if self.semantic-current { self.take-focus(); self.activated(); }
+    }
+    clicked => {
+        if self.enabled && self.click-scope != "" && self.focus-scope == self.click-scope { self.activated(); }
+    }
+}
+
 export component OutputPicker inherits Action {
     in property <[DeviceRow]> devices;
     in property <string> output;
@@ -63,6 +87,10 @@ export component OutputPicker inherits Action {
     out property <bool> open: picker.is-open;
     callback device-action(string, string, string, string);
     property <string> opened-binding;
+    property <string> opened-context;
+    property <int> popup-epoch;
+    property <bool> activation-live: self.open && self.enabled && !self.offline
+        && self.opened-binding != "" && self.binding-key == self.opened-binding && self.context-key == self.opened-context;
 
     icon: "◫";
     quiet: true;
@@ -88,6 +116,8 @@ export component OutputPicker inherits Action {
             if self.pointer-focused { self.take-pointer-focus(); }
             else { self.take-focus(); }
             root.opened-binding = root.binding-key;
+            root.opened-context = root.context-key;
+            root.popup-epoch += 1;
             picker.show();
         }
     }
@@ -109,14 +139,31 @@ export component OutputPicker inherits Action {
 
         TouchArea {
             x: 0px; y: 0px; width: parent.width; height: panel.y;
-            clicked => { picker.close(); }
+            clicked => { if panel.current-mount { picker.close(); } }
         }
-        panel := Rectangle {
+        panel := FocusScope {
             x: 0px; y: parent.height - self.height;
             width: parent.width;
             height: min(parent.height, header.height + selected-row.preferred-height + rows.preferred-height + 1px);
-            background: Theme.panel;
-            border-color: Theme.line; border-width: 1px; border-radius: Theme.container-radius;
+            focus-on-click: false; focus-on-tab-navigation: false;
+            property <int> mounted-epoch;
+            property <bool> current-mount: root.open && self.mounted-epoch == root.popup-epoch;
+            property <bool> activation-live: self.current-mount && root.activation-live;
+            init => { self.mounted-epoch = root.popup-epoch; }
+            Rectangle {
+                width: parent.width; height: parent.height;
+                background: Theme.panel;
+                border-color: Theme.line; border-width: 1px; border-radius: Theme.container-radius;
+            }
+            capture-key-pressed(event) => {
+                if event.text != Key.Escape { return reject; }
+                // Slint's default popup handler also sees Escape repeats. Consume
+                // them here, including after focus has returned to the pencil.
+                if event.repeat { return accept; }
+                if !self.editing { return reject; }
+                self.finish(self.edit-epoch, self.editor-instance, self.edit-index, self.edit-id, false, "");
+                return accept;
+            }
             // Keep the 14px overlay scrollbar out of the action gutter, even before it appears.
             property <length> row-left: 9px;
             property <length> row-right: 14px;
@@ -125,19 +172,45 @@ export component OutputPicker inherits Action {
             property <length> editor-button-height: max(32px, 27px * Theme.density);
             property <int> edit-index: -1;
             property <string> edit-id;
+            property <string> original-name;
+            property <int> edit-epoch;
+            property <int> editor-instance;
             property <string> draft;
+            property <int> restore-index: -1;
+            property <string> restore-id;
             property <DeviceRow> edit-device: self.edit-index >= 0 && self.edit-index < root.devices.length
                 ? root.devices[self.edit-index] : { id: "", name: "", selected: false, available: false, can-play: false };
-            // A repeater slot can be reused on refresh. Never carry a draft onto a
-            // different ID; if its slot disappears or moves, return focus to Close.
-            property <bool> editing: self.edit-id != "" && self.edit-device.id == self.edit-id
-                && self.edit-device.selected && self.edit-device.available && !root.offline;
-            changed editing => {
-                if !self.editing && self.edit-id != "" {
-                    self.edit-id = "";
-                    self.edit-index = -1;
-                    close-button.take-focus();
+            // Slint layouts can aggregate model rows. There must be exactly one
+            // row in the union of selected rows and rows with the editing ID.
+            rename-witness := VerticalLayout {
+                visible: false; width: 0px; height: 0px; spacing: 0px;
+                for candidate in root.devices: Rectangle {
+                    height: candidate.selected || candidate.id == panel.edit-id ? 1px : 0px;
                 }
+            }
+            property <bool> unique-current: rename-witness.preferred-height == 1px;
+            property <bool> editing: self.activation-live && self.unique-current && self.edit-id != ""
+                && self.edit-device.id == self.edit-id && self.edit-device.name == self.original-name
+                && self.edit-device.selected && self.edit-device.available && self.edit-device.can-play;
+            function invalidate-edit() {
+                self.edit-id = "";
+                self.edit-index = -1;
+                if self.current-mount { close-button.take-focus(); }
+            }
+            changed editing => { if !self.editing && self.edit-id != "" { self.invalidate-edit(); } }
+            pure function matches-edit(epoch: int, instance: int, slot: int, id: string) -> bool {
+                return self.editing && epoch == self.edit-epoch && instance == self.editor-instance
+                    && slot == self.edit-index && id == self.edit-id;
+            }
+            function finish(epoch: int, instance: int, slot: int, id: string, save: bool, name: string) {
+                if !self.matches-edit(epoch, instance, slot, id) || (save && name == "") { return; }
+                let binding = root.opened-binding;
+                let changed-name = name != self.original-name;
+                self.restore-index = slot;
+                self.restore-id = id;
+                self.edit-id = "";
+                self.edit-index = -1;
+                if save && changed-name { root.device-action("rename", id, name, binding); }
             }
             header := Rectangle {
                 x: 0px; y: 0px; width: parent.width; height: max(46px, 37px * Theme.density);
@@ -153,7 +226,7 @@ export component OutputPicker inherits Action {
                     width: panel.action-size; height: self.width;
                     icon: "×"; quiet: true; pointer-focus-visible: false;
                     accessible-label: "Close playback devices";
-                    clicked => { picker.close(); }
+                    clicked => { if panel.current-mount { picker.close(); } }
                 }
             }
             scroll := ScrollView {
@@ -183,10 +256,10 @@ export component OutputPicker inherits Action {
                         }
                     }
                     for eligible in [true, false]: VerticalLayout {
-                        for device in root.devices: VerticalLayout {
-                            if !device.selected && eligible == (!root.offline && device.available && device.can-play): Action {
+                        for device[index] in root.devices: VerticalLayout {
+                            if !device.selected && eligible == (!root.offline && device.available && device.can-play): PickerAction {
                                 height: choice-visuals.height; min-width: 0px;
-                                quiet: true; enabled: eligible && !panel.editing;
+                                quiet: true; enabled: eligible && panel.activation-live && !panel.editing;
                                 // Disabled rows have their own readable inks. Focus is a
                                 // gold border, not the neutral hover face.
                                 opacity: 1;
@@ -194,13 +267,14 @@ export component OutputPicker inherits Action {
                                 background: self.enabled && self.has-hover ? Theme.raised : transparent;
                                 accessible-label: eligible ? "Select output: " + device.name : device.name;
                                 accessible-description: choice-visuals.reason;
-                                click-scope: device.id;
+                                click-scope: index + ":" + device.id;
                                 changed click-scope => { if self.has-focus { close-button.take-focus(); } }
                                 changed has-focus => {
                                     if self.has-focus { scroll.reveal(self.absolute-position.y - rows.absolute-position.y, self.height); }
                                 }
-                                clicked => {
-                                    if self.enabled {
+                                activated => {
+                                    if self.enabled && index < root.devices.length && root.devices[index].id == device.id
+                                        && !root.devices[index].selected && root.devices[index].available && root.devices[index].can-play {
                                         root.device-action("select", device.id, "", root.opened-binding);
                                         picker.close();
                                     }
@@ -224,50 +298,62 @@ export component OutputPicker inherits Action {
                     if device.selected: row := FocusScope {
                         height: self.editing ? editor-host.preferred-height : current-visuals.height;
                         focus-on-click: false; focus-on-tab-navigation: false;
-                        property <bool> renameable: device.available && !root.offline;
-                        property <bool> editing: panel.editing && panel.edit-id == device.id;
-                        function finish(save: bool) {
-                            if !self.editing || (save && panel.draft == "") { return; }
-                            let id = panel.edit-id;
-                            let name = panel.draft;
-                            let changed-name = name != device.name;
-                            panel.edit-id = "";
-                            panel.edit-index = -1;
-                            pencil.take-focus();
-                            if save && changed-name { root.device-action("rename", id, name, root.opened-binding); }
-                        }
-                        capture-key-pressed(event) => {
-                            if self.editing && event.text == Key.Escape {
-                                if !event.repeat { self.finish(false); }
-                                return accept;
+                        property <bool> renameable: device.available && device.can-play && !root.offline;
+                        property <bool> editing: panel.editing && panel.edit-index == index && panel.edit-id == device.id;
+                        property <bool> restore-pencil: panel.restore-index == index && panel.restore-id == device.id && !self.editing;
+                        changed restore-pencil => {
+                            if self.restore-pencil && pencil.enabled {
+                                panel.restore-index = -1;
+                                pencil.take-focus();
                             }
-                            return reject;
                         }
                         current-visuals := OutputDeviceVisuals {
                             visible: !row.editing; width: parent.width;
                             device: device; action-size: panel.action-size;
-                            current: row.renameable && device.can-play; offline: root.offline;
+                            current: row.renameable && panel.unique-current; offline: root.offline;
                             accessible-role: text;
                             accessible-label: device.name;
                             accessible-item-selectable: self.current;
                             accessible-item-selected: self.current;
                             accessible-description: self.detail;
                         }
-                        pencil := Action {
+                        pencil := PickerAction {
                             x: parent.width - self.width; y: (parent.height - self.height) / 2;
-                            visible: row.renameable && !row.editing; enabled: self.visible;
+                            visible: row.renameable && panel.unique-current && !row.editing;
+                            enabled: self.visible && panel.activation-live && !panel.editing;
                             width: panel.action-size; height: self.width; icon: "rename"; quiet: true;
                             pointer-focus-visible: false; secondary-ink: Theme.muted;
                             accessible-label: "Rename device: " + device.name;
-                            click-scope: device.id;
+                            click-scope: index + ":" + device.id;
                             changed click-scope => { if self.has-focus { close-button.take-focus(); } }
-                            clicked => { panel.draft = device.name; panel.edit-index = index; panel.edit-id = device.id; }
+                            activated => {
+                                if !self.enabled || index >= root.devices.length || root.devices[index].id != device.id { return; }
+                                panel.edit-epoch += 1;
+                                panel.original-name = device.name;
+                                panel.draft = device.name;
+                                panel.edit-index = index;
+                                panel.edit-id = device.id;
+                                if !panel.editing { panel.invalidate-edit(); }
+                            }
                         }
                         editor-host := VerticalLayout {
                             x: panel.edge - panel.row-left;
                             width: panel.width - 2 * panel.edge;
                             height: self.preferred-height;
-                            if row.editing: VerticalLayout {
+                            if row.editing: edit-ui := VerticalLayout {
+                                property <int> epoch;
+                                property <int> instance;
+                                property <int> slot;
+                                property <string> id;
+                                property <bool> live: panel.matches-edit(self.epoch, self.instance, self.slot, self.id);
+                                init => {
+                                    self.epoch = panel.edit-epoch; self.slot = index; self.id = device.id;
+                                    panel.editor-instance += 1;
+                                    self.instance = panel.editor-instance;
+                                    name-field.text = panel.draft;
+                                    name-field.focus();
+                                    name-field.select-all();
+                                }
                                 spacing: 8px; padding-top: 5px; padding-bottom: 6px;
                                 Caption { text: "Device name"; font-weight: 600; accessible-role: none; }
                                 Rectangle {
@@ -276,31 +362,46 @@ export component OutputPicker inherits Action {
                                     border-width: name-field.has-focus ? 2px : 1px;
                                     border-color: Theme.field-border(name-field.has-focus);
                                     border-radius: Theme.control-radius;
-                                    name-field := TextInput {
-                                        x: 10px; height: parent.height; width: parent.width - 2 * self.x;
-                                        text <=> panel.draft;
-                                        single-line: true; vertical-alignment: center;
-                                        color: Theme.text; font-size: 14px * Theme.density;
-                                        selection-background-color: Theme.primary.with-alpha(0.3);
-                                        selection-foreground-color: Theme.text;
-                                        accessible-label: "Device name";
-                                        init => { self.focus(); self.select-all(); }
-                                        accepted => { row.finish(true); }
+                                    field-keys := FocusScope {
+                                        width: parent.width; height: parent.height;
+                                        focus-on-click: false; focus-on-tab-navigation: false;
+                                        capture-key-pressed(event) => {
+                                            if event.text != Key.Return { return reject; }
+                                            if !event.repeat { panel.finish(edit-ui.epoch, edit-ui.instance, edit-ui.slot, edit-ui.id, true, name-field.text); }
+                                            return accept;
+                                        }
+                                        name-field := TextInput {
+                                            x: 10px; height: parent.height; width: parent.width - 2 * self.x;
+                                            single-line: true; vertical-alignment: center;
+                                            color: Theme.text; font-size: 14px * Theme.density;
+                                            selection-background-color: Theme.primary.with-alpha(0.3);
+                                            selection-foreground-color: Theme.text;
+                                            enabled: edit-ui.live;
+                                            accessible-label: "Device name";
+                                            // Persist the draft across sibling roster refreshes,
+                                            // but don't bind old editor instances to the live draft.
+                                            edited => { if edit-ui.live { panel.draft = self.text; } }
+                                        }
                                     }
                                 }
                                 HorizontalLayout {
                                     spacing: 8px;
                                     Rectangle { horizontal-stretch: 1; }
-                                    Action {
+                                    PickerAction {
                                         height: panel.editor-button-height; text: "Cancel";
-                                        accessible-label: "Cancel device rename"; click-scope: panel.edit-id;
-                                        clicked => { row.finish(false); }
+                                        enabled: edit-ui.live;
+                                        accessible-label: "Cancel device rename";
+                                        // This control belongs to the conditional editor's
+                                        // mounted epoch; finish checks the captured identity.
+                                        click-scope: "cancel-rename";
+                                        activated => { panel.finish(edit-ui.epoch, edit-ui.instance, edit-ui.slot, edit-ui.id, false, ""); }
                                     }
-                                    Action {
+                                    PickerAction {
                                         height: panel.editor-button-height; text: "Save"; primary: true;
-                                        enabled: panel.draft != "";
-                                        accessible-label: "Save device name"; click-scope: panel.edit-id;
-                                        clicked => { row.finish(true); }
+                                        enabled: edit-ui.live && name-field.text != "";
+                                        accessible-label: "Save device name";
+                                        click-scope: "save-rename";
+                                        activated => { panel.finish(edit-ui.epoch, edit-ui.instance, edit-ui.slot, edit-ui.id, true, name-field.text); }
                                     }
                                 }
                                 Divider { }

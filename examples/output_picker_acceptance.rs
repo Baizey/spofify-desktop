@@ -86,6 +86,16 @@ fn keys(ui: &Fixture, text: SharedString) {
 fn key(ui: &Fixture, key: Key) {
     keys(ui, key.into());
 }
+fn held_key(ui: &Fixture, key: Key, repeats: usize) {
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+    for _ in 0..repeats {
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressRepeated { text: key.into() });
+    }
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+}
 fn type_name(ui: &Fixture, name: &str) {
     for c in name.chars() {
         keys(ui, c.to_string().into());
@@ -185,6 +195,8 @@ fn exercise(ui: &Fixture, actions: &RefCell<Vec<RowAction>>, output: PathBuf, de
     let rename = save("05-rename");
     let editor_y = top(&rename);
     assert!(band(editor_y + header, 72., left + 16., 294., &rename, FOCUS) > 100);
+    key(ui, Key::Tab); // Cancel
+    key(ui, Key::Backtab); // native reverse traversal must return to the input
     type_name(ui, "New name");
     let mut same_device = baseline();
     same_device[2].name = "Refreshed sibling".into();
@@ -204,12 +216,17 @@ fn exercise(ui: &Fixture, actions: &RefCell<Vec<RowAction>>, output: PathBuf, de
     );
     assert!(ui.get_open());
     key(ui, Key::Return); // restored to pencil
-    key(ui, Key::Escape); // cancel editor only
-    assert!(ui.get_open());
-    key(ui, Key::Return); // still on pencil
+    held_key(ui, Key::Escape, 5);
+    assert!(
+        ui.get_open(),
+        "holding Escape must cancel rename, not dismiss the picker"
+    );
+    assert_eq!(top(&save("13-held-escape")), y);
+    key(ui, Key::Return); // still on pencil, reopens the editor
+    assert_eq!(top(&snapshot(ui)), editor_y);
     no_action(actions);
     key(ui, Key::Escape);
-    key(ui, Key::Escape);
+    key(ui, Key::Escape); // fresh press dismisses after editor cancel
     assert!(!ui.get_open());
 
     click(ui, trigger);
@@ -243,12 +260,14 @@ fn exercise(ui: &Fixture, actions: &RefCell<Vec<RowAction>>, output: PathBuf, de
     click(ui, trigger);
     click(ui, pencil);
     type_name(ui, "Must not leak");
-    let edit_frame = snapshot(ui);
-    let save_y = (top(&edit_frame) as u32..bottom as u32)
-        .find(|px| color(&edit_frame, (left + 296., *px as f32)) == MINT)
-        .expect("visible Save button") as f32
-        + 3.;
-    let save_button = (left + 296., save_y);
+    let save_button_pos = |frame: &image::RgbaImage| {
+        let save_y = (top(frame) as u32..bottom as u32)
+            .find(|px| color(frame, (left + 296., *px as f32)) == MINT)
+            .expect("visible Save button") as f32
+            + 3.;
+        (left + 296., save_y)
+    };
+    let save_button = save_button_pos(&snapshot(ui));
     pointer(ui, save_button, None);
     pointer(ui, save_button, Some(true));
     let mut replacement = baseline();
@@ -258,6 +277,62 @@ fn exercise(ui: &Fixture, actions: &RefCell<Vec<RowAction>>, output: PathBuf, de
     key(ui, Key::Return);
     no_action(actions);
     assert!(!ui.get_open(), "invalidated edit restores Close focus");
+
+    // Cancel with the old Save gesture still down, then remount the same
+    // device's editor. Old release must not submit the new epoch's draft.
+    set(ui, baseline());
+    click(ui, trigger);
+    click(ui, pencil);
+    type_name(ui, "Discarded");
+    pointer(ui, save_button, None);
+    pointer(ui, save_button, Some(true));
+    key(ui, Key::Escape);
+    key(ui, Key::Return);
+    type_name(ui, "Fresh epoch");
+    pointer(ui, save_button, Some(false));
+    no_action(actions);
+    let fresh_save = save_button_pos(&snapshot(ui));
+    click(ui, fresh_save);
+    receipt(
+        actions,
+        ("rename".into(), "current".into(), "Fresh epoch".into()),
+    );
+    key(ui, Key::Escape);
+
+    // Binding at activation must not be re-read as the replacement binding
+    // when an old roster release or editor Enter reaches the event loop.
+    click(ui, trigger);
+    pointer(ui, first, None);
+    pointer(ui, first, Some(true));
+    ui.set_binding("replacement-binding".into());
+    pointer(ui, first, Some(false));
+    assert!(!ui.get_open());
+    no_action(actions);
+    click(ui, trigger);
+    click(ui, pencil);
+    type_name(ui, "Stale room");
+    ui.set_binding("synthetic-binding".into());
+    key(ui, Key::Return);
+    no_action(actions);
+    // Slint applies binding change handlers before delivering the key. It may
+    // reach the restored trigger and open the new popup, but not save a draft.
+    if ui.get_open() {
+        key(ui, Key::Escape);
+    }
+    assert!(!ui.get_open());
+
+    // An ambiguous synthetic owner ID invalidates a live edit even when
+    // the original index/ID still matches. Production rejects duplicate IDs.
+    click(ui, trigger);
+    click(ui, pencil);
+    type_name(ui, "Ambiguous draft");
+    let mut ambiguous = baseline();
+    ambiguous.push(row("current", "Workstation", false, true, true));
+    set(ui, ambiguous);
+    key(ui, Key::Return);
+    no_action(actions);
+    assert!(!ui.get_open());
+    set(ui, baseline());
     click(ui, trigger);
     ui.set_context("new synthetic context".into());
     pointer(ui, trigger, None); // next event applies the deferred change handlers
@@ -322,6 +397,30 @@ fn exercise(ui: &Fixture, actions: &RefCell<Vec<RowAction>>, output: PathBuf, de
         ),
         0
     );
+    key(ui, Key::Escape);
+    let mut controller_owner = baseline();
+    controller_owner[0].can_play = false;
+    set(ui, controller_owner);
+    click(ui, trigger);
+    let controller = save("14-controller-owner");
+    assert_eq!(
+        band(
+            top(&controller),
+            bottom - top(&controller),
+            left + 9.,
+            302.,
+            &controller,
+            MINT
+        ),
+        0
+    );
+    click(ui, pencil);
+    assert_eq!(
+        top(&snapshot(ui)),
+        top(&controller),
+        "controller-only owner must not expose rename"
+    );
+    no_action(actions);
     ui.set_offline(true);
     let offline = save("12-offline");
     assert_eq!(
