@@ -13,7 +13,11 @@
 //! `--plain` for plain lyrics or `--queue-open` to keep the Queue visible.
 //! `--check` exercises native input, implies overflow mode, and saves the
 //! opening frame and suffixed interaction frames next to the supplied path.
+//! `--check-lyrics` exercises the lyric reader only. Add `--narrow` for the
+//! 480×640 viewport at the largest text size (set the Cage mode to match).
 
+#[path = "support/lyrics_reader_checks.rs"]
+mod lyrics_reader_checks;
 #[path = "support/now_playing_checks.rs"]
 mod now_playing_checks;
 #[path = "support/now_playing_sleeve.rs"]
@@ -168,7 +172,13 @@ fn frame(ui: &AppWindow) -> RgbaImage {
         .window()
         .take_snapshot()
         .expect("native software snapshot");
-    assert_eq!((pixels.width(), pixels.height()), (1660, 1180));
+    assert_eq!(
+        (pixels.width(), pixels.height()),
+        (
+            ui.get_inspection_width() as u32,
+            ui.get_inspection_height() as u32
+        )
+    );
     RgbaImage::from_raw(pixels.width(), pixels.height(), pixels.as_bytes().to_vec()).unwrap()
 }
 
@@ -176,7 +186,12 @@ fn save_png(output: &Path, png: &RgbaImage) {
     let file = File::create_new(output).expect("new fixture output path");
     png.write_to(&mut BufWriter::new(file), ImageFormat::Png)
         .expect("write fixture PNG");
-    println!("PASS 1660×1180 native frame: {}", output.display());
+    println!(
+        "PASS {}×{} native frame: {}",
+        png.width(),
+        png.height(),
+        output.display()
+    );
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -188,23 +203,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut overflow = false;
     let mut plain = false;
     let mut checks = false;
+    let mut lyrics_checks = false;
+    let mut narrow = false;
     let mut queue_open = false;
     for arg in args {
         match arg.to_str() {
             Some("--overflow") => overflow = true,
             Some("--plain") => plain = true,
             Some("--check") => checks = true,
+            Some("--check-lyrics") => lyrics_checks = true,
+            Some("--narrow") => narrow = true,
             Some("--queue-open") => queue_open = true,
             _ => return Err(format!("unknown Now Playing fixture argument: {arg:?}").into()),
         }
     }
-    if checks && (plain || queue_open) {
-        return Err("--check cannot be combined with --plain or --queue-open".into());
+    if (checks || lyrics_checks) && (plain || queue_open || checks && lyrics_checks) {
+        return Err(
+            "check modes cannot be combined with each other, --plain, or --queue-open".into(),
+        );
     }
-    overflow |= checks;
+    if narrow && !lyrics_checks {
+        return Err("--narrow requires --check-lyrics".into());
+    }
+    overflow |= checks || lyrics_checks;
     let ui = AppWindow::new()?;
-    ui.set_inspection_width(1660.0);
-    ui.set_inspection_height(1180.0);
+    let (width, height) = if narrow { (480., 640.) } else { (1660., 1180.) };
+    ui.set_inspection_width(width);
+    ui.set_inspection_height(height);
+    if narrow {
+        ui.set_density_scale(1.25);
+    }
     ui.set_signed_in(true);
     ui.set_page_kind("history".into());
     ui.set_can_control(true);
@@ -289,6 +317,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         if checks {
             now_playing_checks::run(&ui, evidence, &actions, finish);
+        } else if lyrics_checks {
+            if !narrow {
+                now_playing_checks::close_queue(&ui);
+            }
+            lyrics_reader_checks::run(&ui, evidence, narrow, finish);
         } else {
             if !queue_open {
                 // Expose the full central design at the requested size.
