@@ -9,9 +9,13 @@ use crate::{
     media,
     offline::SavedContent,
 };
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    fd::OwnedFd,
+};
 use slint::{ComponentHandle, Model, ModelRc, SharedPixelBuffer, Timer, TimerMode, VecModel};
 use std::{
-    future::Future,
+    future::{Future, pending},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -19,7 +23,10 @@ use std::{
     thread,
     time::Duration,
 };
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::{
+    io::{Interest, unix::AsyncFd},
+    sync::{Semaphore, oneshot, watch},
+};
 
 pub(crate) type AccessRx = watch::Receiver<Option<Access>>;
 type PlaybackRx = watch::Receiver<PlaybackSlot>;
@@ -482,16 +489,57 @@ struct Projection {
     settled: bool,
 }
 
-async fn load_saved(account: &Account, saved: SavedPlayback, visible: bool) -> Projection {
+/// Exact publication's one-way display fence, independent of PCM authority.
+/// Never drain its event: both a delayed UI delivery and the async observer
+/// must see retirement, regardless of which runs first.
+struct SavedWatch(AsyncFd<OwnedFd>);
+
+impl SavedWatch {
+    async fn open(content: SavedContent) -> Option<Arc<Self>> {
+        let events = saved_disk(move || content.retirement_events()).await??;
+        // SAFETY: AsyncFd owns this private OwnedFd for its whole lifetime;
+        // nothing swaps, closes or repurposes it while registered.
+        let events = unsafe { AsyncFd::register_with_interest(events, Interest::READABLE) }.ok()?;
+        Some(Arc::new(Self(events)))
+    }
+
+    fn current(&self) -> bool {
+        // Only check when preparing/delivering a projection, never on a clock
+        // tick. This is a nonblocking check of a kernel event, not file I/O.
+        let mut fds = [PollFd::new(self.0.get_ref(), PollFlags::IN)];
+        matches!(
+            poll(
+                &mut fds,
+                Some(&Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0
+                })
+            ),
+            Ok(0)
+        )
+    }
+
+    async fn retired(watched: Option<&Self>) {
+        let Some(watched) = watched else {
+            return pending().await;
+        };
+        while let Ok(mut ready) = watched.0.readable().await {
+            if !watched.current() {
+                return;
+            }
+            // Tokio readiness can be spurious. Do not clear the actual event.
+            ready.clear_ready();
+        }
+    }
+}
+
+async fn saved_disk<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     static SLOT: Semaphore = Semaphore::const_new(1);
-    let duration = saved.duration;
-    let api = account.api.clone();
-    let session = account.session.clone();
-    let extras = tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         let permit = SLOT.acquire().await.ok()?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            saved.content.read(&api, &session)
+            work()
         })
         .await
         .ok()
@@ -499,7 +547,15 @@ async fn load_saved(account: &Account, saved: SavedPlayback, visible: bool) -> P
     .await
     .ok()
     .flatten()
-    .unwrap_or_default();
+}
+
+async fn load_saved(account: &Account, saved: SavedPlayback, visible: bool) -> Projection {
+    let duration = saved.duration;
+    let api = account.api.clone();
+    let session = account.session.clone();
+    let extras = saved_disk(move || saved.content.read(&api, &session))
+        .await
+        .unwrap_or_default();
     project_saved(extras, duration, visible, account.offline)
 }
 
@@ -809,6 +865,8 @@ async fn run_media(
     // Keep the last complete artwork/waveform response for the current display.
     // Lyrics have their own demand and can publish or retry independently.
     let mut satisfied: Option<(Account, Demand, &'static str, Arc<AtomicBool>)> = None;
+    let mut watched_run = None;
+    let mut watch = None;
     loop {
         access.mark_unchanged();
         let account = Account::current(&access);
@@ -825,6 +883,25 @@ async fn run_media(
         }) {
             satisfied = None;
         }
+        let saved = request.playback.saved.as_ref();
+        let selected = saved.map(|s| s.run);
+        if watched_run != selected {
+            watch = if let Some(saved) = saved {
+                tokio::select! {
+                    biased;
+                    change = scope_changed(&mut access, account.as_ref()) => { if !change { break } continue; }
+                    change = wanted.changed() => { if change.is_err() { break } continue; }
+                    opened = SavedWatch::open(saved.content.clone()) => opened,
+                }
+            } else {
+                None
+            };
+            watched_run = selected;
+        }
+        if watch.as_ref().is_some_and(|w| !w.current()) {
+            watch = None;
+        }
+        let active_watch = watch.as_ref();
         if let Some(account) = account
             .as_ref()
             .filter(|a| !request.track.is_empty() && demand_is_bound(&shown, &request, a))
@@ -837,20 +914,25 @@ async fn run_media(
                 playback: playback.clone(),
                 epoch: epoch.clone(),
             };
-            if request.playback.saved.is_none() && (account.offline || !request.live_details) {
+            if saved.is_some() && active_watch.is_none() {
+                // Retirement or unavailable watch: fail closed for extras only.
+                let status = if account.offline { "Offline" } else { "" };
+                delivery.media(request, wanted.clone(), None, status, None, None);
+            } else if saved.is_none() && (account.offline || !request.live_details) {
                 let projected = (!account.offline && request.visible).then(|| {
                     project_saved(media::saved::SavedExtras::default(), None, true, false)
                 });
                 let status = if account.offline { "Offline" } else { "" };
-                delivery.media(request, wanted.clone(), projected, status, None);
+                delivery.media(request, wanted.clone(), projected, status, None, None);
             } else if satisfied.is_none() {
                 // Bias invalidation before work, including an already queued access change.
                 let projected = tokio::select! {
                     biased;
                     change = scope_changed(&mut access, Some(account)) => { if !change { break } continue; }
                     change = wanted.changed() => { if change.is_err() { break } continue; }
+                    _ = SavedWatch::retired(active_watch.map(Arc::as_ref)) => continue,
                     data = async {
-                        if let Some(saved) = &request.playback.saved {
+                        if let Some(saved) = saved {
                             load_saved(account, saved.clone(), request.visible).await
                         } else {
                             load_media(account, &request.track, request.visible).await
@@ -862,14 +944,29 @@ async fn run_media(
                 if let Some(delivered) = &delivered {
                     satisfied = Some((account.clone(), request.clone(), status, delivered.clone()));
                 }
-                delivery.media(request, wanted.clone(), Some(projected), status, delivered);
+                delivery.media(
+                    request,
+                    wanted.clone(),
+                    Some(projected),
+                    status,
+                    delivered,
+                    active_watch.cloned(),
+                );
             } else if let Some((_, _, status, _)) = &satisfied {
-                delivery.media(request, wanted.clone(), None, status, None);
+                delivery.media(
+                    request,
+                    wanted.clone(),
+                    None,
+                    status,
+                    None,
+                    active_watch.cloned(),
+                );
             }
         }
         tokio::select! {
             change = scope_changed(&mut access, account.as_ref()) => { if !change { break } }
             change = wanted.changed() => { if change.is_err() { break } }
+            _ = SavedWatch::retired(active_watch.map(Arc::as_ref)) => (),
         }
     }
 }
@@ -932,7 +1029,9 @@ impl Delivery {
         projected: Option<Projection>,
         status: &'static str,
         delivered: Option<Arc<AtomicBool>>,
+        watch: Option<Arc<SavedWatch>>,
     ) {
+        let saved = request.playback.saved.is_some();
         let visible = request.visible;
         let binding = request.loudness_binding.clone();
         let current_binding = binding.clone();
@@ -944,18 +1043,44 @@ impl Delivery {
                     && ui.get_loudness_source_token() == current_binding
             },
             move |ui, track| {
+                let live = || !saved || watch.as_ref().is_some_and(|watch| watch.current());
+                // Allocate the potentially large image before the final fence.
+                let art = live()
+                    .then(|| {
+                        projected.as_ref()?.art.as_ref().map(|art| {
+                            let buffer = SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                                &art.rgba, art.width, art.height,
+                            );
+                            slint::Image::from_rgba8(buffer)
+                        })
+                    })
+                    .flatten();
+                if !live() {
+                    clear(&ui);
+                    ui.set_media_status(status.into());
+                    if visible {
+                        apply_lyrics(
+                            &ui,
+                            track,
+                            LyricProjection {
+                                status: "Lyrics unavailable.",
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    return;
+                }
                 let mut complete = true;
                 if let Some(data) = projected {
                     if let Some(lyrics) = data.lyrics {
                         apply_lyrics(&ui, track, lyrics);
                     }
-                    if let Some(art) = data.art {
-                        let buffer = SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-                            &art.rgba, art.width, art.height,
-                        );
-                        ui.set_cover_art(slint::Image::from_rgba8(buffer));
+                    if let Some(art) = art {
+                        ui.set_cover_art(art);
+                    } else if saved {
+                        ui.set_cover_art(Default::default());
                     }
-                    if visible {
+                    if visible || saved {
                         let loudness = data.waveform.as_ref().and_then(|(envelope, level)| {
                             (!binding.is_empty()).then_some(())?;
                             let duration = envelope.duration.as_secs_f32();
@@ -977,7 +1102,12 @@ impl Delivery {
                             ))));
                         } else {
                             complete = false;
+                            if saved {
+                                ui.set_waveform(Default::default());
+                            }
                         }
+                    } else if saved {
+                        ui.set_waveform(Default::default());
                     }
                 }
                 ui.set_media_status(if complete || !status.is_empty() {
@@ -1016,6 +1146,122 @@ fn format_loudness(value: f64) -> String {
 mod tests {
     use super::*;
     use crate::api::Origin;
+
+    #[tokio::test]
+    async fn held_saved_projection_retires_on_remove_or_replacement_while_pcm_drains() {
+        use crate::{
+            audio::Audio,
+            offline::OfflineStore,
+            player::{Authority, Status},
+        };
+        use std::{fs, os::unix::fs::DirBuilderExt};
+
+        let api = Api::new(Origin::parse("https://synthetic.invalid").unwrap()).unwrap();
+        let session = api.test_session();
+        session.set_offline(true);
+        let wav = {
+            let samples = 16_000_u32;
+            let data = 2 * samples;
+            let mut wav = b"RIFF".to_vec();
+            wav.extend((36 + data).to_le_bytes());
+            wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data");
+            wav.extend(data.to_le_bytes());
+            wav.extend((0..samples).flat_map(|_| 14_000_i16.to_le_bytes()));
+            wav
+        };
+        for replace in [false, true] {
+            struct Fixture(std::path::PathBuf);
+            impl Drop for Fixture {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let root = Fixture(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+            fs::DirBuilder::new().mode(0o700).create(&root.0).unwrap();
+            let store = OfflineStore::open(&root.0).unwrap();
+            let id = "track";
+            store.test_install_content(&api, &session, id, &wav);
+            let input = store.read(&api, &session, id).unwrap();
+            let (mixer, mut samples) = rodio::mixer::mixer(1, 8000);
+            let mut audio = Audio::new(
+                None,
+                false,
+                Arc::new(AtomicU64::new(1)),
+                1,
+                Default::default(),
+            );
+            audio.use_test_streaming_output(mixer, 1, 8000);
+            assert_eq!(
+                audio.play(
+                    id.into(),
+                    input.source.clone(),
+                    0.0,
+                    2.0,
+                    Authority::offline()
+                ),
+                Status::Ok
+            );
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !samples.by_ref().take(16).any(|s| s > 0.1) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let display = audio.saved_playback(id, Some(input.recording)).unwrap();
+            let watch = SavedWatch::open(display.content.clone()).await.unwrap();
+            let held = display.content.read(&api, &session);
+            assert!(held.artwork.is_some() && held.waveform.is_some() && held.lyrics.is_some());
+            let held_delivery = watch.clone();
+            assert!(held_delivery.current());
+            let observer = tokio::spawn(async move { SavedWatch::retired(Some(&watch)).await });
+
+            if replace {
+                // Same track, digest and duration, but a different file publication.
+                let original = fs::read_dir(&root.0)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|path| {
+                        !path
+                            .file_name()
+                            .unwrap()
+                            .as_encoded_bytes()
+                            .starts_with(b".")
+                    })
+                    .unwrap();
+                let temporary = root.0.join(".replacement");
+                fs::copy(&original, &temporary).unwrap();
+                fs::rename(&temporary, &original).unwrap();
+                assert_eq!(
+                    store.read(&api, &session, id).unwrap().recording,
+                    input.recording
+                );
+            } else {
+                assert!(store.remove(&api, &session, id).unwrap());
+            }
+            // Exactly the nonblocking guard used by the UI before it paints
+            // a held result. It cannot consume the already-rendered view's wakeup.
+            assert!(!held_delivery.current());
+            tokio::time::timeout(Duration::from_secs(1), observer)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                SavedWatch::open(input.source.saved_content().unwrap())
+                    .await
+                    .is_none()
+            );
+            assert!(
+                !input.source.may_start(),
+                "new playback must re-admit the file"
+            );
+            assert_eq!(audio.run_identity(), Some(display.run));
+            assert!(
+                samples.by_ref().take(16).any(|s| s > 0.1),
+                "already-admitted PCM must keep draining"
+            );
+        }
+    }
 
     #[test]
     fn saved_waveform_loudness_and_timed_lyrics_require_decoder_timing() {

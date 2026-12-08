@@ -23,7 +23,7 @@ use std::{
 use futures_util::{Stream, StreamExt, stream};
 use ring::digest::{Context, SHA256, digest};
 use rustix::{
-    fd::OwnedFd,
+    fd::{AsRawFd, OwnedFd},
     fs::{self, AtFlags, FileType, FlockOperation, Mode, OFlags, RawDir, RenameFlags, Stat},
     io::Errno,
     process::geteuid,
@@ -84,6 +84,27 @@ pub(crate) struct SavedContent {
 impl SavedContent {
     pub(crate) fn matches(&self, id: &str, recording: Option<Recording>) -> bool {
         self.proof.track_id == id && recording.is_none_or(|r| r == self.proof.recording)
+    }
+
+    /// Watch the exact open inode, not a later file at the same name. An
+    /// unlink (including rename-over) changes its link count, so ATTRIB is
+    /// needed even while the decoder keeps it open. Treat any event as final.
+    pub(crate) fn retirement_events(&self) -> Option<OwnedFd> {
+        use fs::inotify::{self, CreateFlags, WatchFlags};
+        self.proof.supplemental?;
+        let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).ok()?;
+        inotify::add_watch(
+            &fd,
+            format!("/proc/self/fd/{}", self.file.as_raw_fd()),
+            WatchFlags::ATTRIB
+                | WatchFlags::MODIFY
+                | WatchFlags::MOVE_SELF
+                | WatchFlags::DELETE_SELF,
+        )
+        .ok()?;
+        // Catch name changes that predate watch registration. Later changes
+        // leave a readiness event even if the caller has not begun waiting.
+        self.proof.current().then_some(fd)
     }
 
     pub(crate) fn read(&self, api: &Api, session: &Session) -> SavedExtras {
@@ -732,6 +753,30 @@ impl OfflineStore {
     #[cfg(test)]
     pub(crate) fn test_install(&self, api: &Api, session: &Session, id: &str, bytes: &[u8]) {
         tests::install(self, &Scope::new(api, session).unwrap(), id, bytes).unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_install_content(
+        &self,
+        api: &Api,
+        session: &Session,
+        id: &str,
+        bytes: &[u8],
+    ) {
+        let scope = Scope::new(api, session).unwrap();
+        let _admission = self.admit(&scope.name(id).unwrap()).unwrap();
+        let body = serde_json::to_vec(&extras::tests::content(id)).unwrap();
+        let supplemental = extras::retain_extras(&body, id).expect("synthetic content");
+        let mut stage = self
+            .stage_live(
+                tests::fixture_header(&scope, id, bytes),
+                Some(supplemental),
+                || Ok(()),
+            )
+            .unwrap();
+        stage.write(bytes, || Ok(())).unwrap();
+        let (partial, header) = stage.verify_and_sync(|| Ok(())).unwrap();
+        self.publish(partial, header, || Ok(()), || ()).unwrap();
     }
 
     /// Read and verify one test record without a caller-owned cancellation fence.
@@ -1847,7 +1892,7 @@ mod tests {
         store.publish(stage.partial, stage.header, || Ok(()), || ())
     }
 
-    fn fixture_header(scope: &Scope, id: &str, data: &[u8]) -> Header {
+    pub(super) fn fixture_header(scope: &Scope, id: &str, data: &[u8]) -> Header {
         Header {
             scope: scope.0.clone(),
             track: track(id),
