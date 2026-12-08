@@ -286,6 +286,18 @@ impl Projection {
         Apply::Applied
     }
 
+    /// The socket refused a picker selection before putting it on the wire.
+    pub(crate) fn discard_unsent_select(&mut self, id: &str) -> bool {
+        let before = self.pending.len();
+        self.pending
+            .retain(|p| p.id != id || !matches!(p.action, Action::Select { .. }));
+        if self.pending.len() == before {
+            return false;
+        }
+        self.reproject();
+        true
+    }
+
     /// True only for newly received non-stale terminal results. The state
     /// watermark governs retirement independently of this UI notification.
     pub(crate) fn apply_result(&mut self, frame: CommandResult) -> bool {

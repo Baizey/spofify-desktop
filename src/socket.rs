@@ -113,6 +113,8 @@ pub(crate) enum EventKind {
     Ownership(Ownership),
     Offer(Offer),
     Result(CommandResult),
+    /// A picker write was refused before transmission; not a server receipt.
+    PickerWriteDropped(Option<String>),
     Execute(Execute),
     SampleClock(SampleClock),
     Personal(Value),
@@ -289,6 +291,38 @@ impl Socket {
         basis: CommandBasis,
         action: Action,
     ) -> Result<String, SocketError> {
+        self.command_scoped(generation, basis, action, None)
+    }
+
+    pub(crate) fn picker_select(
+        &self,
+        generation: Generation,
+        basis: CommandBasis,
+        owner: Owner,
+        id: &str,
+    ) -> Result<String, SocketError> {
+        let scope = PickerScope {
+            session_id: basis.session_id.clone(),
+            owner,
+            target: id.into(),
+        };
+        self.command_scoped(
+            generation,
+            basis,
+            Action::Select {
+                device_id: id.into(),
+            },
+            Some(scope),
+        )
+    }
+
+    fn command_scoped(
+        &self,
+        generation: Generation,
+        basis: CommandBasis,
+        action: Action,
+        picker: Option<PickerScope>,
+    ) -> Result<String, SocketError> {
         let mut binding = self.binding.lock().expect("socket binding");
         let b = binding
             .as_mut()
@@ -304,7 +338,12 @@ impl Socket {
         if !command.valid() {
             return Err(SocketError::Invalid);
         }
-        let scoped = if !b.ordered_track_play {
+        let scoped = if let Some(scope) = picker {
+            Some(ScopedWrite::Picker {
+                scope,
+                select_id: Some(command.id.clone()),
+            })
+        } else if !b.ordered_track_play {
             command.action.omit_ordered_track_ids();
             None
         } else if command.action.has_ordered_track_ids() {
@@ -420,16 +459,31 @@ impl Socket {
         )
     }
 
-    pub(crate) fn rename(
+    pub(crate) fn picker_rename(
         &self,
         generation: Generation,
+        session_id: &str,
+        owner: Owner,
         device_id: &str,
         name: &str,
     ) -> Result<(), SocketError> {
         if !wire::text(device_id, 128) || !wire::name(name) {
             return Err(SocketError::Invalid);
         }
-        self.submit(generation, &Outgoing::<()>::Rename { device_id, name })
+        self.submit_fenced(
+            generation,
+            &Outgoing::<()>::Rename { device_id, name },
+            None,
+            None,
+            Some(ScopedWrite::Picker {
+                scope: PickerScope {
+                    session_id: session_id.into(),
+                    owner,
+                    target: device_id.into(),
+                },
+                select_id: None,
+            }),
+        )
     }
 
     /// The personal replica owns the command/projection schema. The transport
@@ -705,7 +759,58 @@ struct WriteFrame {
 enum ScopedWrite {
     Quick(QuickWrite),
     Playlist(PlaylistRead),
-    OrderedPlay { legacy: String },
+    OrderedPlay {
+        legacy: String,
+    },
+    Picker {
+        scope: PickerScope,
+        select_id: Option<String>,
+    },
+}
+
+struct PickerScope {
+    session_id: String,
+    owner: Owner,
+    target: String,
+}
+
+struct WireOutputs {
+    session_id: String,
+    owner: Owner,
+    playable: Vec<String>,
+}
+
+impl WireOutputs {
+    fn snapshot(snapshot: &Snapshot) -> Self {
+        let mut outputs = Self {
+            session_id: snapshot.session_id.clone(),
+            owner: Owner::default(),
+            playable: Vec::new(),
+        };
+        outputs.observe(&snapshot.owner, &snapshot.devices);
+        outputs
+    }
+
+    fn observe(&mut self, owner: &Owner, devices: &[Device]) {
+        if owner.generation < self.owner.generation {
+            return;
+        }
+        self.owner.clone_from(owner);
+        self.playable.clear();
+        self.playable.extend(
+            devices
+                .iter()
+                .filter(|d| d.can_play)
+                .map(|d| d.device_id.clone()),
+        );
+    }
+
+    fn permits(&self, scope: &PickerScope, select: bool) -> bool {
+        self.session_id == scope.session_id
+            && self.owner == scope.owner
+            && self.playable.contains(&scope.target)
+            && (self.owner.device_id.as_deref() != Some(scope.target.as_str())) == select
+    }
 }
 
 struct PlaylistRead {
@@ -1551,6 +1656,7 @@ struct Connection {
     generation: Generation,
     id: String,
     owner_generation: Option<u64>,
+    wire_outputs: WireOutputs,
     ordered_track_play: bool,
     clock: Clock,
 }
@@ -1568,6 +1674,7 @@ impl Connection {
             generation,
             id: snapshot.connection_id.clone(),
             owner_generation: owner_generation(&snapshot.owner, device),
+            wire_outputs: WireOutputs::snapshot(&snapshot),
             ordered_track_play: snapshot.ordered_track_play,
             clock: Clock::default(),
         };
@@ -1582,11 +1689,17 @@ impl Connection {
                     return Err(End::Protocol);
                 }
                 self.owner_generation = owner_generation(&s.owner, device);
+                if self.wire_outputs.session_id != s.session_id {
+                    self.wire_outputs = WireOutputs::snapshot(&s);
+                } else {
+                    self.wire_outputs.observe(&s.owner, &s.devices);
+                }
                 self.ordered_track_play = s.ordered_track_play;
                 EventKind::Snapshot(s)
             }
             Incoming::Ownership(o) => {
                 self.owner_generation = owner_generation(&o.owner, device);
+                self.wire_outputs.observe(&o.owner, &o.devices);
                 EventKind::Ownership(o)
             }
             Incoming::State(s) => EventKind::State(s),
@@ -1683,6 +1796,19 @@ impl Connection {
                                 ScopedWrite::OrderedPlay { legacy } => {
                                     // A snapshot can remove support while the write waits in the FIFO.
                                     if !self.ordered_track_play { frame.raw = legacy; }
+                                }
+                                ScopedWrite::Picker { scope, select_id } => {
+                                    // This actor owns both wire observation and start_send.
+                                    // Check after write readiness, with the normal mode fence.
+                                    let sent = send_bulk(ws, frame.raw, session, mode_stamp, |start| {
+                                        frame.at.elapsed() <= MAX_QUEUE_AGE
+                                            && self.wire_outputs.permits(&scope, select_id.is_some())
+                                            && start()
+                                    }).await?;
+                                    if !sent {
+                                        signals.event(self.generation, EventKind::PickerWriteDropped(select_id), device, false)?;
+                                    }
+                                    continue;
                                 }
                             }
                         }

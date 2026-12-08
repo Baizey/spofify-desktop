@@ -150,13 +150,8 @@ impl Selection {
 }
 
 pub enum Action {
-    Play {
-        selection: Selection,
-        shuffle: bool,
-    },
-    Enqueue {
-        selection: Selection,
-    },
+    Play { selection: Selection, shuffle: bool },
+    Enqueue { selection: Selection },
     Pause,
     Resume,
     Next,
@@ -164,10 +159,7 @@ pub enum Action {
     Seek(f64),
     Jump(u64),
     Remove(u64),
-    Move {
-        key: u64,
-        after: Option<u64>,
-    },
+    Move { key: u64, after: Option<u64> },
     Clear,
     Close,
     Shuffle(bool),

@@ -521,6 +521,10 @@ async fn framed_v3_command_owner_execute_and_explicit_report_writes() {
         );
         let mut demoted = snapshot(NEW, Some("other"));
         demoted["owner"]["generation"] = 13.into();
+        demoted["devices"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"deviceId":"other","name":"Other","canPlay":true}));
         send_json(&mut server, demoted).await;
         assert!(matches!(
             socket.events.recv().await.unwrap().kind,
@@ -547,10 +551,21 @@ async fn framed_v3_command_owner_execute_and_explicit_report_writes() {
             read_json(&mut server).await,
             json!({"type":"accept","id":"source:4","generation":13})
         );
-        socket.rename(generation, DEVICE, "Renamed").unwrap();
+        socket
+            .picker_rename(
+                generation,
+                ROOM,
+                Owner {
+                    generation: 13,
+                    device_id: Some("other".into()),
+                },
+                "other",
+                "Renamed",
+            )
+            .unwrap();
         assert_eq!(
             read_json(&mut server).await,
-            json!({"type":"rename","deviceId":DEVICE,"name":"Renamed"})
+            json!({"type":"rename","deviceId":"other","name":"Renamed"})
         );
         socket.sync(generation).unwrap();
         assert_eq!(read_json(&mut server).await, json!({"type":"sync"}));
@@ -565,6 +580,82 @@ async fn framed_v3_command_owner_execute_and_explicit_report_writes() {
     .await
     .unwrap();
     assert_eq!(result, Err(End::Transport));
+}
+
+#[tokio::test]
+async fn picker_writes_queued_before_owner_or_roster_change_are_not_sent() {
+    for owner_changed in [false, true] {
+        let (mut socket, signals, mut input) = fixture();
+        let mut opening = snapshot(NEW, Some(DEVICE));
+        opening["devices"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"deviceId":"alternate","name":"Alternate","canPlay":true}));
+        let mut connection = Connection::begin(
+            decode(&opening.to_string(), DEVICE).unwrap(),
+            DEVICE,
+            &signals,
+        )
+        .unwrap();
+        let generation = connection.generation;
+        let owner = Owner {
+            generation: OWNER_GENERATION,
+            device_id: Some(DEVICE.into()),
+        };
+        assert!(matches!(
+            socket.events.recv().await.unwrap().kind,
+            EventKind::Snapshot(_)
+        ));
+        let select = socket
+            .picker_select(generation, basis(), owner.clone(), "alternate")
+            .unwrap();
+        socket
+            .picker_rename(generation, ROOM, owner, DEVICE, "Old name")
+            .unwrap();
+
+        // Process a decoded update before starting the FIFO drain. There is
+        // no timer, task scheduling order, or network race in this witness.
+        if owner_changed {
+            opening["owner"] = json!({"generation":OWNER_GENERATION + 1,"deviceId":"alternate"});
+        } else {
+            opening["devices"][0]["canPlay"] = false.into();
+            opening["devices"][1]["canPlay"] = false.into();
+        }
+        connection
+            .receive(
+                decode(&opening.to_string(), DEVICE).unwrap(),
+                DEVICE,
+                &signals,
+            )
+            .unwrap();
+        assert!(matches!(
+            socket.events.recv().await.unwrap().kind,
+            EventKind::Snapshot(_)
+        ));
+        socket.sync(generation).unwrap(); // FIFO sentinel must be the first application frame.
+        let session = socket.session.clone();
+        let (mut client, mut server) = peers().await;
+        let script = async {
+            assert_eq!(read_json(&mut server).await, json!({"type":"sync"}));
+            assert!(
+                matches!(socket.events.recv().await.unwrap().kind, EventKind::PickerWriteDropped(Some(id)) if id == select)
+            );
+            assert!(matches!(
+                socket.events.recv().await.unwrap().kind,
+                EventKind::PickerWriteDropped(None)
+            ));
+            drop(server);
+        };
+        let (result, ()) = time::timeout(Duration::from_secs(1), async {
+            tokio::join!(
+                connection.drive(&mut client, DEVICE, &mut input, &signals, &session, 0),
+                script
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Err(End::Transport));
+    }
 }
 
 fn reattach_basis() -> ReattachBasis {
