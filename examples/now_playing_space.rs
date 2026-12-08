@@ -14,7 +14,7 @@
 //! `--check` exercises native input, implies overflow mode, and saves the
 //! opening frame and suffixed interaction frames next to the supplied path.
 //! `--check-lyrics` exercises the lyric reader only. Add `--narrow` for the
-//! 480×640 viewport at the largest text size (set the Cage mode to match).
+//! 480×440 minimum viewport at the largest text size (set the Cage mode to match).
 
 #[path = "support/lyrics_reader_checks.rs"]
 mod lyrics_reader_checks;
@@ -227,7 +227,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     overflow |= checks || lyrics_checks;
     let ui = AppWindow::new()?;
-    let (width, height) = if narrow { (480., 640.) } else { (1660., 1180.) };
+    let (width, height) = if narrow { (480., 440.) } else { (1660., 1180.) };
     ui.set_inspection_width(width);
     ui.set_inspection_height(height);
     if narrow {
@@ -286,7 +286,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let weak = ui.as_weak();
     ui.on_toggle_play(move || {
         let ui = weak.unwrap();
-        ui.set_playing(!ui.get_playing());
+        let playing = !ui.get_playing();
+        ui.set_playing(playing);
+        ui.set_wants_pause(playing);
     });
     let weak = ui.as_weak();
     ui.on_seek(move |position| weak.unwrap().set_elapsed(position));

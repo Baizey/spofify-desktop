@@ -3,7 +3,7 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
 
 use image::{Rgba, RgbaImage};
 use slint::{
-    ComponentHandle, LogicalPosition, Model, Timer,
+    ComponentHandle, LogicalPosition, Model, ModelRc, Timer, VecModel,
     platform::{Key, PointerEventButton, WindowEvent},
 };
 
@@ -31,6 +31,14 @@ fn press(ui: &AppWindow, text: impl Into<slint::SharedString>) {
 fn move_pointer(ui: &AppWindow, position: LogicalPosition) {
     ui.window()
         .dispatch_event(WindowEvent::PointerMoved { position });
+}
+
+fn wheel(ui: &AppWindow, position: LogicalPosition, delta_y: f32) {
+    ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position,
+        delta_x: 0.,
+        delta_y,
+    });
 }
 
 fn button(ui: &AppWindow, position: LogicalPosition, pressed: bool) {
@@ -101,7 +109,7 @@ pub(super) fn run(
         save_png(&output.with_file_name(format!("{stem}-{name}.png")), png);
     };
     if narrow {
-        click(ui, 266., 517.);
+        click(ui, 266., 317.);
         let weak = ui.as_weak();
         Timer::single_shot(Duration::from_millis(60), move || {
             let ui = weak.unwrap();
@@ -113,11 +121,11 @@ pub(super) fn run(
             ui.set_elapsed(33.);
             let start = frame(&ui);
             save("long-start", &start);
-            let marker_y = (120..480)
+            let marker_y = (120..280)
                 .find(|&y| start[(248, y)] == MINT)
                 .expect("long current cue was not revealed");
             assert!(
-                region_has(&start, 20..450, 120..480, GOLD),
+                region_has(&start, 20..450, 120..280, GOLD),
                 "keyboard selection was not revealed"
             );
             for _ in 0..60 {
@@ -141,7 +149,52 @@ pub(super) fn run(
                 10,
                 "keyboard selection lost the long cue after panning"
             );
-            finish(start);
+            seeks.borrow_mut().clear();
+            let verse = LogicalPosition::new(285., marker_y as f32 + 3.);
+            let reference = frame(&ui);
+            move_pointer(&ui, verse);
+            button(&ui, verse, true);
+            // Shift-Tab reveals the linked playback source above the visible
+            // deck without sending a wheel or move event to the mouse grabber.
+            key(&ui, Key::Shift.into(), true);
+            press(&ui, Key::Tab);
+            key(&ui, Key::Shift.into(), false);
+            let shifted = frame(&ui);
+            save("outer-shifted", &shifted);
+            assert!(
+                !region_has(&shifted, 191..280, marker_y - 4..marker_y + 12, MINT),
+                "revealing the source link did not scroll the outer deck"
+            );
+            let weak = ui.as_weak();
+            Timer::single_shot(Duration::from_millis(60), move || {
+                let ui = weak.unwrap();
+                press(&ui, Key::Tab); // Returns focus to the lyric reader and reveals it again.
+                let restored = frame(&ui);
+                for y in marker_y..marker_y + 6 {
+                    for x in 197..255 {
+                        assert_eq!(
+                            restored[(x, y)],
+                            reference[(x, y)],
+                            "outer scroll did not restore the hit geometry"
+                        );
+                    }
+                }
+                button(&ui, verse, false);
+                assert!(
+                    seeks.borrow().is_empty(),
+                    "outer scrolling retained the held lyric press"
+                );
+                click(&ui, verse.x, verse.y);
+                assert_eq!(
+                    seeks.borrow()[0].0,
+                    10,
+                    "restored lyric was not still a valid pointer target"
+                );
+                println!(
+                    "PASS outer scroll away and back cancels an otherwise valid held lyric click"
+                );
+                finish(start);
+            });
         });
         return;
     }
@@ -185,6 +238,30 @@ pub(super) fn run(
     assert_eq!(
         &*seeks.borrow(),
         &[(0, "fixture-room".into(), "snapshot-2".into())]
+    );
+    seeks.borrow_mut().clear();
+    move_pointer(ui, first);
+    button(ui, first, true);
+    ui.set_lyric_seek_before_ms(247_000); // The first row is still valid, with unchanged bounds.
+    button(ui, first, false);
+    assert!(
+        seeks.borrow().is_empty(),
+        "positive cutoff change retained a held pointer seek"
+    );
+    button(ui, first, true);
+    let mut lyrics: Vec<_> = ui.get_lyrics_lines().iter().collect();
+    lyrics[0].text = "At the corner where the next night bus turns".into();
+    ui.set_lyrics_snapshot("snapshot-3".into());
+    ui.set_lyrics_lines(ModelRc::new(VecModel::from(lyrics)));
+    button(ui, first, false);
+    assert!(
+        seeks.borrow().is_empty(),
+        "same-track lyric model replacement retained an old press"
+    );
+    click(ui, first.x, first.y);
+    assert_eq!(
+        &*seeks.borrow(),
+        &[(0, "fixture-room".into(), "snapshot-3".into())]
     );
     seeks.borrow_mut().clear();
     println!(
@@ -233,11 +310,7 @@ pub(super) fn run(
     save("hover-active", &hovered);
     move_pointer(ui, first);
     button(ui, first, true);
-    ui.window().dispatch_event(WindowEvent::PointerScrolled {
-        position: first,
-        delta_x: 0.,
-        delta_y: -160.,
-    });
+    wheel(ui, first, -160.);
     button(ui, first, false);
     assert!(seeks.borrow().is_empty(), "scroll did not cancel the press");
 
@@ -255,6 +328,27 @@ pub(super) fn run(
             GOLD
         ));
         save("keyboard-focus", &focused);
+        key(&ui, Key::Return.into(), true);
+        ui.set_lyric_seek_before_ms(246_000); // Still eligible: no disabled-row side effect.
+        key(&ui, Key::Return.into(), false);
+        assert!(
+            seeks.borrow().is_empty(),
+            "positive cutoff change retained a held key seek"
+        );
+        key(&ui, Key::Return.into(), true);
+        ui.set_lyric_seek_before_ms(2_999); // Row zero's authored time is 3000 ms.
+        key(&ui, Key::Return.into(), false);
+        assert!(
+            seeks.borrow().is_empty(),
+            "a newly ineligible row retained a held key seek"
+        );
+        ui.set_lyric_seek_before_ms(246_000);
+        press(&ui, Key::Return);
+        assert_eq!(
+            &*seeks.borrow(),
+            &[(0, "fixture-room".into(), "snapshot-3".into())]
+        );
+        seeks.borrow_mut().clear();
         key(&ui, Key::Return.into(), true);
         ui.set_media_track_token("visit-3".into());
         key(&ui, Key::Return.into(), false);
