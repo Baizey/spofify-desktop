@@ -18,8 +18,8 @@ component OutputDeviceVisuals inherits Rectangle {
     accessible-role: none;
 
     Glyph {
-        // The only row-glyph mapping: use authoritative device.kind here when available.
-        name: "◫"; ink: root.icon-ink;
+        name: root.device.glyph == "" ? "neutral-output" : root.device.glyph;
+        ink: root.icon-ink;
         x: 8px; y: (parent.height - self.height) / 2;
         width: 18px; height: self.width;
     }
@@ -92,7 +92,7 @@ export component OutputPicker inherits Action {
     property <bool> activation-live: self.open && self.enabled && !self.offline
         && self.opened-binding != "" && self.binding-key == self.opened-binding && self.context-key == self.opened-context;
 
-    icon: "◫";
+    icon: "neutral-output";
     quiet: true;
     pointer-focus-visible: false;
     accessible-label: "Playback devices";
@@ -179,7 +179,7 @@ export component OutputPicker inherits Action {
             property <int> restore-index: -1;
             property <string> restore-id;
             property <DeviceRow> edit-device: self.edit-index >= 0 && self.edit-index < root.devices.length
-                ? root.devices[self.edit-index] : { id: "", name: "", selected: false, available: false, can-play: false };
+                ? root.devices[self.edit-index] : { id: "", name: "", glyph: "", selected: false, available: false, can-play: false };
             // Slint layouts can aggregate model rows. There must be exactly one
             // row in the union of selected rows and rows with the editing ID.
             rename-witness := VerticalLayout {

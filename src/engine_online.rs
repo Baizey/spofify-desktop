@@ -1463,6 +1463,7 @@ mod tests {
             device_id: id.into(),
             name: "Same name".into(),
             can_play,
+            device_kind: socket::DeviceKind::Neutral,
         };
         let owner = socket::Owner {
             generation: 1,

@@ -41,23 +41,37 @@ const HOVER: [u8; 3] = [41, 48, 50];
 const FOCUS: [u8; 3] = [223, 189, 120];
 const MINT: [u8; 3] = [102, 227, 180];
 
-fn row(id: &str, name: &str, selected: bool, available: bool, can_play: bool) -> DeviceRow {
+fn row(
+    id: &str,
+    name: &str,
+    glyph: &str,
+    selected: bool,
+    available: bool,
+    can_play: bool,
+) -> DeviceRow {
     DeviceRow {
         id: id.into(),
         name: name.into(),
+        glyph: glyph.into(),
         selected,
         available,
         can_play,
-        ..Default::default()
     }
 }
 fn baseline() -> Vec<DeviceRow> {
     vec![
-        row("current", "Workstation", true, true, true),
-        row("first", "Studio", false, true, true),
-        row("second", "Studio", false, true, true),
-        row("controller", "Library controller", false, true, false),
-        row("disconnected", "Travel laptop", false, false, true),
+        row("current", "Workstation", "desktop-output", true, true, true),
+        row("first", "Studio", "desktop-output", false, true, true),
+        row("second", "Studio", "mobile-output", false, true, true),
+        row(
+            "controller",
+            "Library controller",
+            "neutral-output",
+            false,
+            true,
+            false,
+        ),
+        row("disconnected", "Travel laptop", "", false, false, true),
     ]
 }
 fn set(ui: &Fixture, rows: Vec<DeviceRow>) {
@@ -160,6 +174,30 @@ fn exercise(ui: &Fixture, actions: &RefCell<Vec<RowAction>>, output: PathBuf, de
     let pencil = (left + 296., current_y);
     let first = (left + 110., first_y);
     let probe = (left + 200., first_y);
+    let glyph = |frame: &image::RgbaImage, center: f32| {
+        image::imageops::crop_imm(
+            frame,
+            left as u32 + 16,
+            (center - 10.).round() as u32,
+            20,
+            20,
+        )
+        .to_image()
+    };
+    assert_ne!(
+        glyph(&normal, first_y),
+        glyph(&normal, first_y + one),
+        "duplicate labels must render different authoritative glyphs"
+    );
+    let mut kind_update = baseline();
+    kind_update[1].glyph = "mobile-output".into();
+    set(ui, kind_update);
+    let refreshed_kind = save("15-kind-refresh");
+    assert_eq!(
+        glyph(&refreshed_kind, first_y),
+        glyph(&normal, first_y + one)
+    );
+    set(ui, baseline());
     assert!(band(current_y - 20., 40., left + 10., 308., &normal, MINT) > 40);
     click(ui, (left + 92., current_y));
     no_action(actions);
@@ -248,7 +286,10 @@ fn exercise(ui: &Fixture, actions: &RefCell<Vec<RowAction>>, output: PathBuf, de
     key(ui, Key::Tab);
     // Update an existing model slot as well as replacing the model. The same
     // name at the same coordinates is not the same keyboard target.
-    model.set_row_data(1, row("new-studio", "Studio", false, true, true));
+    model.set_row_data(
+        1,
+        row("new-studio", "Studio", "desktop-output", false, true, true),
+    );
     pointer(ui, (left - 10., bottom), None);
     key(ui, Key::Return);
     no_action(actions);
@@ -327,7 +368,14 @@ fn exercise(ui: &Fixture, actions: &RefCell<Vec<RowAction>>, output: PathBuf, de
     click(ui, pencil);
     type_name(ui, "Ambiguous draft");
     let mut ambiguous = baseline();
-    ambiguous.push(row("current", "Workstation", false, true, true));
+    ambiguous.push(row(
+        "current",
+        "Workstation",
+        "neutral-output",
+        false,
+        true,
+        true,
+    ));
     set(ui, ambiguous);
     key(ui, Key::Return);
     no_action(actions);
@@ -343,6 +391,7 @@ fn exercise(ui: &Fixture, actions: &RefCell<Vec<RowAction>>, output: PathBuf, de
         row(
             &format!("extra-{n}"),
             &format!("Fixture device {n:02}"),
+            "neutral-output",
             false,
             true,
             true,

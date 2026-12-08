@@ -2263,6 +2263,7 @@ impl PlayerView {
                     devices.row_data(i).is_none_or(|old| {
                         old.id != row.id
                             || old.name != row.name
+                            || old.glyph != row.glyph
                             || old.selected != row.selected
                             || old.available != row.available
                             || old.can_play != row.can_play

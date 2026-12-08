@@ -66,11 +66,14 @@ fn picker_fixture(ui: &AppWindow) -> Option<(Rc<File>, Timer)> {
             true,
         )
     }));
+    const BINDING: &str = "synthetic-picker-binding";
+    ui.set_device_picker_binding(BINDING.into());
     load_roster(ui, &rows[..4]);
 
     let weak = ui.as_weak();
     let events = journal.clone();
-    ui.on_device_action(move |op, id, name| {
+    ui.on_device_action(move |op, id, name, binding| {
+        assert_eq!(binding, BINDING);
         let ui = weak.unwrap();
         let mut rows: Vec<_> = ui.get_device_rows().iter().collect();
         match op.as_str() {
