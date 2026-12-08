@@ -108,11 +108,21 @@ impl Online {
     pub fn reconciling_claim(&self) -> bool {
         self.claim_pending.is_some()
     }
+    fn reachable_output(&self) -> Option<&socket::Device> {
+        let owner = self.projection.owner()?.device_id.as_deref()?;
+        self.projection
+            .devices()
+            .iter()
+            .find(|device| device.device_id == owner && device.can_play)
+    }
     pub fn wants_pause(&self) -> bool {
-        self.claim_pending.as_ref().map_or_else(
-            || self.visible().is_some_and(|p| p.cursor.desired_playing),
-            |pending| pending.target.desired_playing,
-        )
+        // A disconnected owner can retain its lease and cursor for reattachment.
+        // Expose Resume without changing that canonical intent or starting audio.
+        self.reachable_output().is_some()
+            && self.claim_pending.as_ref().map_or_else(
+                || self.visible().is_some_and(|p| p.cursor.desired_playing),
+                |pending| pending.target.desired_playing,
+            )
     }
     pub fn cancel_loads(&mut self) {
         self.claim_media = Default::default();
@@ -1148,12 +1158,7 @@ impl Engine {
             .projection
             .owner()
             .and_then(|o| o.device_id.as_deref());
-        let active = self
-            .online
-            .projection
-            .devices()
-            .iter()
-            .find(|d| live && Some(d.device_id.as_str()) == owner);
+        let active = self.online.reachable_output().filter(|_| live);
         p.output = if self.online.detached {
             "This desktop".into()
         } else {
@@ -1202,7 +1207,11 @@ impl Engine {
             socket::Repeat::All => "all",
             socket::Repeat::One => "one",
         };
-        p.wants_pause = cursor.desired_playing;
+        p.wants_pause = if self.online.detached {
+            cursor.desired_playing
+        } else {
+            self.online.wants_pause()
+        };
         p.transport = !self.online.reconciling_claim()
             && (live || self.online.detached)
             && pos.is_some()
@@ -1731,6 +1740,77 @@ mod tests {
     #[tokio::test]
     async fn disconnected_opening_snapshot_does_not_retire_private_playback() {
         hello_then_local_pause(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn transport_offers_resume_before_the_disconnected_output_lease_expires() {
+        let mut e = crate::engine::tests::engine();
+        let api = Arc::new(connection("http://127.0.0.1:1").unwrap());
+        let session = api.test_session();
+        e.account = Some(Account {
+            api,
+            session: session.clone(),
+        });
+        let binding = 12;
+        let (socket, mut peer) = socket::Socket::test_peer(session, binding);
+        e.socket = Some(socket);
+        let snap: socket::Snapshot = serde_json::from_value(serde_json::json!({
+            "sessionId": "room", "connectionId": "test-connection", "revision": 7,
+            "owner": {"deviceId": "phone", "generation": 8},
+            "devices": [
+                {"deviceId": "phone", "name": "Phone", "canPlay": true},
+                {"deviceId": e.device_id, "name": "Desktop", "canPlay": true}
+            ],
+            "player": {"queue": [{"id": "song", "key": 1, "order": 1, "intent": "low", "duration": 30.0}],
+                "cursor": {"key": 1, "occurrence": "visit", "positionMs": 120, "desiredPlaying": true},
+                "repeat": "off", "shuffle": false, "collectionFirst": 0},
+            "serverTimeMs": now_ms(),
+        })).unwrap();
+        peer.set_opening_snapshot(&snap, false);
+        let event = |kind| {
+            Some(Event {
+                generation: binding,
+                kind,
+                personal_stamp: None,
+            })
+        };
+        e.tick_with_event(event(EventKind::Snapshot(snap.clone())));
+        assert!(
+            e.player_view().wants_pause,
+            "a reachable output can still be paused while loading"
+        );
+        let ownership = |connected| {
+            event(EventKind::Ownership(socket::Ownership {
+                owner: snap.owner.clone(),
+                devices: if connected {
+                    snap.devices.clone()
+                } else {
+                    snap.devices[1..].to_vec()
+                },
+            }))
+        };
+        e.tick_with_event(ownership(false));
+        let view = e.player_view();
+        assert!(view.control && !view.wants_pause && !view.playing);
+        assert_eq!(e.online.projection.confirmed(), Some(&snap.player));
+        e.tick_with_event(ownership(true));
+        assert!(
+            e.player_view().wants_pause,
+            "same-generation rebind restores Pause"
+        );
+        e.tick_with_event(ownership(false));
+        assert!(std::iter::from_fn(|| peer.read()).all(|frame| frame.get("action").is_none()));
+
+        let token = e.player_view().room_token;
+        e.command(crate::engine::Command::GuardedToggle(token).scoped(e.epoch));
+        let sent: Vec<_> = std::iter::from_fn(|| peer.read())
+            .filter(|f| f.get("action").is_some())
+            .collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["action"]["type"], "resume");
+        assert_eq!(sent[0]["basis"]["generation"], 8);
+        assert_eq!(sent[0]["basis"]["occurrence"], "visit");
+        assert_eq!(e.online.projection.confirmed(), Some(&snap.player));
     }
 
     async fn follower_takes_confirmed_queue_offline(manual: bool) {
