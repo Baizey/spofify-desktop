@@ -685,6 +685,7 @@ impl Api {
                 .header(header::COOKIE, session.cookie()?.clone())
                 .header(header::CONNECTION, "Upgrade")
                 .header(header::UPGRADE, "websocket")
+                .header("X-Spofify-Device-Kind", "desktop")
                 .header(header::SEC_WEBSOCKET_VERSION, "13")
                 .header(header::SEC_WEBSOCKET_KEY, key);
             let response = self
@@ -2995,7 +2996,10 @@ mod tests {
             failure(api.account_upgrade(&session).await),
             INVALID_RESPONSE
         );
-        assert_eq!(wire.recorded().len(), 2);
+        let requests = wire.recorded();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].header("x-spofify-device-kind"), None);
+        assert_eq!(requests[1].header("x-spofify-device-kind"), Some("desktop"));
 
         let wire = Wire::new(vec![ticket, reply(401, &[], "synthetic error")]);
         let api = wire.api();

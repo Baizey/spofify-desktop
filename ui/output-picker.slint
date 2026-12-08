@@ -2,7 +2,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Glyph } from "icon.slint";
 import { Action, Caption, Divider, Theme } from "theme.slint";
 
-export struct DeviceRow { id: string, name: string, selected: bool, available: bool, can-play: bool }
+export struct DeviceRow { id: string, name: string, glyph: string, selected: bool, available: bool, can-play: bool }
 
 component OutputDeviceVisuals inherits Rectangle {
     in property <DeviceRow> device;

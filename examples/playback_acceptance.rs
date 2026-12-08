@@ -14,23 +14,53 @@ fn picker_fixture(ui: &AppWindow) -> Option<(Rc<File>, Timer)> {
     let journal_path = PathBuf::from(std::env::var_os("SPOFIFY_PICKER_FIXTURE_JOURNAL")?);
     let journal =
         Rc::new(File::create(&journal_path).expect("create disposable device picker journal"));
-    let row = |id: &str, name: &str, selected, available, can_play| DeviceRow {
+    let row = |id: &str, name: &str, glyph: &str, selected, available, can_play| DeviceRow {
         id: id.into(),
         name: name.into(),
+        glyph: glyph.into(),
         selected,
         available,
         can_play,
     };
     let mut rows = vec![
-        row("desktop-1", "Desktop speakers", true, true, true),
-        row("remote-7", "Studio receiver", false, true, true),
-        row("remote-12", "Travel speaker", false, false, true),
-        row("viewer-6", "Library browser", false, true, false),
+        row(
+            "desktop-1",
+            "Desktop speakers",
+            "desktop-output",
+            true,
+            true,
+            true,
+        ),
+        row(
+            "remote-7",
+            "Studio receiver",
+            "mobile-output",
+            false,
+            true,
+            true,
+        ),
+        row(
+            "remote-12",
+            "Travel speaker",
+            "neutral-output",
+            false,
+            false,
+            true,
+        ),
+        row(
+            "viewer-6",
+            "Library browser",
+            "neutral-output",
+            false,
+            true,
+            false,
+        ),
     ];
     rows.extend((1..=8).map(|i| {
         row(
             &format!("extra-{i}"),
             &format!("Room output {i:02}"),
+            "neutral-output",
             false,
             true,
             true,

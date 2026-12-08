@@ -22,6 +22,34 @@ use std::{
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const EVENT_DRAIN_LIMIT: usize = 16;
 
+fn device_kind_glyph(kind: socket::DeviceKind) -> &'static str {
+    match kind {
+        socket::DeviceKind::Desktop => "desktop-output",
+        socket::DeviceKind::Mobile => "mobile-output",
+        socket::DeviceKind::Neutral => "neutral-output",
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn picker_glyphs_follow_roster_kind_not_names_or_ids() {
+    for (fields, expected) in [
+        (r#""name":"Phone","deviceKind":"desktop""#, "desktop-output"),
+        (r#""name":"Desktop","deviceKind":"mobile""#, "mobile-output"),
+        (
+            r#""name":"Phone","deviceKind":"television""#,
+            "neutral-output",
+        ),
+        (r#""name":"Desktop""#, "neutral-output"),
+    ] {
+        let device: socket::Device = serde_json::from_str(&format!(
+            r#"{{"deviceId":"synthetic-opaque-id","canPlay":true,{fields}}}"#
+        ))
+        .unwrap();
+        assert_eq!(device_kind_glyph(device.device_kind), expected);
+    }
+}
+
 fn cycle_repeat(repeat: socket::Repeat) -> player::Repeat {
     match repeat {
         socket::Repeat::Off => player::Repeat::All,
@@ -1241,6 +1269,7 @@ impl Engine {
             .map(|d| DeviceRow {
                 id: d.device_id.clone().into(),
                 name: d.name.clone().into(),
+                glyph: device_kind_glyph(d.device_kind).into(),
                 selected: Some(d.device_id.as_str()) == owner,
                 available: true,
                 can_play: d.can_play,
@@ -2071,6 +2100,7 @@ mod tests {
             devices: vec![socket::Device {
                 device_id: "producer".into(),
                 name: "Producer".into(),
+                device_kind: socket::DeviceKind::default(),
                 can_play: true,
             }],
             player: state,
@@ -2182,6 +2212,7 @@ mod tests {
             devices: vec![socket::Device {
                 device_id: e.device_id.clone(),
                 name: "Desktop".into(),
+                device_kind: socket::DeviceKind::default(),
                 can_play: true,
             }],
             player: State {

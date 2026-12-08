@@ -722,12 +722,24 @@ impl PlayerDelta {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DeviceKind {
+    Desktop,
+    Mobile,
+    #[default]
+    #[serde(other)]
+    Neutral,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Device {
     pub(crate) device_id: String,
     pub(crate) name: String,
     pub(crate) can_play: bool,
+    #[serde(default)]
+    pub(crate) device_kind: DeviceKind,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]

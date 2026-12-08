@@ -5,11 +5,11 @@ mod wire;
 
 pub(crate) use wire::{
     Action, Advance, Artist, Claim, Command, CommandBasis, CommandResult, Context, ContextKind,
-    Cursor, Device, Execute, FIRST_PREVIEW_KEY, Intent, MAX_ORDERED_TRACK_IDS, MAX_SAFE_INTEGER,
-    Observation, ObservationStatus, ObservationUpdate, Offer, Owner, Ownership, PlaybackContext,
-    PlayerDelta, QueueEdit, QueueEditKind, ReattachBasis, Repeat, Report, ResultStatus, Selection,
-    Settlement, SettlementStatus, Snapshot, State, StateUpdate, Track, TrackRef, catalog_id,
-    name as valid_device_name,
+    Cursor, Device, DeviceKind, Execute, FIRST_PREVIEW_KEY, Intent, MAX_ORDERED_TRACK_IDS,
+    MAX_SAFE_INTEGER, Observation, ObservationStatus, ObservationUpdate, Offer, Owner, Ownership,
+    PlaybackContext, PlayerDelta, QueueEdit, QueueEditKind, ReattachBasis, Repeat, Report,
+    ResultStatus, Selection, Settlement, SettlementStatus, Snapshot, State, StateUpdate, Track,
+    TrackRef, catalog_id, name as valid_device_name,
 };
 
 use std::{
