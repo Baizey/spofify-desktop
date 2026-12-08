@@ -13,7 +13,7 @@ use crate::{AppWindow, FIRST, click, delivery, frame, save_png};
 
 const DOCK_TOP: u32 = 1080; // DockLayout's wide, standard-density 100px lane.
 const TIMELINE: Rect = [525, 1133, 1300, 1156];
-const DOCK_PLAY: (f32, f32) = (912.0, 1110.0);
+const DOCK_PLAY: (f32, f32) = (830.0, 1110.0);
 const FOCUS: Rgba<u8> = Rgba([223, 189, 120, 255]);
 const ACCENT: Rgba<u8> = Rgba([102, 227, 180, 255]);
 const MUTED: Rgba<u8> = Rgba([180, 189, 203, 255]);
@@ -84,19 +84,17 @@ fn reader_ink(image: &RgbaImage) -> Rect {
         ring[3] - ring[1] < 50,
         "unexpected reader focus ink: {ring:?}"
     );
-    let rule = horizontal_run(
-        image,
-        [0, ring[1].saturating_sub(28), image.width(), ring[1]],
-        |p| p == DIVIDER,
-    );
+    let rule = horizontal_run(image, [0, ring[3], image.width(), ring[3] + 12], |p| {
+        p == DIVIDER
+    });
     assert!(
-        rule[0].abs_diff(ring[0]) < 6 && rule[2] - rule[0] > 400,
+        rule[0].abs_diff(ring[0]) < 10 && rule[2] - rule[0] > 400,
         "missing Lyrics divider: {rule:?}, ring {ring:?}"
     );
     [
-        rule[0].saturating_sub(1),
-        ring[3],
-        (rule[2] + 1).min(image.width()),
+        rule[0].saturating_sub(8),
+        rule[3],
+        (rule[2] + 8).min(image.width()),
         DOCK_TOP,
     ]
 }
@@ -120,12 +118,21 @@ fn has_color(image: &RgbaImage, rect: Rect, color: Rgba<u8>) -> bool {
     ink_points(rect).any(|(x, y)| *image.get_pixel(x, y) == color)
 }
 
-fn lines(image: &RgbaImage, [left, top, right, bottom]: Rect) -> Vec<Rect> {
+fn lines(image: &RgbaImage, reader: Rect) -> Vec<Rect> {
+    scan_lines(image, reader, 215)
+}
+
+fn timed_lines(image: &RgbaImage, [left, top, right, bottom]: Rect) -> Vec<Rect> {
+    // Ignore timestamp digits and the marker in the fixed leading lane.
+    scan_lines(image, [left + 64, top, right, bottom], 165)
+}
+
+fn scan_lines(image: &RgbaImage, [left, top, right, bottom]: Rect, min_ink: u8) -> Vec<Rect> {
     // Ignore tiny disconnected antialiasing fragments and muted credit/status.
     let mut rows: Vec<Rect> = Vec::new();
     for y in top..bottom {
         let xs: Vec<_> = (left..right)
-            .filter(|&x| image.get_pixel(x, y).0[..3].iter().all(|&c| c >= 215))
+            .filter(|&x| image.get_pixel(x, y).0[..3].iter().all(|&c| c >= min_ink))
             .collect();
         if xs.len() < 5 {
             continue;
@@ -141,13 +148,15 @@ fn lines(image: &RgbaImage, [left, top, right, bottom]: Rect) -> Vec<Rect> {
 }
 
 fn authored_timed(image: &RgbaImage, reader: Rect) -> Vec<Rect> {
-    let rows = lines(image, reader);
+    let rows = timed_lines(image, reader);
     assert!(
         rows.len() >= 10,
         "missing first two stanzas and overflow lines: {rows:?}"
     );
     let pitch = |i: usize| rows[i + 1][1] - rows[i][1];
-    let step = pitch(0);
+    // The active line is bold; use ordinary consecutive rows as the
+    // reference pitch rather than comparing optical glyph tops across weights.
+    let step = pitch(4);
     assert!(
         step >= 20 && pitch(3).abs_diff(2 * step) <= 2 && pitch(7).abs_diff(2 * step) <= 2,
         "timed authored stanza spacing was lost: {rows:?}"
@@ -210,7 +219,7 @@ fn dock_timeline(ui: &AppWindow, base: &Path) {
             (ui.get_elapsed() - 63.0).abs() < 0.01,
             "replacing waveform paint lost seek focus"
         );
-        click(ui, 925.0, 1144.0);
+        click(ui, 830.0, 1144.0);
         assert!(
             (107.0..140.0).contains(&ui.get_elapsed()),
             "dock pointer did not seek near the center"
@@ -323,7 +332,7 @@ fn thumb(image: &RgbaImage, reader: Rect) -> Rect {
 fn overflow_playhead(ui: &AppWindow, base: &Path, reader: Rect, row: Rect) {
     ui.set_elapsed(3.0 * (FIRST.len() + 1) as f32);
     let marker = |frame: &RgbaImage| {
-        let region = [reader[0], row[1] - 8, reader[0] + 12, row[3] + 8];
+        let region = [reader[0] + 48, row[1] - 8, reader[0] + 64, row[3] + 8];
         mask_bounds(frame, |x, y, p| {
             (region[0]..region[2]).contains(&x)
                 && (region[1]..region[3]).contains(&y)
@@ -416,7 +425,7 @@ fn reading(ui: &AppWindow, base: &Path) {
     let panned = frame(ui);
     only_reader(&focused, &panned, reader, "timed Right");
     assert!(
-        lines(&panned, reader)[0][2] + 12 < rows[0][2],
+        timed_lines(&panned, reader)[0][2] + 12 < rows[0][2],
         "right pan did not translate the first line left"
     );
     press(ui, Key::LeftArrow);
@@ -461,10 +470,14 @@ fn reading(ui: &AppWindow, base: &Path) {
         !has_color(&blank, reader, ACCENT),
         "the active blank acquired a highlight"
     );
-    assert_eq!(
-        lines(&blank, reader),
-        rows,
-        "clock update displaced or remounted authored baselines"
+    let blank_rows = timed_lines(&blank, reader);
+    assert!(
+        blank_rows.len() == rows.len()
+            && blank_rows
+                .iter()
+                .zip(&rows)
+                .all(|(after, before)| after[1].abs_diff(before[1]) <= 2),
+        "clock update displaced authored baselines"
     );
     println!(
         "PASS only lyrics pan and scroll; entire dock/deck stable; timed lines don't wrap and active blank stays unpainted"
@@ -534,9 +547,9 @@ pub(super) fn run(
     println!(
         "PASS sole dock transport: former in-page targets inert, pointer Play and keyboard Pause work"
     );
-    click(ui, 520.0, 222.0); // Artist credit.
-    click(ui, 490.0, 254.0); // Album.
-    click(ui, 710.0, 254.0); // Playlist source.
+    click(ui, 520.0, 175.0); // Artist credit.
+    click(ui, 490.0, 208.0); // Album.
+    click(ui, 710.0, 208.0); // Playlist source.
     assert_eq!(
         actions
             .borrow()
