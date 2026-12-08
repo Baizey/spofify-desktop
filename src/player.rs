@@ -173,11 +173,6 @@ pub enum Action {
     Shuffle(bool),
     Repeat(Repeat),
     CycleRepeat,
-    SelectDevice(String),
-    RenameDevice {
-        device_id: Option<String>,
-        name: String,
-    },
 }
 
 pub(crate) fn key(k: u64) -> bool {
@@ -321,7 +316,6 @@ impl Action {
                     Repeat::One => socket::Repeat::One,
                 },
             },
-            Self::SelectDevice(device_id) if id(&device_id, 128) => C::Select { device_id },
             _ => return None,
         })
     }

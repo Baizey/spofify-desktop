@@ -57,10 +57,12 @@ export component OutputPicker inherits Action {
     in property <string> output;
     in property <string> status;
     in property <string> context-key;
+    in property <string> binding-key;
     in property <bool> offline;
     in property <length> window-width;
     out property <bool> open: picker.is-open;
-    callback device-action(string, string, string);
+    callback device-action(string, string, string, string);
+    property <string> opened-binding;
 
     icon: "◫";
     quiet: true;
@@ -76,6 +78,7 @@ export component OutputPicker inherits Action {
     property <string> message: root.status != "" ? root.status : root.offline ? "Device control is unavailable offline"
         : root.devices.length == 0 ? "No outputs available" : "";
     changed context-key => { root.dismiss(); }
+    changed binding-key => { root.dismiss(); }
     changed enabled => { if !self.enabled { root.dismiss(); } }
     public function dismiss() { if root.open { picker.close(); } }
     clicked => {
@@ -84,6 +87,7 @@ export component OutputPicker inherits Action {
             // Slint saves the focused trigger before showing the popup.
             if self.pointer-focused { self.take-pointer-focus(); }
             else { self.take-focus(); }
+            root.opened-binding = root.binding-key;
             picker.show();
         }
     }
@@ -197,7 +201,7 @@ export component OutputPicker inherits Action {
                                 }
                                 clicked => {
                                     if self.enabled {
-                                        root.device-action("select", device.id, "");
+                                        root.device-action("select", device.id, "", root.opened-binding);
                                         picker.close();
                                     }
                                 }
@@ -230,7 +234,7 @@ export component OutputPicker inherits Action {
                             panel.edit-id = "";
                             panel.edit-index = -1;
                             pencil.take-focus();
-                            if save && changed-name { root.device-action("rename", id, name); }
+                            if save && changed-name { root.device-action("rename", id, name, root.opened-binding); }
                         }
                         capture-key-pressed(event) => {
                             if self.editing && event.text == Key.Escape {

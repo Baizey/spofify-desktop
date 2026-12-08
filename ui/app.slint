@@ -264,7 +264,8 @@ export component AppWindow inherits Window {
     in property <bool> local-muted;
     callback local-volume-change(float);
     callback local-mute-toggle();
-    callback device-action(string, string, string);
+    in property <string> device-picker-binding;
+    callback device-action(string, string, string, string);
 
     default-font-size: 13px * Theme.density;
     background: Theme.bg;
@@ -1650,7 +1651,8 @@ export component AppWindow inherits Window {
             devices: root.device-rows;
             device-status: root.connection-unavailable ? "Offline" : root.reconnecting ? "Connecting…" : root.device-status;
             device-picker-context: root.page-kind + "|" + root.page-key + "|" + root.account-label;
-            device-action(op, id, name) => { root.device-action(op, id, name); }
+            device-picker-binding: root.device-picker-binding;
+            device-action(op, id, name, binding) => { root.device-action(op, id, name, binding); }
             credits: root.now-credits;
             album-id: root.now-album-id; album-name: root.now-album-name; current-album-id: root.page-album-id;
             title-focus-serial: shell.dock-title-focus-serial;

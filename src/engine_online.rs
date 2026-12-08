@@ -2,8 +2,8 @@
 //! authorizes the native executor. The optimistic controller is never an input
 //! to that executor.
 use super::{
-    Engine, PlayerView, QueueEntryView, Reply, artist_subtitle, context_kind, metadata_id, native,
-    online_credit_views,
+    DeviceCommand, Engine, PlayerView, QueueEntryView, Reply, artist_subtitle, context_kind,
+    metadata_id, native, online_credit_views,
 };
 use crate::{
     DeviceRow,
@@ -845,6 +845,76 @@ impl Engine {
             reattach_basis,
         }
     }
+    fn device_binding(&self, generation: Generation) -> Option<String> {
+        let owner = self.online.projection.owner()?;
+        let room = self.online.projection.session_id()?;
+        Some(format!(
+            "{}:{generation}:{}:{room}",
+            self.room_incarnation, owner.generation
+        ))
+    }
+
+    pub(super) fn picker_device_action(
+        &mut self,
+        binding: &str,
+        id: &str,
+        operation: DeviceCommand,
+    ) {
+        // Scoped dispatch has already drained published roster/ownership events.
+        // Do not reinterpret a visible click against a different room or binding.
+        let Some(generation) = self.online_generation() else {
+            return;
+        };
+        if self.device_binding(generation).as_deref() != Some(binding) {
+            return;
+        }
+        let mut matches = self
+            .online
+            .projection
+            .devices()
+            .iter()
+            .filter(|row| row.device_id == id);
+        if !matches.next().is_some_and(|row| row.can_play) || matches.next().is_some() {
+            return;
+        }
+        let is_owner = self.online.is_owner(id);
+        let Some(socket) = &self.socket else { return };
+        match operation {
+            DeviceCommand::Select if !is_owner => {
+                let action = socket::Action::Select {
+                    device_id: id.into(),
+                };
+                let Some(basis) = self.online.projection.basis(&action) else {
+                    return;
+                };
+                match socket.device_after_ingress(generation, || {
+                    socket.command(generation, basis.clone(), action.clone())
+                }) {
+                    Ok(id) => {
+                        self.online.projection.register(id, basis, action);
+                        self.action_status = "";
+                        // Only a valid, admitted explicit selection can release
+                        // private playback. A stale/invalid/full-queue click cannot.
+                        if self.private_audio() {
+                            self.retire_private_audio();
+                        }
+                    }
+                    Err(_) => self.action_status = "Playback command was not sent.",
+                }
+            }
+            DeviceCommand::Rename(name) if is_owner => {
+                let name = name.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+                if socket
+                    .device_after_ingress(generation, || socket.rename(generation, id, name))
+                    .is_err()
+                {
+                    self.action_status = "Device name was not changed.";
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn online_action(&mut self, action: Action) {
         let Some(generation) = self.online_generation() else {
             return;
@@ -860,17 +930,6 @@ impl Engine {
         };
         let Some(socket) = &self.socket else {
             return;
-        };
-        let action = match action {
-            Action::RenameDevice { device_id, name } => {
-                let id = device_id.as_deref().unwrap_or(&self.device_id);
-                let name = name.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-                if socket.rename(generation, id, name).is_err() {
-                    self.action_status = "Device name was not changed.";
-                }
-                return;
-            }
-            other => other,
         };
         let Some(action) = action.wire() else {
             return;
@@ -1152,7 +1211,11 @@ impl Engine {
         })
     }
     pub(super) fn project_online(&self, p: &mut PlayerView) {
-        let live = self.online_generation().is_some();
+        let generation = self.online_generation();
+        let live = generation.is_some();
+        p.device_binding = generation
+            .and_then(|g| self.device_binding(g))
+            .unwrap_or_default();
         let owner = self
             .online
             .projection
@@ -1349,6 +1412,133 @@ mod tests {
             data.extend(sample.to_le_bytes());
         }
         data.into()
+    }
+
+    #[tokio::test]
+    async fn picker_device_commands_use_the_drained_binding_and_live_roster() {
+        use crate::engine::Command;
+
+        let mut e = crate::engine::tests::engine();
+        let api = Arc::new(connection("http://127.0.0.1:19433").unwrap());
+        let session = api.test_session();
+        e.account = Some(Account {
+            api,
+            session: session.clone(),
+        });
+        e.publish_access();
+        let generation = 11;
+        let (socket, mut peer) =
+            socket::Socket::test_peer_with_capacity(session, generation, EVENT_DRAIN_LIMIT + 2);
+        e.socket = Some(socket);
+        let device = |id: &str, can_play| socket::Device {
+            device_id: id.into(),
+            name: "Same name".into(),
+            can_play,
+        };
+        let owner = socket::Owner {
+            generation: 1,
+            device_id: Some("owner".into()),
+        };
+        let mut snap = socket::Snapshot {
+            session_id: "room".into(),
+            connection_id: "binding".into(),
+            ordered_track_play: false,
+            revision: 1,
+            owner: owner.clone(),
+            devices: vec![device("owner", true), device("other", true)],
+            player: State::default(),
+            observation: None,
+            server_time_ms: now_ms(),
+        };
+        let event = |kind| Event {
+            generation,
+            kind,
+            personal_stamp: None,
+        };
+        peer.set_opening_snapshot(&snap, false);
+        e.tick_with_event(Some(event(EventKind::Snapshot(snap.clone()))));
+        while peer.read().is_some() {}
+        let binding = e.player_view().device_binding;
+        assert!(!binding.is_empty());
+        let send = |e: &mut Engine, binding: &str, id: &str, operation| {
+            e.command(
+                Command::PickerDevice {
+                    binding: binding.into(),
+                    id: id.into(),
+                    operation,
+                }
+                .scoped(e.epoch),
+            );
+        };
+        let enqueue_roster = |peer: &socket::TestPeer, devices| {
+            peer.events
+                .try_send(event(EventKind::Ownership(socket::Ownership {
+                    owner: owner.clone(),
+                    devices,
+                })))
+                .unwrap();
+        };
+        e.online.detached = true;
+        e.online.detached_owner = true;
+
+        // The displayed target was eligible but the command's drain takes it offline.
+        enqueue_roster(&peer, vec![device("owner", true), device("other", false)]);
+        send(&mut e, &binding, "other", DeviceCommand::Select);
+        assert!(peer.read().is_none() && e.private_audio());
+        for roster in [vec![device("other", true)], vec![device("owner", false)]] {
+            enqueue_roster(&peer, roster);
+            send(
+                &mut e,
+                &binding,
+                "owner",
+                DeviceCommand::Rename("Changed".into()),
+            );
+            assert!(peer.read().is_none() && e.private_audio());
+        }
+
+        enqueue_roster(&peer, snap.devices.clone());
+        e.drain_online_events(None);
+        for _ in 0..EVENT_DRAIN_LIMIT {
+            peer.events
+                .try_send(event(EventKind::SampleClock(Default::default())))
+                .unwrap();
+        }
+        enqueue_roster(&peer, vec![device("owner", true)]);
+        send(&mut e, &binding, "other", DeviceCommand::Select);
+        assert!(peer.read().is_none() && e.private_audio());
+
+        // A new room/binding could contain exactly the same presentation IDs.
+        snap.session_id = "new-room".into();
+        snap.connection_id = "new-binding".into();
+        peer.set_opening_snapshot(&snap, false);
+        peer.events
+            .try_send(event(EventKind::Snapshot(snap)))
+            .unwrap();
+        send(&mut e, &binding, "other", DeviceCommand::Select);
+        assert!(peer.read().is_none() && e.private_audio());
+        let binding = e.player_view().device_binding;
+        send(
+            &mut e,
+            &binding,
+            "other",
+            DeviceCommand::Rename("Wrong owner".into()),
+        );
+        send(&mut e, &binding, "owner", DeviceCommand::Select);
+        assert!(peer.read().is_none() && e.private_audio());
+        send(
+            &mut e,
+            &binding,
+            "owner",
+            DeviceCommand::Rename("Changed".into()),
+        );
+        assert_eq!(peer.read().expect("admitted rename")["deviceId"], "owner");
+        assert!(e.private_audio(), "rename does not release playback");
+        send(&mut e, &binding, "other", DeviceCommand::Select);
+        assert_eq!(
+            peer.read().expect("admitted select")["action"]["deviceId"],
+            "other"
+        );
+        assert!(!e.private_audio());
     }
 
     #[tokio::test]

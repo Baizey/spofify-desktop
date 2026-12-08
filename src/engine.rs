@@ -57,6 +57,11 @@ pub enum AuthCommand {
     Shutdown,
 }
 
+pub enum DeviceCommand {
+    Select,
+    Rename(String),
+}
+
 pub enum Command {
     Scoped(u64, Box<Command>),
     Playback(Action),
@@ -77,6 +82,11 @@ pub enum Command {
         command: PersonalCommand,
     },
     Guarded(String, Action),
+    PickerDevice {
+        binding: String,
+        id: String,
+        operation: DeviceCommand,
+    },
     SeekLyric {
         room: String,
         snapshot: crate::presentation::LyricSnapshot,
@@ -1096,6 +1106,13 @@ impl Engine {
                     }
                 }
             }
+            Command::PickerDevice {
+                binding,
+                id,
+                operation,
+            } => {
+                self.picker_device_action(&binding, &id, operation);
+            }
             Command::SeekLyric {
                 room,
                 snapshot,
@@ -1160,26 +1177,12 @@ impl Engine {
             return;
         }
         let explicit_online = self.online_generation().is_some()
-            && matches!(
-                action,
-                Action::Play { .. }
-                    | Action::Enqueue { .. }
-                    | Action::SelectDevice(_)
-                    | Action::RenameDevice { .. }
-            );
-        if explicit_online
-            && self.private_audio()
-            && !matches!(action, Action::Enqueue { .. } | Action::RenameDevice { .. })
-        {
+            && matches!(action, Action::Play { .. } | Action::Enqueue { .. });
+        if explicit_online && self.private_audio() && !matches!(action, Action::Enqueue { .. }) {
             self.retire_private_audio();
         }
         if explicit_online || !self.local_transport() {
-            if !self.online.reconciling_claim()
-                || matches!(
-                    action,
-                    Action::SelectDevice(_) | Action::RenameDevice { .. }
-                )
-            {
+            if !self.online.reconciling_claim() {
                 self.online_action(action);
             }
             return;
@@ -2167,6 +2170,7 @@ struct PlayerView {
     context_name: String,
     queue: Vec<QueueEntryView>,
     devices: Vec<DeviceRow>,
+    device_binding: String,
 }
 impl PlayerView {
     fn publish(self, weak: slint::Weak<AppWindow>, shared: Arc<AtomicU64>, epoch: u64) {
@@ -2252,6 +2256,7 @@ impl PlayerView {
             ui.set_queue_order_token(self.queue_order_token.into());
             ui.set_queue_order_writable(self.queue_order_writable);
             ui.set_queue_order_awaiting_echo(self.queue_order_awaiting_echo);
+            ui.set_device_picker_binding(self.device_binding.into());
             let devices = ui.get_device_rows();
             if devices.row_count() != self.devices.len()
                 || self.devices.iter().enumerate().any(|(i, row)| {

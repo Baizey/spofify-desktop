@@ -21,14 +21,15 @@ slint::slint! {
         in property <bool> offline;
         in property <string> context: "synthetic-room";
         out property <bool> open: picker.open;
-        callback action(string, string, string);
+        in property <string> binding: "synthetic-binding";
+        callback action(string, string, string, string);
         width: root.fixture-width; height: root.fixture-height;
         background: Theme.bg;
         picker := OutputPicker {
             x: root.fixture-width - 100px; y: root.fixture-height - 58px;
             width: 36px; window-width: root.fixture-width;
-            devices: root.roster; offline: root.offline; context-key: root.context;
-            device-action(op, id, name) => { root.action(op, id, name); }
+            devices: root.roster; offline: root.offline; context-key: root.context; binding-key: root.binding;
+            device-action(op, id, name, binding) => { root.action(op, id, name, binding); }
         }
     }
 }
@@ -361,7 +362,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.global::<Theme>().set_density(density);
     let actions = Rc::new(RefCell::new(Vec::new()));
     let out = actions.clone();
-    ui.on_action(move |op, id, name| out.borrow_mut().push((op.into(), id.into(), name.into())));
+    ui.on_action(move |op, id, name, binding| {
+        assert_eq!(binding, "synthetic-binding");
+        out.borrow_mut().push((op.into(), id.into(), name.into()));
+    });
     let weak = ui.as_weak();
     let result = Rc::new(RefCell::new(None));
     let done = result.clone();

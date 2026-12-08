@@ -487,6 +487,20 @@ impl Socket {
         true
     }
 
+    /// Admit a picker write only while the actor's drained roster is current
+    /// with respect to published ingress. The write still checks link and mode.
+    pub(crate) fn device_after_ingress<T>(
+        &self,
+        generation: Generation,
+        send: impl FnOnce() -> Result<T, SocketError>,
+    ) -> Result<T, SocketError> {
+        let gate = self.order_gate.lock().expect("socket order admission gate");
+        if gate.incomplete == Some(generation) || !self.events.is_empty() {
+            return Err(SocketError::Busy);
+        }
+        send()
+    }
+
     pub(crate) fn personal_order(
         &self,
         generation: Generation,
