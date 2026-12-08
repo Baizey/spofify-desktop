@@ -9,6 +9,7 @@ pub(crate) use wire::{
     Observation, ObservationStatus, ObservationUpdate, Offer, Owner, Ownership, PlaybackContext,
     PlayerDelta, QueueEdit, QueueEditKind, ReattachBasis, Repeat, Report, ResultStatus, Selection,
     Settlement, SettlementStatus, Snapshot, State, StateUpdate, Track, TrackRef, catalog_id,
+    name as valid_device_name,
 };
 
 use std::{

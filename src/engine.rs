@@ -533,7 +533,7 @@ impl Engine {
             a.session.clone(),
             socket::DeviceIdentity {
                 device_id: self.device_id.clone(),
-                name: "Spofify Desktop".into(),
+                name: crate::output_identity::default_output_name(),
                 can_play: self.audio.is_some(),
             },
         )

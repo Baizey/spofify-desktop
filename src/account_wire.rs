@@ -12,7 +12,7 @@ pub(super) fn text(s: &str, limit: usize) -> bool {
     s.len() <= limit && !s.trim().is_empty() && !s.chars().any(char::is_control)
 }
 
-pub(super) fn name(s: &str) -> bool {
+pub(crate) fn name(s: &str) -> bool {
     text(s, 256)
         && (1..=64).contains(
             &s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
