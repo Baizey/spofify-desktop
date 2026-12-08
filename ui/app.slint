@@ -102,6 +102,7 @@ export component AppWindow inherits Window {
     in property <bool> remote-controls;
     in property <bool> can-seek;
     in property <string> output-name;
+    in property <string> output-glyph;
     in property <float> elapsed;
     in property <float> duration;
     callback sign-in();
@@ -1651,6 +1652,7 @@ export component AppWindow inherits Window {
             devices: root.device-rows;
             device-status: root.connection-unavailable ? "Offline" : root.reconnecting ? "Connecting…" : root.device-status;
             device-picker-context: root.page-kind + "|" + root.page-key + "|" + root.account-label;
+            output-glyph: root.output-glyph;
             device-picker-binding: root.device-picker-binding;
             device-action(op, id, name, binding) => { root.device-action(op, id, name, binding); }
             credits: root.now-credits;

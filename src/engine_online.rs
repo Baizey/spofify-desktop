@@ -27,9 +27,8 @@ const EVENT_DRAIN_LIMIT: usize = 16;
 
 fn device_kind_glyph(kind: socket::DeviceKind) -> &'static str {
     match kind {
-        socket::DeviceKind::Desktop => "desktop-output",
+        socket::DeviceKind::Desktop | socket::DeviceKind::Neutral => "desktop-output",
         socket::DeviceKind::Mobile => "mobile-output",
-        socket::DeviceKind::Neutral => "neutral-output",
     }
 }
 
@@ -41,9 +40,9 @@ fn picker_glyphs_follow_roster_kind_not_names_or_ids() {
         (r#""name":"Desktop","deviceKind":"mobile""#, "mobile-output"),
         (
             r#""name":"Phone","deviceKind":"television""#,
-            "neutral-output",
+            "desktop-output",
         ),
-        (r#""name":"Desktop""#, "neutral-output"),
+        (r#""name":"Desktop""#, "desktop-output"),
     ] {
         let device: socket::Device = serde_json::from_str(&format!(
             r#"{{"deviceId":"synthetic-opaque-id","canPlay":true,{fields}}}"#
@@ -1448,6 +1447,7 @@ impl Engine {
             .owner()
             .and_then(|o| o.device_id.as_deref());
         let active = self.online.reachable_output().filter(|_| live);
+        p.output_glyph = active.map_or("desktop-output", |d| device_kind_glyph(d.device_kind));
         p.output = if self.online.detached {
             "This desktop".into()
         } else {

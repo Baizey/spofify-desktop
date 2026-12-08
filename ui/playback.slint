@@ -194,6 +194,7 @@ export component PlayerBar inherits Rectangle {
     in property <string> track-id;
     in property <string> subtitle;
     in property <string> output;
+    in property <string> output-glyph;
     in property <[DeviceRow]> devices;
     in property <string> device-status;
     in property <string> device-picker-context;
@@ -403,7 +404,7 @@ export component PlayerBar inherits Rectangle {
         devices-trigger := OutputPicker {
             width: 36px; window-width: root.width;
             enabled: !root.locked;
-            devices: root.devices; output: root.output; status: root.device-status;
+            devices: root.devices; output: root.output; output-glyph: root.output-glyph; status: root.device-status;
             context-key: root.device-picker-context; binding-key: root.device-picker-binding; offline: root.offline;
             device-action(op, id, name, binding) => { root.device-action(op, id, name, binding); }
         }

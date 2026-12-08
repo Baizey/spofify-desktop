@@ -19,6 +19,7 @@ slint::slint! {
         in property <length> fixture-width: 900px;
         in property <length> fixture-height: 550px;
         in property <[DeviceRow]> roster;
+        in property <string> output-glyph;
         in property <bool> offline;
         in property <string> context: "synthetic-room";
         out property <bool> open: picker.open;
@@ -29,7 +30,8 @@ slint::slint! {
         picker := OutputPicker {
             x: root.fixture-width - 100px; y: root.fixture-height - 58px;
             width: 36px; window-width: root.fixture-width;
-            devices: root.roster; offline: root.offline; context-key: root.context; binding-key: root.binding;
+            devices: root.roster; output-glyph: root.output-glyph;
+            offline: root.offline; context-key: root.context; binding-key: root.binding;
             device-action(op, id, name, binding) => { root.action(op, id, name, binding); }
         }
     }
@@ -67,7 +69,7 @@ fn baseline() -> Vec<DeviceRow> {
         row(
             "controller",
             "Library controller",
-            "neutral-output",
+            "desktop-output",
             false,
             true,
             false,
@@ -76,6 +78,11 @@ fn baseline() -> Vec<DeviceRow> {
     ]
 }
 fn set(ui: &Fixture, rows: Vec<DeviceRow>) {
+    ui.set_output_glyph(
+        rows.iter()
+            .find(|row| row.selected && row.available && row.can_play)
+            .map_or_else(|| "desktop-output".into(), |row| row.glyph.clone()),
+    );
     ui.set_roster(ModelRc::new(VecModel::from(rows)));
 }
 fn pointer(ui: &Fixture, p: Point, pressed: Option<bool>) {
@@ -202,7 +209,7 @@ fn exercise(ui: &Fixture, actions: &RefCell<Vec<RowAction>>, output: PathBuf, de
     assert_eq!(
         glyph(&normal, last_y),
         glyph(&normal, last_y - two),
-        "empty kind uses the same neutral glyph as an explicit neutral row"
+        "unknown kind uses the same computer outline as an explicit computer glyph"
     );
     // Check the leading-independent selection marker; outline SVGs can have
     // different numbers of fully covered mint pixels at the same size.
@@ -379,7 +386,7 @@ fn exercise(ui: &Fixture, actions: &RefCell<Vec<RowAction>>, output: PathBuf, de
     ambiguous.push(row(
         "current",
         "Workstation",
-        "neutral-output",
+        "desktop-output",
         false,
         true,
         true,
@@ -399,7 +406,7 @@ fn exercise(ui: &Fixture, actions: &RefCell<Vec<RowAction>>, output: PathBuf, de
         row(
             &format!("extra-{n}"),
             &format!("Fixture device {n:02}"),
-            "neutral-output",
+            "desktop-output",
             false,
             true,
             true,
@@ -497,6 +504,51 @@ fn exercise(ui: &Fixture, actions: &RefCell<Vec<RowAction>>, output: PathBuf, de
     click(ui, trigger);
     click(ui, (left + 100., bottom - 160.)); // blank part of the fixed popup envelope
     assert!(!ui.get_open());
+    no_action(actions);
+
+    set(ui, baseline());
+    click(ui, trigger);
+    click(ui, (first.0, first.1 + one)); // Phone with the same label as the computer above.
+    receipt(actions, ("select".into(), "second".into(), "".into()));
+    assert!(!ui.get_open());
+    let mut phone = baseline();
+    phone[0].selected = false;
+    phone[2].selected = true; // authoritative selection response
+    set(ui, phone.clone());
+    click(ui, trigger);
+    pointer(ui, (left - 10., bottom), None);
+    let selected_phone = save("16-selected-phone");
+    let trigger_glyph = |frame: &image::RgbaImage| {
+        image::imageops::crop_imm(frame, trigger.0 as u32 - 10, trigger.1 as u32 - 10, 20, 20)
+            .to_image()
+    };
+    let computer = trigger_glyph(&normal);
+    assert_ne!(trigger_glyph(&selected_phone), computer);
+    let mut unknown = phone.clone();
+    unknown[2].glyph = "".into();
+    unknown[2].name = "Phone".into(); // The label is not a trusted kind.
+    set(ui, unknown);
+    assert_eq!(trigger_glyph(&save("17-unknown-kind")), computer);
+    set(ui, phone.clone());
+    ui.set_offline(true);
+    assert_eq!(trigger_glyph(&save("18-phone-offline")), computer);
+    ui.set_offline(false);
+    phone[2].available = false;
+    set(ui, phone);
+    let no_reachable_output = save("19-phone-disconnected");
+    assert_eq!(trigger_glyph(&no_reachable_output), computer);
+    assert_eq!(
+        band(
+            top(&no_reachable_output),
+            bottom - top(&no_reachable_output),
+            left + 9.,
+            302.,
+            &no_reachable_output,
+            MINT
+        ),
+        0
+    );
+    key(ui, Key::Escape);
     no_action(actions);
 }
 

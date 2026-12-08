@@ -18,7 +18,7 @@ component OutputDeviceVisuals inherits Rectangle {
     accessible-role: none;
 
     Glyph {
-        name: root.device.glyph == "" ? "neutral-output" : root.device.glyph;
+        name: root.device.glyph == "mobile-output" ? "mobile-output" : "desktop-output";
         ink: root.icon-ink;
         x: 8px; y: (parent.height - self.height) / 2;
         width: 18px; height: self.width;
@@ -79,6 +79,7 @@ component PickerAction inherits Action {
 export component OutputPicker inherits Action {
     in property <[DeviceRow]> devices;
     in property <string> output;
+    in property <string> output-glyph;
     in property <string> status;
     in property <string> context-key;
     in property <string> binding-key;
@@ -92,7 +93,7 @@ export component OutputPicker inherits Action {
     property <bool> activation-live: self.open && self.enabled && !self.offline
         && self.opened-binding != "" && self.binding-key == self.opened-binding && self.context-key == self.opened-context;
 
-    icon: "neutral-output";
+    icon: !root.offline && root.output-glyph == "mobile-output" ? "mobile-output" : "desktop-output";
     quiet: true;
     pointer-focus-visible: false;
     accessible-label: "Playback devices";

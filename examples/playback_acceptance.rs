@@ -42,7 +42,7 @@ fn picker_fixture(ui: &AppWindow) -> Option<(Rc<File>, Timer)> {
         row(
             "remote-12",
             "Travel speaker",
-            "neutral-output",
+            "desktop-output",
             false,
             false,
             true,
@@ -50,7 +50,7 @@ fn picker_fixture(ui: &AppWindow) -> Option<(Rc<File>, Timer)> {
         row(
             "viewer-6",
             "Library browser",
-            "neutral-output",
+            "desktop-output",
             false,
             true,
             false,
@@ -60,7 +60,7 @@ fn picker_fixture(ui: &AppWindow) -> Option<(Rc<File>, Timer)> {
         row(
             &format!("extra-{i}"),
             &format!("Room output {i:02}"),
-            "neutral-output",
+            "desktop-output",
             false,
             true,
             true,
@@ -180,6 +180,11 @@ fn picker_fixture(ui: &AppWindow) -> Option<(Rc<File>, Timer)> {
 fn load_roster(ui: &AppWindow, rows: &[DeviceRow]) {
     let output = rows.iter().find(|row| row.selected);
     ui.set_output_name(output.map_or_else(|| "No output selected".into(), |row| row.name.clone()));
+    ui.set_output_glyph(
+        output
+            .filter(|row| row.available && row.can_play)
+            .map_or_else(|| "desktop-output".into(), |row| row.glyph.clone()),
+    );
     // Match the engine's snapshot replacement without claiming a real output.
     ui.set_device_rows(ModelRc::new(VecModel::from(rows.to_vec())));
 }

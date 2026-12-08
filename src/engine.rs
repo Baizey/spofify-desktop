@@ -2161,6 +2161,7 @@ struct PlayerView {
     elapsed: f64,
     duration: f64,
     output: String,
+    output_glyph: &'static str,
     title: String,
     detail: String,
     track: String,
@@ -2216,6 +2217,7 @@ impl PlayerView {
             ui.set_now_context_id(self.context_id.into());
             ui.set_now_context_name(self.context_name.into());
             ui.set_output_name(self.output.into());
+            ui.set_output_glyph(self.output_glyph.into());
             ui.set_playing(self.playing);
             ui.set_wants_pause(self.wants_pause);
             ui.set_can_control(self.control);
