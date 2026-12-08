@@ -1,5 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { ArtistCredit, WrappingCredits } from "credits.slint";
+import { IntegratedLoudnessLabel } from "track-loudness.slint";
 import { Action, AlbumLink, Caption, Cover, Divider, Eyebrow, Theme } from "theme.slint";
 
 export struct TimedLyricLine { start-ms: int, text: string, sung: bool }
@@ -438,6 +439,7 @@ export component NowPlaying inherits Rectangle {
     in property <string> context-kind;
     in property <string> context-id;
     in property <string> context-name;
+    in property <string> loudness-label;
     in property <image> artwork;
     in property <string> lyrics-text;
     in property <[TimedLyricLine]> lyrics-lines;
@@ -559,6 +561,10 @@ export component NowPlaying inherits Rectangle {
                         click-scope: root.track-id;
                         focused(y, h) => { root.reveal(stage.y + deck.y + identity.y + artist-line.y + y, h); }
                         activated(op, value) => { root.page-action(op, value); }
+                    }
+                    if root.loudness-label != "": IntegratedLoudnessLabel {
+                        text: root.loudness-label;
+                        horizontal-alignment: root.inline ? left : center;
                     }
                     if root.show-album || root.show-context: source-line := HorizontalLayout {
                         height: 34px; spacing: 8px; alignment: root.inline ? start : center;

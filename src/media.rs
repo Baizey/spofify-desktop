@@ -376,13 +376,14 @@ pub enum WaveformState {
     Cancelled,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Waveform {
     pub track_id: String,
     pub state: WaveformState,
     pub source_generation: String,
     pub product_version: Option<String>,
     pub envelope: Option<Envelope>,
+    pub integrated_loudness_lufs: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -405,19 +406,34 @@ impl Envelope {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WaveformWire {
     version: u8,
     track_id: String,
     state: WaveformState,
     source_generation: String,
     algorithm_version: String,
+    #[serde(default, deserialize_with = "present")]
     product_version: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     frames: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
     sample_rate: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
     channels: Option<u8>,
+    #[serde(default, deserialize_with = "present")]
     duration_seconds: Option<f64>,
+    #[serde(default, deserialize_with = "present")]
     bins: Option<Vec<u8>>,
+    #[serde(default, deserialize_with = "present")]
+    integrated_loudness_lufs: Option<f64>,
+}
+
+// A v1 optional field is omitted, never explicitly null.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 fn parse_waveform(body: &[u8], id: &str) -> Result<Waveform, ApiError> {
@@ -434,6 +450,11 @@ fn parse_waveform(body: &[u8], id: &str) -> Result<Waveform, ApiError> {
             .as_deref()
             .is_some_and(|value| !identity(value))
     {
+        return Err(INVALID);
+    }
+    if wire.integrated_loudness_lufs.is_some_and(|value| {
+        wire.state != WaveformState::Ready || !value.is_finite() || value < -70.0
+    }) {
         return Err(INVALID);
     }
     let envelope = match (
@@ -481,6 +502,7 @@ fn parse_waveform(body: &[u8], id: &str) -> Result<Waveform, ApiError> {
         source_generation: wire.source_generation,
         product_version: wire.product_version,
         envelope,
+        integrated_loudness_lufs: wire.integrated_loudness_lufs,
     })
 }
 
@@ -663,6 +685,52 @@ mod tests {
         assert!(parse(&data).is_err());
         let missing = json!({"version":1,"trackId":"track","state":"missing","sourceGeneration":"","algorithmVersion":ALGORITHM});
         assert!(parse(&missing).unwrap().envelope.is_none());
+    }
+
+    #[test]
+    fn waveform_loudness_is_optional_finite_and_ready_only() {
+        let prefix = format!(
+            r#"{{"version":1,"trackId":"track","state":"ready","sourceGeneration":"source","algorithmVersion":"{ALGORITHM}","productVersion":"product","frames":3,"sampleRate":48000,"channels":2,"durationSeconds":0.0000625,"bins":[10,20,30]"#
+        );
+        let parse =
+            |fields: &str| parse_waveform(format!("{prefix}{fields}}}").as_bytes(), "track");
+        let legacy = parse("").unwrap();
+        assert_eq!(legacy.integrated_loudness_lufs, None);
+        for (raw, expected) in [("-12.4", -12.4), ("0", 0.0), ("-70", -70.0)] {
+            let measured = parse(&format!(r#", "integratedLoudnessLufs":{raw}"#)).unwrap();
+            assert_eq!(measured.integrated_loudness_lufs, Some(expected));
+            assert_eq!(measured.envelope, legacy.envelope);
+        }
+        for invalid in [
+            "null",
+            r#""-12.4""#,
+            "true",
+            "[0]",
+            "1e999",
+            "NaN",
+            "-70.1",
+            r#"0,"integratedLoudnessLufs":-12.4"#,
+        ] {
+            assert!(
+                parse(&format!(r#", "integratedLoudnessLufs":{invalid}"#)).is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(parse(r#", "integratedLoudnessLUFS":-12.4"#).is_err());
+        assert!(parse_waveform(format!(r#"{{"version":1,"trackId":"track","state":"missing","sourceGeneration":"","algorithmVersion":"{ALGORITHM}","integratedLoudnessLufs":-12.4}}"#).as_bytes(), "track").is_err());
+    }
+
+    #[test]
+    #[ignore = "requires exact pre/post Go response fixtures"]
+    fn exact_go_waveform_wire_pair() {
+        let dir = std::path::PathBuf::from(std::env::var_os("SPOFIFY_WAVEFORM_WIRE_DIR").unwrap());
+        let read =
+            |file: &str| parse_waveform(&std::fs::read(dir.join(file)).unwrap(), "tone").unwrap();
+        let pre = read("pre.json");
+        let post = read("post.json");
+        assert_eq!(pre.envelope, post.envelope);
+        assert_eq!(pre.integrated_loudness_lufs, None);
+        assert!((post.integrated_loudness_lufs.unwrap() + 21.1).abs() <= 0.2);
     }
 
     #[test]
