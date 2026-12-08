@@ -1414,6 +1414,7 @@ impl Engine {
 
     fn local_change(&mut self, change: Change) {
         if change != Change::Invalid {
+            self.invalidate_picker_transfer();
             self.local_revision = self.local_revision.wrapping_add(1);
         }
         match change {
@@ -1788,6 +1789,7 @@ impl Engine {
             .map_or(Link::Closed, |s| *s.link.borrow())
     }
     fn cancel_work(&mut self) {
+        self.invalidate_picker_transfer();
         self.operation = self.operation.wrapping_add(1);
         if let Some(task) = self.media.take() {
             task.abort();

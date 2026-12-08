@@ -15,7 +15,10 @@ use crate::{
     socket::{self, Claim, Event, EventKind, Generation, Link, State},
 };
 use std::{
-    sync::atomic::Ordering,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -89,6 +92,15 @@ struct PickerTransfer {
     issued_revision: u64,
     settled_revision: Option<u64>,
     visit: PrivateVisit,
+    accepted_offer: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for PickerTransfer {
+    fn drop(&mut self) {
+        if let Some(permit) = &self.accepted_offer {
+            permit.store(false, Ordering::Release);
+        }
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -338,6 +350,7 @@ impl Engine {
             };
             self.apply_event(event);
         }
+        self.finish_picker_transfer();
         self.restore_paused_shared_transport();
     }
 
@@ -347,6 +360,7 @@ impl Engine {
         // confirmed room changes neither the queue nor its paused cursor. The
         // next Play is a new intent; nothing from the detached queue is sent.
         if self.online.detached_owner
+            && self.online.picker_transfer.is_none()
             && self.local_store.is_none()
             && let Some(generation) = self.online_generation()
             && let (Some(shared), Some(audio)) = (self.online.projection.confirmed(), &self.audio)
@@ -528,7 +542,6 @@ impl Engine {
                 }
                 self.update_bulk_device();
                 if private {
-                    self.finish_picker_transfer();
                     if fresh {
                         self.publish_access();
                     }
@@ -610,12 +623,12 @@ impl Engine {
             EventKind::Offer(offer) => {
                 // Acceptance means we can assume the role, not that audio can
                 // start. Native initialization opens devices only after commit.
-                if self.network_allowed()
-                    && !self.private_audio()
-                    && self.audio.is_some()
-                    && let Some(socket) = &self.socket
-                {
-                    let _ = socket.accept(generation, offer);
+                if self.network_allowed() && self.audio.is_some() {
+                    if self.private_audio() {
+                        self.accept_private_picker_offer(generation, offer);
+                    } else if let Some(socket) = &self.socket {
+                        let _ = socket.accept(generation, offer);
+                    }
                 }
             }
             EventKind::Result(result) => {
@@ -689,7 +702,6 @@ impl Engine {
                 }
             }
         }
-        self.finish_picker_transfer();
         if let (Some(stamp), Some(socket)) = (stamp, &self.socket) {
             socket.mark_personal_applied(stamp);
         }
@@ -959,13 +971,61 @@ impl Engine {
         })
     }
 
+    pub(super) fn invalidate_picker_transfer(&mut self) {
+        self.online.picker_transfer = None;
+    }
+
+    fn accept_private_picker_offer(&mut self, generation: Generation, offer: socket::Offer) {
+        let (Some(pending), Some(owner), Some(socket)) = (
+            self.online.picker_transfer.as_ref(),
+            self.online.projection.owner(),
+            self.socket.as_ref(),
+        ) else {
+            return;
+        };
+        // The server identifies the offer by the originating Select command ID.
+        // Other controllers cannot replace a private visit through this exception.
+        if pending.id != offer.id
+            || pending.target != self.device_id
+            || pending.transport != generation
+            || self.online_generation() != Some(generation)
+            || self.online.projection.session_id() != Some(&pending.session_id)
+            || pending.owner_generation != offer.generation
+            || owner.generation != offer.generation
+            || self.private_picker_visit().as_ref() != Some(&pending.visit)
+            || pending.accepted_offer.is_some()
+            || pending.settled_revision.is_some()
+        {
+            return;
+        }
+        let permit = Arc::new(AtomicBool::new(true));
+        if socket
+            .picker_accept(
+                generation,
+                offer,
+                &pending.session_id,
+                owner.clone(),
+                &pending.target,
+                permit.clone(),
+            )
+            .is_ok()
+            && let Some(pending) = self.online.picker_transfer.as_mut()
+        {
+            pending.accepted_offer = Some(permit);
+        }
+    }
+
     fn finish_picker_transfer(&mut self) {
         let Some(pending) = self.online.picker_transfer.as_ref() else {
             return;
         };
         let owner = self.online.projection.owner();
-        let target_owns =
-            owner.and_then(|o| o.device_id.as_deref()) == Some(pending.target.as_str());
+        let target_owns = owner.is_some_and(|o| {
+            // A Select handoff increments the owner generation once. Seeing
+            // the same target again after a later handoff isn't this transfer.
+            o.generation == pending.owner_generation + 1
+                && o.device_id.as_deref() == Some(pending.target.as_str())
+        });
         if self.online_generation() != Some(pending.transport)
             || self.online.projection.session_id() != Some(&pending.session_id)
             || self.private_picker_visit().as_ref() != Some(&pending.visit)
@@ -975,13 +1035,19 @@ impl Engine {
             return;
         }
         if target_owns
-            && owner.is_some_and(|o| o.generation > pending.owner_generation)
             && self.online.reachable_output().is_some()
             && pending
                 .settled_revision
                 .is_some_and(|revision| self.online.projection.revision() >= revision)
+            && let Some(socket) = &self.socket
+            && socket.when_ingress_caught_up(pending.transport, || {
+                // Commit routing under the ingress gate like paused rejoin.
+                // A later decoded event cannot interleave with this actor's stop.
+                self.online.picker_transfer = None;
+                self.online.detached = false;
+                self.online.detached_owner = false;
+            })
         {
-            self.online.picker_transfer = None;
             self.retire_private_audio();
             self.drive_native(NativeEvent::Snapshot);
         }
@@ -1035,6 +1101,7 @@ impl Engine {
                     issued_revision: basis.revision,
                     settled_revision: None,
                     visit,
+                    accepted_offer: None,
                 });
                 match socket.device_after_ingress(generation, || {
                     socket.picker_select(generation, basis.clone(), owner.clone(), id)
@@ -1231,6 +1298,11 @@ impl Engine {
                 self.online.native.act_detached(action, state, cx, audio)
             }
         };
+        if let Some(pending) = &self.online.picker_transfer
+            && self.private_picker_visit().as_ref() != Some(&pending.visit)
+        {
+            self.invalidate_picker_transfer();
+        }
         self.submit_native(work);
     }
     pub(super) fn submit_native(&mut self, work: Vec<native::Work>) {
@@ -1706,6 +1778,8 @@ mod tests {
             Failed,
             Dropped,
             LaterPrivatePlay,
+            QueuedNewOwner,
+            NewOwnerPastDrainLimit,
         }
         for case in [
             Case::ResultFirst,
@@ -1713,6 +1787,8 @@ mod tests {
             Case::Failed,
             Case::Dropped,
             Case::LaterPrivatePlay,
+            Case::QueuedNewOwner,
+            Case::NewOwnerPastDrainLimit,
         ] {
             let mut e = crate::engine::tests::engine();
             let api = Arc::new(connection("http://127.0.0.1:19433").unwrap());
@@ -1723,7 +1799,8 @@ mod tests {
             });
             e.publish_access();
             let generation = 11;
-            let (socket, mut peer) = socket::Socket::test_peer(session, generation);
+            let (socket, mut peer) =
+                socket::Socket::test_peer_with_capacity(session, generation, EVENT_DRAIN_LIMIT + 2);
             e.socket = Some(socket);
             let mut snapshot = socket::Snapshot {
                 session_id: "room".into(),
@@ -1771,8 +1848,11 @@ mod tests {
                     revision: 2,
                 }))
             };
-            e.apply_event(result("other-command:1", socket::ResultStatus::Applied));
-            e.apply_event(result(&id, socket::ResultStatus::Accepted));
+            e.drain_online_events(Some(result(
+                "other-command:1",
+                socket::ResultStatus::Applied,
+            )));
+            e.drain_online_events(Some(result(&id, socket::ResultStatus::Accepted)));
             assert!(e.private_audio());
             snapshot.owner = socket::Owner {
                 generation: 2,
@@ -1781,13 +1861,13 @@ mod tests {
             snapshot.revision = 2;
             match case {
                 Case::ResultFirst => {
-                    e.apply_event(result(&id, socket::ResultStatus::Applied));
+                    e.drain_online_events(Some(result(&id, socket::ResultStatus::Applied)));
                     assert!(e.private_audio(), "result alone does not confirm the owner");
-                    e.apply_event(event(EventKind::Snapshot(snapshot)));
+                    e.drain_online_events(Some(event(EventKind::Snapshot(snapshot))));
                     assert!(!e.private_audio());
                 }
                 Case::SnapshotFirst | Case::LaterPrivatePlay => {
-                    e.apply_event(event(EventKind::Snapshot(snapshot)));
+                    e.drain_online_events(Some(event(EventKind::Snapshot(snapshot))));
                     assert!(
                         e.private_audio(),
                         "owner change alone does not settle the command"
@@ -1795,24 +1875,159 @@ mod tests {
                     if case == Case::LaterPrivatePlay {
                         e.detached_action(Action::Resume);
                     }
-                    e.apply_event(result(&id, socket::ResultStatus::Applied));
+                    e.drain_online_events(Some(result(&id, socket::ResultStatus::Applied)));
                     assert_eq!(e.private_audio(), case == Case::LaterPrivatePlay);
                 }
                 Case::Failed | Case::Dropped => {
-                    e.apply_event(if case == Case::Failed {
+                    e.drain_online_events(Some(if case == Case::Failed {
                         result(&id, socket::ResultStatus::Unavailable)
                     } else {
                         event(EventKind::PickerWriteDropped(Some(id)))
-                    });
-                    e.apply_event(event(EventKind::Snapshot(snapshot)));
+                    }));
+                    e.drain_online_events(Some(event(EventKind::Snapshot(snapshot))));
                     assert!(
                         e.private_audio(),
                         "{case:?} must not retire private playback"
                     );
                     assert!(e.online.picker_transfer.is_none());
                 }
+                Case::QueuedNewOwner | Case::NewOwnerPastDrainLimit => {
+                    peer.events
+                        .try_send(event(EventKind::Snapshot(snapshot.clone())))
+                        .unwrap();
+                    peer.events
+                        .try_send(result(&id, socket::ResultStatus::Applied))
+                        .unwrap();
+                    if case == Case::NewOwnerPastDrainLimit {
+                        for _ in 2..EVENT_DRAIN_LIMIT {
+                            peer.events
+                                .try_send(event(EventKind::SampleClock(Default::default())))
+                                .unwrap();
+                        }
+                    }
+                    snapshot.owner.generation = 3;
+                    snapshot.owner.device_id = Some("new-owner".into());
+                    peer.events
+                        .try_send(event(EventKind::Snapshot(snapshot)))
+                        .unwrap();
+                    e.drain_online_events(None);
+                    assert!(
+                        e.private_audio(),
+                        "newer queued ownership must precede retirement"
+                    );
+                    if case == Case::NewOwnerPastDrainLimit {
+                        assert!(
+                            e.online.is_owner("target"),
+                            "first bounded drain left newer ownership queued"
+                        );
+                        e.drain_online_events(None);
+                    }
+                    assert!(e.online.is_owner("new-owner") && e.private_audio());
+                    assert!(e.online.picker_transfer.is_none());
+                }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn picker_self_offer_completes_the_select_accept_snapshot_result_order() {
+        let mut e = crate::engine::tests::engine();
+        let api = Arc::new(connection("http://127.0.0.1:19433").unwrap());
+        let session = api.test_session();
+        e.audio = Some(Audio::new_account_scoped(
+            session.clone(),
+            e.shared_epoch.clone(),
+            e.epoch,
+            e.master_gain.clone(),
+        ));
+        e.account = Some(Account {
+            api,
+            session: session.clone(),
+        });
+        e.publish_access();
+        let generation = 11;
+        let (socket, mut peer) = socket::Socket::test_peer(session, generation);
+        e.socket = Some(socket);
+        let target = e.device_id.clone();
+        let mut snapshot = socket::Snapshot {
+            session_id: "room".into(),
+            connection_id: "binding".into(),
+            ordered_track_play: false,
+            revision: 12,
+            owner: socket::Owner {
+                generation: 1,
+                device_id: Some("owner".into()),
+            },
+            devices: vec![socket::Device {
+                device_id: target.clone(),
+                name: "Fixture".into(),
+                can_play: true,
+                device_kind: socket::DeviceKind::Desktop,
+            }],
+            player: State::default(),
+            observation: None,
+            server_time_ms: now_ms(),
+        };
+        let event = |kind| Event {
+            generation,
+            kind,
+            personal_stamp: None,
+        };
+        peer.set_opening_snapshot(&snapshot, false);
+        e.tick_with_event(Some(event(EventKind::Snapshot(snapshot.clone()))));
+        while peer.read().is_some() {}
+        e.online.detached = true;
+        e.online.detached_owner = true;
+        let binding = e.device_binding(generation).unwrap();
+        let offer = |command: &str, owner_generation| {
+            event(EventKind::Offer(socket::Offer {
+                id: command.into(),
+                generation: owner_generation,
+            }))
+        };
+
+        e.picker_device_action(&binding, &target, DeviceCommand::Select);
+        let cancelled = peer.read().expect("queued Select")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        e.detached_action(Action::Resume);
+        e.drain_online_events(Some(offer(&cancelled, 1)));
+        assert!(peer.read().is_none() && e.private_audio());
+
+        e.picker_device_action(&binding, &target, DeviceCommand::Select);
+        let select = peer.read().expect("queued Select");
+        let id = select["id"].as_str().unwrap();
+        assert_eq!(select["action"]["deviceId"], target);
+        let result = |status| {
+            event(EventKind::Result(socket::CommandResult {
+                id: id.into(),
+                status,
+                revision: 12,
+            }))
+        };
+        // Mirror v3Admit then v3Receive(accept): accepted result, matching
+        // offer, accept, owner snapshot (ordinary handoff keeps the revision), applied result.
+        e.drain_online_events(Some(result(socket::ResultStatus::Accepted)));
+        e.drain_online_events(Some(offer("different-controller:1", 1)));
+        e.drain_online_events(Some(offer(id, 2)));
+        assert!(peer.read().is_none() && e.private_audio());
+        e.drain_online_events(Some(offer(id, 1)));
+        assert_eq!(
+            peer.read(),
+            Some(serde_json::json!({"type":"accept","id":id,"generation":1}))
+        );
+        e.drain_online_events(Some(offer(id, 1)));
+        assert!(peer.read().is_none() && e.private_audio());
+        snapshot.owner = socket::Owner {
+            generation: 2,
+            device_id: Some(target.clone()),
+        };
+        peer.set_opening_snapshot(&snapshot, true);
+        e.drain_online_events(Some(event(EventKind::Snapshot(snapshot))));
+        assert!(e.online.is_owner(&target) && e.private_audio());
+        e.drain_online_events(Some(result(socket::ResultStatus::Applied)));
+        assert!(e.online.is_owner(&target) && !e.private_audio());
     }
 
     #[tokio::test]

@@ -19,7 +19,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -341,7 +341,7 @@ impl Socket {
         let scoped = if let Some(scope) = picker {
             Some(ScopedWrite::Picker {
                 scope,
-                select_id: Some(command.id.clone()),
+                write: PickerWrite::Select(command.id.clone()),
             })
         } else if !b.ordered_track_play {
             command.action.omit_ordered_track_ids();
@@ -459,6 +459,37 @@ impl Socket {
         )
     }
 
+    pub(crate) fn picker_accept(
+        &self,
+        generation: Generation,
+        offer: Offer,
+        session_id: &str,
+        owner: Owner,
+        target: &str,
+        visit_live: Arc<AtomicBool>,
+    ) -> Result<(), SocketError> {
+        if !offer.valid() || offer.generation != owner.generation {
+            return Err(SocketError::Invalid);
+        }
+        self.submit_fenced(
+            generation,
+            &Outgoing::<()>::Accept {
+                id: &offer.id,
+                generation: offer.generation,
+            },
+            None,
+            None,
+            Some(ScopedWrite::Picker {
+                scope: PickerScope {
+                    session_id: session_id.into(),
+                    owner,
+                    target: target.into(),
+                },
+                write: PickerWrite::Accept(visit_live),
+            }),
+        )
+    }
+
     pub(crate) fn picker_rename(
         &self,
         generation: Generation,
@@ -481,7 +512,7 @@ impl Socket {
                     owner,
                     target: device_id.into(),
                 },
-                select_id: None,
+                write: PickerWrite::Rename,
             }),
         )
     }
@@ -764,8 +795,14 @@ enum ScopedWrite {
     },
     Picker {
         scope: PickerScope,
-        select_id: Option<String>,
+        write: PickerWrite,
     },
+}
+
+enum PickerWrite {
+    Select(String),
+    Rename,
+    Accept(Arc<AtomicBool>),
 }
 
 struct PickerScope {
@@ -777,6 +814,7 @@ struct PickerScope {
 struct WireOutputs {
     session_id: String,
     owner: Owner,
+    revision: u64,
     playable: Vec<String>,
 }
 
@@ -784,16 +822,35 @@ impl WireOutputs {
     fn snapshot(snapshot: &Snapshot) -> Self {
         let mut outputs = Self {
             session_id: snapshot.session_id.clone(),
-            owner: Owner::default(),
+            owner: snapshot.owner.clone(),
+            revision: snapshot.revision,
             playable: Vec::new(),
         };
         outputs.observe(&snapshot.owner, &snapshot.devices);
         outputs
     }
 
-    fn observe(&mut self, owner: &Owner, devices: &[Device]) {
-        if owner.generation < self.owner.generation {
-            return;
+    fn observe_snapshot(&mut self, snapshot: &Snapshot) {
+        if self.session_id != snapshot.session_id {
+            *self = Self::snapshot(snapshot);
+        } else if snapshot.revision >= self.revision
+            && self.observe(&snapshot.owner, &snapshot.devices)
+        {
+            self.revision = snapshot.revision;
+        }
+    }
+
+    fn observe_state(&mut self, state: &StateUpdate) {
+        if state.generation == self.owner.generation {
+            self.revision = self.revision.max(state.revision);
+        }
+    }
+
+    fn observe(&mut self, owner: &Owner, devices: &[Device]) -> bool {
+        if owner.generation < self.owner.generation
+            || (owner.generation == self.owner.generation && *owner != self.owner)
+        {
+            return false;
         }
         self.owner.clone_from(owner);
         self.playable.clear();
@@ -803,13 +860,19 @@ impl WireOutputs {
                 .filter(|d| d.can_play)
                 .map(|d| d.device_id.clone()),
         );
+        true
     }
 
-    fn permits(&self, scope: &PickerScope, select: bool) -> bool {
+    fn permits(&self, scope: &PickerScope, write: &PickerWrite) -> bool {
+        let is_owner = self.owner.device_id.as_deref() == Some(scope.target.as_str());
         self.session_id == scope.session_id
             && self.owner == scope.owner
             && self.playable.contains(&scope.target)
-            && (self.owner.device_id.as_deref() != Some(scope.target.as_str())) == select
+            && match write {
+                PickerWrite::Select(_) => !is_owner,
+                PickerWrite::Rename => is_owner,
+                PickerWrite::Accept(visit_live) => !is_owner && visit_live.load(Ordering::Acquire),
+            }
     }
 }
 
@@ -1689,11 +1752,7 @@ impl Connection {
                     return Err(End::Protocol);
                 }
                 self.owner_generation = owner_generation(&s.owner, device);
-                if self.wire_outputs.session_id != s.session_id {
-                    self.wire_outputs = WireOutputs::snapshot(&s);
-                } else {
-                    self.wire_outputs.observe(&s.owner, &s.devices);
-                }
+                self.wire_outputs.observe_snapshot(&s);
                 self.ordered_track_play = s.ordered_track_play;
                 EventKind::Snapshot(s)
             }
@@ -1702,7 +1761,10 @@ impl Connection {
                 self.wire_outputs.observe(&o.owner, &o.devices);
                 EventKind::Ownership(o)
             }
-            Incoming::State(s) => EventKind::State(s),
+            Incoming::State(s) => {
+                self.wire_outputs.observe_state(&s);
+                EventKind::State(s)
+            }
             Incoming::Execute(e) => EventKind::Execute(e),
             Incoming::Observation(o) => EventKind::Observation(o),
             Incoming::Offer(o) => EventKind::Offer(o),
@@ -1797,16 +1859,24 @@ impl Connection {
                                     // A snapshot can remove support while the write waits in the FIFO.
                                     if !self.ordered_track_play { frame.raw = legacy; }
                                 }
-                                ScopedWrite::Picker { scope, select_id } => {
+                                ScopedWrite::Picker { scope, write } => {
                                     // This actor owns both wire observation and start_send.
-                                    // Check after write readiness, with the normal mode fence.
-                                    let sent = send_bulk(ws, frame.raw, session, mode_stamp, |start| {
-                                        frame.at.elapsed() <= MAX_QUEUE_AGE
-                                            && self.wire_outputs.permits(&scope, select_id.is_some())
-                                            && start()
+                                    let valid = || frame.at.elapsed() <= MAX_QUEUE_AGE
+                                        && self.wire_outputs.permits(&scope, &write);
+                                    let sent = valid() && send_bulk(ws, frame.raw, session, mode_stamp, |start| {
+                                        valid() && start()
                                     }).await?;
                                     if !sent {
-                                        signals.event(self.generation, EventKind::PickerWriteDropped(select_id), device, false)?;
+                                        let dropped = match write {
+                                            PickerWrite::Select(id) => Some(EventKind::PickerWriteDropped(Some(id))),
+                                            PickerWrite::Rename => Some(EventKind::PickerWriteDropped(None)),
+                                            // The Select was already transmitted. Its real terminal
+                                            // receipt (including offer expiry) still applies.
+                                            PickerWrite::Accept(_) => None,
+                                        };
+                                        if let Some(dropped) = dropped {
+                                            signals.event(self.generation, dropped, device, false)?;
+                                        }
                                     }
                                     continue;
                                 }

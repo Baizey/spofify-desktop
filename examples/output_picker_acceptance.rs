@@ -1,7 +1,8 @@
 //! Synthetic native fixture. Build with `SLINT_STYLE=fluent-dark cargo build
 //! --example output_picker_acceptance` to match the app's build style. Run with
 //! `SLINT_BACKEND=winit-software` on an isolated display; pass a new screenshot
-//! directory and optionally `compact` or `large` (150% text at 480×440).
+//! directory and optionally `review` (960×1080), `compact`, or `large`
+//! (150% text at 480×440). Fit the requested viewport inside the test display.
 //! No application runtime, account, audio, or socket is started.
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model, ModelRc, SharedString, Timer, VecModel};
@@ -507,9 +508,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir(&output)?;
     let (width, height, density) = match mode.as_deref().and_then(|m| m.to_str()) {
         None => (900., 550., 1.),
+        Some("review") => (960., 1080., 1.),
         Some("compact") => (480., 440., 1.),
         Some("large") => (480., 440., 1.5),
-        _ => panic!("expected compact or large"),
+        _ => panic!("expected review, compact or large"),
     };
     let ui = Fixture::new()?;
     ui.set_fixture_width(width);
