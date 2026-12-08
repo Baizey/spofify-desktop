@@ -521,6 +521,10 @@ async fn framed_v3_command_owner_execute_and_explicit_report_writes() {
         );
         let mut demoted = snapshot(NEW, Some("other"));
         demoted["owner"]["generation"] = 13.into();
+        demoted["devices"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"deviceId":"other","name":"Other","canPlay":true}));
         send_json(&mut server, demoted).await;
         assert!(matches!(
             socket.events.recv().await.unwrap().kind,
@@ -547,13 +551,313 @@ async fn framed_v3_command_owner_execute_and_explicit_report_writes() {
             read_json(&mut server).await,
             json!({"type":"accept","id":"source:4","generation":13})
         );
-        socket.rename(generation, DEVICE, "Renamed").unwrap();
+        socket
+            .picker_rename(
+                generation,
+                ROOM,
+                Owner {
+                    generation: 13,
+                    device_id: Some("other".into()),
+                },
+                "other",
+                "Renamed",
+            )
+            .unwrap();
         assert_eq!(
             read_json(&mut server).await,
-            json!({"type":"rename","deviceId":DEVICE,"name":"Renamed"})
+            json!({"type":"rename","deviceId":"other","name":"Renamed"})
         );
         socket.sync(generation).unwrap();
         assert_eq!(read_json(&mut server).await, json!({"type":"sync"}));
+        drop(server);
+    };
+    let (result, ()) = time::timeout(Duration::from_secs(1), async {
+        tokio::join!(
+            connection.drive(&mut client, DEVICE, &mut input, &signals, &session, 0),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, Err(End::Transport));
+}
+
+#[tokio::test]
+async fn picker_writes_queued_before_owner_or_roster_change_are_not_sent() {
+    for owner_changed in [false, true] {
+        let (mut socket, signals, mut input) = fixture();
+        let mut opening = snapshot(NEW, Some(DEVICE));
+        opening["devices"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"deviceId":"alternate","name":"Alternate","canPlay":true}));
+        let mut connection = Connection::begin(
+            decode(&opening.to_string(), DEVICE).unwrap(),
+            DEVICE,
+            &signals,
+        )
+        .unwrap();
+        let generation = connection.generation;
+        let owner = Owner {
+            generation: OWNER_GENERATION,
+            device_id: Some(DEVICE.into()),
+        };
+        assert!(matches!(
+            socket.events.recv().await.unwrap().kind,
+            EventKind::Snapshot(_)
+        ));
+        let select = socket
+            .picker_select(generation, basis(), owner.clone(), "alternate")
+            .unwrap();
+        socket
+            .picker_rename(generation, ROOM, owner, DEVICE, "Old name")
+            .unwrap();
+
+        // Process a decoded update before starting the FIFO drain. There is
+        // no timer, task scheduling order, or network race in this witness.
+        if owner_changed {
+            opening["owner"] = json!({"generation":OWNER_GENERATION + 1,"deviceId":"alternate"});
+        } else {
+            opening["devices"][0]["canPlay"] = false.into();
+            opening["devices"][1]["canPlay"] = false.into();
+        }
+        connection
+            .receive(
+                decode(&opening.to_string(), DEVICE).unwrap(),
+                DEVICE,
+                &signals,
+            )
+            .unwrap();
+        assert!(matches!(
+            socket.events.recv().await.unwrap().kind,
+            EventKind::Snapshot(_)
+        ));
+        socket.sync(generation).unwrap(); // FIFO sentinel must be the first application frame.
+        let session = socket.session.clone();
+        let (mut client, mut server) = peers().await;
+        let script = async {
+            assert_eq!(read_json(&mut server).await, json!({"type":"sync"}));
+            assert!(
+                matches!(socket.events.recv().await.unwrap().kind, EventKind::PickerWriteDropped(Some(id)) if id == select)
+            );
+            assert!(matches!(
+                socket.events.recv().await.unwrap().kind,
+                EventKind::PickerWriteDropped(None)
+            ));
+            drop(server);
+        };
+        let (result, ()) = time::timeout(Duration::from_secs(1), async {
+            tokio::join!(
+                connection.drive(&mut client, DEVICE, &mut input, &signals, &session, 0),
+                script
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Err(End::Transport));
+    }
+}
+
+#[tokio::test]
+async fn picker_wire_revision_does_not_restore_targets_from_older_snapshots() {
+    for state_advance in [false, true] {
+        let (mut socket, signals, mut input) = fixture();
+        let mut opening = snapshot(NEW, Some(DEVICE));
+        opening["devices"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"deviceId":"alternate","name":"Alternate","canPlay":true}));
+        let mut connection = Connection::begin(
+            decode(&opening.to_string(), DEVICE).unwrap(),
+            DEVICE,
+            &signals,
+        )
+        .unwrap();
+        let generation = connection.generation;
+        let owner = Owner {
+            generation: OWNER_GENERATION,
+            device_id: Some(DEVICE.into()),
+        };
+        socket.events.recv().await.unwrap();
+        let stale_id = socket
+            .picker_select(generation, basis(), owner.clone(), "alternate")
+            .unwrap();
+
+        let mut removed = opening.clone();
+        removed["revision"] = 12.into();
+        removed["devices"].as_array_mut().unwrap().pop();
+        connection
+            .receive(
+                decode(&removed.to_string(), DEVICE).unwrap(),
+                DEVICE,
+                &signals,
+            )
+            .unwrap();
+        socket.events.recv().await.unwrap();
+        if state_advance {
+            let state = json!({"type":"state","generation":OWNER_GENERATION,"revision":13,"delta":{"shuffle":true}});
+            connection
+                .receive(
+                    decode(&state.to_string(), DEVICE).unwrap(),
+                    DEVICE,
+                    &signals,
+                )
+                .unwrap();
+            socket.events.recv().await.unwrap();
+        }
+        opening["revision"] = if state_advance { 12.into() } else { 11.into() };
+        connection
+            .receive(
+                decode(&opening.to_string(), DEVICE).unwrap(),
+                DEVICE,
+                &signals,
+            )
+            .unwrap();
+        let different_owner = json!({"type":"ownership","owner":{"generation":OWNER_GENERATION + 1,"deviceId":"alternate"},"devices":opening["devices"]});
+        connection
+            .receive(
+                decode(&different_owner.to_string(), DEVICE).unwrap(),
+                DEVICE,
+                &signals,
+            )
+            .unwrap();
+        assert!(socket.events.is_empty());
+        assert_eq!(socket.last_owner(generation), Some(true));
+        assert_eq!(connection.owner_generation, Some(OWNER_GENERATION));
+        socket.sync(generation).unwrap();
+        let session = socket.session.clone();
+        let (mut client, mut server) = peers().await;
+        let script = async {
+            assert_eq!(read_json(&mut server).await, json!({"type":"sync"}));
+            assert!(
+                matches!(socket.events.recv().await.unwrap().kind, EventKind::PickerWriteDropped(Some(id)) if id == stale_id)
+            );
+
+            // A snapshot at or beyond the watermark can legitimately restore the target.
+            opening["revision"] = 13.into();
+            send_json(&mut server, opening).await;
+            assert!(
+                matches!(socket.events.recv().await.unwrap().kind, EventKind::Snapshot(snapshot) if snapshot.revision == 13)
+            );
+            let fresh = CommandBasis {
+                revision: 13,
+                ..basis()
+            };
+            let fresh_id = socket
+                .picker_select(generation, fresh.clone(), owner.clone(), "alternate")
+                .unwrap();
+            let wire = read_json(&mut server).await;
+            assert_eq!(wire["id"], fresh_id);
+            assert_eq!(wire["action"]["deviceId"], "alternate");
+
+            // No revision bump is required for a same-owner roster refresh.
+            send_json(&mut server, json!({"type":"ownership","owner":{"generation":OWNER_GENERATION,"deviceId":DEVICE},"devices":[{"deviceId":DEVICE,"name":"Desk","canPlay":true}]})).await;
+            assert!(matches!(
+                socket.events.recv().await.unwrap().kind,
+                EventKind::Ownership(_)
+            ));
+            assert_eq!(socket.last_owner(generation), Some(true));
+            let removed_id = socket
+                .picker_select(generation, fresh, owner, "alternate")
+                .unwrap();
+            socket.sync(generation).unwrap();
+            assert_eq!(read_json(&mut server).await, json!({"type":"sync"}));
+            assert!(
+                matches!(socket.events.recv().await.unwrap().kind, EventKind::PickerWriteDropped(Some(id)) if id == removed_id)
+            );
+            drop(server);
+        };
+        let (result, ()) = time::timeout(Duration::from_secs(1), async {
+            tokio::join!(
+                connection.drive(&mut client, DEVICE, &mut input, &signals, &session, 0),
+                script
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Err(End::Transport));
+    }
+}
+
+#[tokio::test]
+async fn picker_self_accept_checks_the_live_visit_and_wire_owner_at_dequeue() {
+    let (mut socket, signals, mut input) = fixture();
+    let mut connection = Connection::begin(initial(NEW, Some("remote")), DEVICE, &signals).unwrap();
+    let generation = connection.generation;
+    socket.events.recv().await.unwrap();
+    let owner = Owner {
+        generation: OWNER_GENERATION,
+        device_id: Some("remote".into()),
+    };
+    let permit = Arc::new(AtomicBool::new(true));
+    let offer = |id: &str, generation| Offer {
+        id: id.into(),
+        generation,
+    };
+    socket
+        .picker_accept(
+            generation,
+            offer("new-connection:1", OWNER_GENERATION),
+            ROOM,
+            owner.clone(),
+            DEVICE,
+            permit.clone(),
+        )
+        .unwrap();
+    permit.store(false, Ordering::Release);
+    socket
+        .picker_accept(
+            generation,
+            offer("new-connection:2", OWNER_GENERATION),
+            ROOM,
+            owner,
+            DEVICE,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+    let mut changed = snapshot(NEW, Some("new-owner"));
+    changed["owner"]["generation"] = (OWNER_GENERATION + 1).into();
+    connection
+        .receive(
+            decode(&changed.to_string(), DEVICE).unwrap(),
+            DEVICE,
+            &signals,
+        )
+        .unwrap();
+    socket.events.recv().await.unwrap();
+    // Same wire owner as the fresh offer; the revoked accept below isolates
+    // the local permit check rather than relying on the earlier owner change.
+    let now = Owner {
+        generation: OWNER_GENERATION + 1,
+        device_id: Some("new-owner".into()),
+    };
+    socket
+        .picker_accept(
+            generation,
+            offer("new-connection:3", now.generation),
+            ROOM,
+            now.clone(),
+            DEVICE,
+            permit,
+        )
+        .unwrap();
+    socket
+        .picker_accept(
+            generation,
+            offer("new-connection:4", now.generation),
+            ROOM,
+            now,
+            DEVICE,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+    let session = socket.session.clone();
+    let (mut client, mut server) = peers().await;
+    let script = async {
+        assert_eq!(
+            read_json(&mut server).await,
+            json!({"type":"accept","id":"new-connection:4","generation":OWNER_GENERATION + 1})
+        );
         drop(server);
     };
     let (result, ()) = time::timeout(Duration::from_secs(1), async {

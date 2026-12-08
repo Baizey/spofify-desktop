@@ -12,7 +12,7 @@ pub(super) fn text(s: &str, limit: usize) -> bool {
     s.len() <= limit && !s.trim().is_empty() && !s.chars().any(char::is_control)
 }
 
-pub(super) fn name(s: &str) -> bool {
+pub(crate) fn name(s: &str) -> bool {
     text(s, 256)
         && (1..=64).contains(
             &s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
@@ -722,12 +722,24 @@ impl PlayerDelta {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DeviceKind {
+    Desktop,
+    Mobile,
+    #[default]
+    #[serde(other)]
+    Neutral,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Device {
     pub(crate) device_id: String,
     pub(crate) name: String,
     pub(crate) can_play: bool,
+    #[serde(default)]
+    pub(crate) device_kind: DeviceKind,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]

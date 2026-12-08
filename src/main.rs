@@ -43,7 +43,7 @@ mod storage;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod update;
 slint::include_modules!();
-use engine::{AuthCommand, Command};
+use engine::{AuthCommand, Command, DeviceCommand};
 use slint::{ComponentHandle, Model};
 use std::sync::{
     Arc,
@@ -285,28 +285,44 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let (w, tx, epoch) = (ui.as_weak(), tx.clone(), epoch.clone());
-        ui.on_device_action(move |op, id, name| {
+        ui.on_device_action(move |op, id, name, binding| {
             let Some(ui) = w.upgrade() else { return };
-            if !ui.get_signed_in() || ui.get_local_mode() {
+            if !ui.get_signed_in()
+                || ui.get_local_mode()
+                || binding.is_empty()
+                || ui.get_device_picker_binding() != binding
+            {
                 return;
             }
-            use player::Action as A;
-            let action = match op.as_str() {
-                "select" => A::SelectDevice(id.into()),
+            let devices = ui.get_device_rows();
+            let mut matching = devices.iter().filter(|row| row.id == id);
+            let Some(row) = matching.next().filter(|row| row.available && row.can_play) else {
+                return;
+            };
+            if matching.next().is_some() {
+                return;
+            }
+            let operation = match op.as_str() {
+                "select" if !row.selected => DeviceCommand::Select,
                 "rename"
-                    if ui
-                        .get_device_rows()
-                        .iter()
-                        .any(|row| row.id == id && row.selected && row.available) =>
+                    if row.selected && devices.iter().filter(|row| row.selected).count() == 1 =>
                 {
-                    A::RenameDevice {
-                        device_id: Some(id.into()),
-                        name: name.into(),
-                    }
+                    DeviceCommand::Rename(name.into())
                 }
                 _ => return,
             };
-            send(&tx, scope(&epoch, Command::Playback(action)), &ui);
+            send(
+                &tx,
+                scope(
+                    &epoch,
+                    Command::PickerDevice {
+                        binding: binding.into(),
+                        id: id.into(),
+                        operation,
+                    },
+                ),
+                &ui,
+            );
         });
     }
     #[cfg(target_os = "linux")]

@@ -57,6 +57,11 @@ pub enum AuthCommand {
     Shutdown,
 }
 
+pub enum DeviceCommand {
+    Select,
+    Rename(String),
+}
+
 pub enum Command {
     Scoped(u64, Box<Command>),
     Playback(Action),
@@ -77,6 +82,11 @@ pub enum Command {
         command: PersonalCommand,
     },
     Guarded(String, Action),
+    PickerDevice {
+        binding: String,
+        id: String,
+        operation: DeviceCommand,
+    },
     SeekLyric {
         room: String,
         snapshot: crate::presentation::LyricSnapshot,
@@ -523,7 +533,7 @@ impl Engine {
             a.session.clone(),
             socket::DeviceIdentity {
                 device_id: self.device_id.clone(),
-                name: "Spofify Desktop".into(),
+                name: crate::output_identity::default_output_name(),
                 can_play: self.audio.is_some(),
             },
         )
@@ -1096,6 +1106,13 @@ impl Engine {
                     }
                 }
             }
+            Command::PickerDevice {
+                binding,
+                id,
+                operation,
+            } => {
+                self.picker_device_action(&binding, &id, operation);
+            }
             Command::SeekLyric {
                 room,
                 snapshot,
@@ -1160,26 +1177,12 @@ impl Engine {
             return;
         }
         let explicit_online = self.online_generation().is_some()
-            && matches!(
-                action,
-                Action::Play { .. }
-                    | Action::Enqueue { .. }
-                    | Action::SelectDevice(_)
-                    | Action::RenameDevice { .. }
-            );
-        if explicit_online
-            && self.private_audio()
-            && !matches!(action, Action::Enqueue { .. } | Action::RenameDevice { .. })
-        {
+            && matches!(action, Action::Play { .. } | Action::Enqueue { .. });
+        if explicit_online && self.private_audio() && !matches!(action, Action::Enqueue { .. }) {
             self.retire_private_audio();
         }
         if explicit_online || !self.local_transport() {
-            if !self.online.reconciling_claim()
-                || matches!(
-                    action,
-                    Action::SelectDevice(_) | Action::RenameDevice { .. }
-                )
-            {
+            if !self.online.reconciling_claim() {
                 self.online_action(action);
             }
             return;
@@ -1411,6 +1414,7 @@ impl Engine {
 
     fn local_change(&mut self, change: Change) {
         if change != Change::Invalid {
+            self.invalidate_picker_transfer();
             self.local_revision = self.local_revision.wrapping_add(1);
         }
         match change {
@@ -1785,6 +1789,7 @@ impl Engine {
             .map_or(Link::Closed, |s| *s.link.borrow())
     }
     fn cancel_work(&mut self) {
+        self.invalidate_picker_transfer();
         self.operation = self.operation.wrapping_add(1);
         if let Some(task) = self.media.take() {
             task.abort();
@@ -2157,6 +2162,7 @@ struct PlayerView {
     elapsed: f64,
     duration: f64,
     output: String,
+    output_glyph: &'static str,
     title: String,
     detail: String,
     track: String,
@@ -2168,6 +2174,7 @@ struct PlayerView {
     context_name: String,
     queue: Vec<QueueEntryView>,
     devices: Vec<DeviceRow>,
+    device_binding: String,
 }
 impl PlayerView {
     fn publish(self, weak: slint::Weak<AppWindow>, shared: Arc<AtomicU64>, epoch: u64) {
@@ -2212,6 +2219,7 @@ impl PlayerView {
             ui.set_now_context_id(self.context_id.into());
             ui.set_now_context_name(self.context_name.into());
             ui.set_output_name(self.output.into());
+            ui.set_output_glyph(self.output_glyph.into());
             ui.set_playing(self.playing);
             ui.set_wants_pause(self.wants_pause);
             ui.set_can_control(self.control);
@@ -2254,12 +2262,14 @@ impl PlayerView {
             ui.set_queue_order_token(self.queue_order_token.into());
             ui.set_queue_order_writable(self.queue_order_writable);
             ui.set_queue_order_awaiting_echo(self.queue_order_awaiting_echo);
+            ui.set_device_picker_binding(self.device_binding.into());
             let devices = ui.get_device_rows();
             if devices.row_count() != self.devices.len()
                 || self.devices.iter().enumerate().any(|(i, row)| {
                     devices.row_data(i).is_none_or(|old| {
                         old.id != row.id
                             || old.name != row.name
+                            || old.glyph != row.glyph
                             || old.selected != row.selected
                             || old.available != row.available
                             || old.can_play != row.can_play

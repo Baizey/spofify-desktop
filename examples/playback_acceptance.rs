@@ -14,33 +14,66 @@ fn picker_fixture(ui: &AppWindow) -> Option<(Rc<File>, Timer)> {
     let journal_path = PathBuf::from(std::env::var_os("SPOFIFY_PICKER_FIXTURE_JOURNAL")?);
     let journal =
         Rc::new(File::create(&journal_path).expect("create disposable device picker journal"));
-    let row = |id: &str, name: &str, selected, available, can_play| DeviceRow {
+    let row = |id: &str, name: &str, glyph: &str, selected, available, can_play| DeviceRow {
         id: id.into(),
         name: name.into(),
+        glyph: glyph.into(),
         selected,
         available,
         can_play,
     };
     let mut rows = vec![
-        row("desktop-1", "Desktop speakers", true, true, true),
-        row("remote-7", "Studio receiver", false, true, true),
-        row("remote-12", "Travel speaker", false, false, true),
-        row("viewer-6", "Library browser", false, true, false),
+        row(
+            "desktop-1",
+            "Desktop speakers",
+            "desktop-output",
+            true,
+            true,
+            true,
+        ),
+        row(
+            "remote-7",
+            "Studio receiver",
+            "mobile-output",
+            false,
+            true,
+            true,
+        ),
+        row(
+            "remote-12",
+            "Travel speaker",
+            "desktop-output",
+            false,
+            false,
+            true,
+        ),
+        row(
+            "viewer-6",
+            "Library browser",
+            "desktop-output",
+            false,
+            true,
+            false,
+        ),
     ];
     rows.extend((1..=8).map(|i| {
         row(
             &format!("extra-{i}"),
             &format!("Room output {i:02}"),
+            "desktop-output",
             false,
             true,
             true,
         )
     }));
+    const BINDING: &str = "synthetic-picker-binding";
+    ui.set_device_picker_binding(BINDING.into());
     load_roster(ui, &rows[..4]);
 
     let weak = ui.as_weak();
     let events = journal.clone();
-    ui.on_device_action(move |op, id, name| {
+    ui.on_device_action(move |op, id, name, binding| {
+        assert_eq!(binding, BINDING);
         let ui = weak.unwrap();
         let mut rows: Vec<_> = ui.get_device_rows().iter().collect();
         match op.as_str() {
@@ -147,6 +180,11 @@ fn picker_fixture(ui: &AppWindow) -> Option<(Rc<File>, Timer)> {
 fn load_roster(ui: &AppWindow, rows: &[DeviceRow]) {
     let output = rows.iter().find(|row| row.selected);
     ui.set_output_name(output.map_or_else(|| "No output selected".into(), |row| row.name.clone()));
+    ui.set_output_glyph(
+        output
+            .filter(|row| row.available && row.can_play)
+            .map_or_else(|| "desktop-output".into(), |row| row.glyph.clone()),
+    );
     // Match the engine's snapshot replacement without claiming a real output.
     ui.set_device_rows(ModelRc::new(VecModel::from(rows.to_vec())));
 }

@@ -5,10 +5,11 @@ mod wire;
 
 pub(crate) use wire::{
     Action, Advance, Artist, Claim, Command, CommandBasis, CommandResult, Context, ContextKind,
-    Cursor, Device, Execute, FIRST_PREVIEW_KEY, Intent, MAX_ORDERED_TRACK_IDS, MAX_SAFE_INTEGER,
-    Observation, ObservationStatus, ObservationUpdate, Offer, Owner, Ownership, PlaybackContext,
-    PlayerDelta, QueueEdit, QueueEditKind, ReattachBasis, Repeat, Report, ResultStatus, Selection,
-    Settlement, SettlementStatus, Snapshot, State, StateUpdate, Track, TrackRef, catalog_id,
+    Cursor, Device, DeviceKind, Execute, FIRST_PREVIEW_KEY, Intent, MAX_ORDERED_TRACK_IDS,
+    MAX_SAFE_INTEGER, Observation, ObservationStatus, ObservationUpdate, Offer, Owner, Ownership,
+    PlaybackContext, PlayerDelta, QueueEdit, QueueEditKind, ReattachBasis, Repeat, Report,
+    ResultStatus, Selection, Settlement, SettlementStatus, Snapshot, State, StateUpdate, Track,
+    TrackRef, catalog_id, name as valid_device_name,
 };
 
 use std::{
@@ -18,7 +19,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -112,6 +113,8 @@ pub(crate) enum EventKind {
     Ownership(Ownership),
     Offer(Offer),
     Result(CommandResult),
+    /// A picker write was refused before transmission; not a server receipt.
+    PickerWriteDropped(Option<String>),
     Execute(Execute),
     SampleClock(SampleClock),
     Personal(Value),
@@ -288,6 +291,38 @@ impl Socket {
         basis: CommandBasis,
         action: Action,
     ) -> Result<String, SocketError> {
+        self.command_scoped(generation, basis, action, None)
+    }
+
+    pub(crate) fn picker_select(
+        &self,
+        generation: Generation,
+        basis: CommandBasis,
+        owner: Owner,
+        id: &str,
+    ) -> Result<String, SocketError> {
+        let scope = PickerScope {
+            session_id: basis.session_id.clone(),
+            owner,
+            target: id.into(),
+        };
+        self.command_scoped(
+            generation,
+            basis,
+            Action::Select {
+                device_id: id.into(),
+            },
+            Some(scope),
+        )
+    }
+
+    fn command_scoped(
+        &self,
+        generation: Generation,
+        basis: CommandBasis,
+        action: Action,
+        picker: Option<PickerScope>,
+    ) -> Result<String, SocketError> {
         let mut binding = self.binding.lock().expect("socket binding");
         let b = binding
             .as_mut()
@@ -303,7 +338,12 @@ impl Socket {
         if !command.valid() {
             return Err(SocketError::Invalid);
         }
-        let scoped = if !b.ordered_track_play {
+        let scoped = if let Some(scope) = picker {
+            Some(ScopedWrite::Picker {
+                scope,
+                write: PickerWrite::Select(command.id.clone()),
+            })
+        } else if !b.ordered_track_play {
             command.action.omit_ordered_track_ids();
             None
         } else if command.action.has_ordered_track_ids() {
@@ -419,16 +459,62 @@ impl Socket {
         )
     }
 
-    pub(crate) fn rename(
+    pub(crate) fn picker_accept(
         &self,
         generation: Generation,
+        offer: Offer,
+        session_id: &str,
+        owner: Owner,
+        target: &str,
+        visit_live: Arc<AtomicBool>,
+    ) -> Result<(), SocketError> {
+        if !offer.valid() || offer.generation != owner.generation {
+            return Err(SocketError::Invalid);
+        }
+        self.submit_fenced(
+            generation,
+            &Outgoing::<()>::Accept {
+                id: &offer.id,
+                generation: offer.generation,
+            },
+            None,
+            None,
+            Some(ScopedWrite::Picker {
+                scope: PickerScope {
+                    session_id: session_id.into(),
+                    owner,
+                    target: target.into(),
+                },
+                write: PickerWrite::Accept(visit_live),
+            }),
+        )
+    }
+
+    pub(crate) fn picker_rename(
+        &self,
+        generation: Generation,
+        session_id: &str,
+        owner: Owner,
         device_id: &str,
         name: &str,
     ) -> Result<(), SocketError> {
         if !wire::text(device_id, 128) || !wire::name(name) {
             return Err(SocketError::Invalid);
         }
-        self.submit(generation, &Outgoing::<()>::Rename { device_id, name })
+        self.submit_fenced(
+            generation,
+            &Outgoing::<()>::Rename { device_id, name },
+            None,
+            None,
+            Some(ScopedWrite::Picker {
+                scope: PickerScope {
+                    session_id: session_id.into(),
+                    owner,
+                    target: device_id.into(),
+                },
+                write: PickerWrite::Rename,
+            }),
+        )
     }
 
     /// The personal replica owns the command/projection schema. The transport
@@ -485,6 +571,20 @@ impl Socket {
         }
         commit();
         true
+    }
+
+    /// Admit a picker write only while the actor's drained roster is current
+    /// with respect to published ingress. The write still checks link and mode.
+    pub(crate) fn device_after_ingress<T>(
+        &self,
+        generation: Generation,
+        send: impl FnOnce() -> Result<T, SocketError>,
+    ) -> Result<T, SocketError> {
+        let gate = self.order_gate.lock().expect("socket order admission gate");
+        if gate.incomplete == Some(generation) || !self.events.is_empty() {
+            return Err(SocketError::Busy);
+        }
+        send()
     }
 
     pub(crate) fn personal_order(
@@ -601,8 +701,51 @@ pub(crate) struct TestPeer {
     outbound: mpsc::Receiver<WriteFrame>,
 }
 
+/// Drive the same receive path as a real socket without starting a network worker.
+#[cfg(test)]
+pub(crate) struct TestReceive {
+    connection: Connection,
+    signals: Signals,
+    device: String,
+}
+
+#[cfg(test)]
+impl TestReceive {
+    pub(crate) fn generation(&self) -> Generation {
+        self.connection.generation
+    }
+
+    pub(crate) fn snapshot(&mut self, snapshot: Snapshot) {
+        self.connection
+            .receive(Incoming::Snapshot(snapshot), &self.device, &self.signals)
+            .unwrap();
+    }
+}
+
 #[cfg(test)]
 impl TestPeer {
+    pub(crate) fn begin_receive(
+        &self,
+        socket: &Socket,
+        snapshot: Snapshot,
+        device: &str,
+    ) -> TestReceive {
+        let signals = Signals {
+            order_gate: socket.order_gate.clone(),
+            personal_applied: socket.personal_applied.clone(),
+            link: self.link.clone(),
+            last_owner: self.last_owner.clone(),
+            binding: self.binding.clone(),
+            events: self.events.clone(),
+        };
+        let connection = Connection::begin(Incoming::Snapshot(snapshot), device, &signals).unwrap();
+        TestReceive {
+            connection,
+            signals,
+            device: device.into(),
+        }
+    }
+
     pub(crate) fn read(&mut self) -> Option<Value> {
         self.outbound
             .try_recv()
@@ -690,7 +833,102 @@ struct WriteFrame {
 enum ScopedWrite {
     Quick(QuickWrite),
     Playlist(PlaylistRead),
-    OrderedPlay { legacy: String },
+    OrderedPlay {
+        legacy: String,
+    },
+    Picker {
+        scope: PickerScope,
+        write: PickerWrite,
+    },
+}
+
+enum PickerWrite {
+    Select(String),
+    Rename,
+    Accept(Arc<AtomicBool>),
+}
+
+struct PickerScope {
+    session_id: String,
+    owner: Owner,
+    target: String,
+}
+
+struct WireOutputs {
+    session_id: String,
+    owner: Owner,
+    revision: u64,
+    playable: Vec<String>,
+}
+
+impl WireOutputs {
+    fn snapshot(snapshot: &Snapshot) -> Self {
+        let mut outputs = Self {
+            session_id: snapshot.session_id.clone(),
+            owner: snapshot.owner.clone(),
+            revision: snapshot.revision,
+            playable: Vec::new(),
+        };
+        outputs.replace_roster(&snapshot.devices);
+        outputs
+    }
+
+    // This is the ingress decision for the entire snapshot, not merely the
+    // picker roster. Rejected frames must not reach Signals or the projection.
+    fn observe_snapshot(&mut self, snapshot: &Snapshot) -> bool {
+        if self.session_id != snapshot.session_id {
+            *self = Self::snapshot(snapshot);
+            return true;
+        }
+        if snapshot.revision < self.revision
+            || snapshot.owner.generation < self.owner.generation
+            || (snapshot.owner.generation == self.owner.generation && snapshot.owner != self.owner)
+        {
+            return false;
+        }
+        self.owner.clone_from(&snapshot.owner);
+        self.revision = snapshot.revision;
+        self.replace_roster(&snapshot.devices);
+        true
+    }
+
+    fn observe_state(&mut self, state: &StateUpdate) {
+        if state.generation == self.owner.generation {
+            self.revision = self.revision.max(state.revision);
+        }
+    }
+
+    fn observe_ownership(&mut self, update: &Ownership) -> bool {
+        // Ownership frames have no revision and only refresh a roster. Owner
+        // changes arrive atomically with the player's intent in a snapshot.
+        if update.owner != self.owner {
+            return false;
+        }
+        self.replace_roster(&update.devices);
+        true
+    }
+
+    fn replace_roster(&mut self, devices: &[Device]) {
+        self.playable.clear();
+        self.playable.extend(
+            devices
+                .iter()
+                .filter(|d| d.can_play)
+                .map(|d| d.device_id.clone()),
+        );
+    }
+
+    fn permits(&self, scope: &PickerScope, write: &PickerWrite) -> bool {
+        let is_owner = self.owner.device_id.as_deref() == Some(scope.target.as_str());
+        self.session_id == scope.session_id
+            && self.owner == scope.owner
+            && self.playable.contains(&scope.target)
+            && match write {
+                PickerWrite::Select(_) => !is_owner,
+                PickerWrite::Rename => is_owner,
+                PickerWrite::Accept(visit_live) => !is_owner && visit_live.load(Ordering::Acquire),
+            }
+    }
 }
 
 struct PlaylistRead {
@@ -798,13 +1036,8 @@ impl Signals {
         first: bool,
     ) -> Result<(), End> {
         let mut gate = self.order_gate.lock().expect("socket order admission gate");
-        let owner = match &kind {
-            EventKind::Snapshot(s) => Some(&s.owner),
-            EventKind::Ownership(o) => Some(&o.owner),
-            _ => None,
-        };
-        if let Some(owner) = owner {
-            let own_generation = owner_generation(owner, device);
+        if let EventKind::Snapshot(snapshot) = &kind {
+            let own_generation = owner_generation(&snapshot.owner, device);
             // Publish the fence before attempting to enqueue its display projection.
             // Retirement leaves this value intact. A fresh hello must obtain the
             // engine's claim before a new transport can replace it.
@@ -813,9 +1046,7 @@ impl Signals {
             if !first {
                 let mut binding = self.binding.lock().expect("socket binding");
                 if let Some(b) = binding.as_mut().filter(|b| b.transport == generation) {
-                    if let EventKind::Snapshot(snapshot) = &kind {
-                        b.ordered_track_play = snapshot.ordered_track_play;
-                    }
+                    b.ordered_track_play = snapshot.ordered_track_play;
                     if b.owner_generation != own_generation {
                         b.report_sequence = 0;
                         b.reconcile_basis = None;
@@ -1536,6 +1767,7 @@ struct Connection {
     generation: Generation,
     id: String,
     owner_generation: Option<u64>,
+    wire_outputs: WireOutputs,
     ordered_track_play: bool,
     clock: Clock,
 }
@@ -1553,6 +1785,7 @@ impl Connection {
             generation,
             id: snapshot.connection_id.clone(),
             owner_generation: owner_generation(&snapshot.owner, device),
+            wire_outputs: WireOutputs::snapshot(&snapshot),
             ordered_track_play: snapshot.ordered_track_play,
             clock: Clock::default(),
         };
@@ -1566,15 +1799,23 @@ impl Connection {
                 if s.connection_id != self.id {
                     return Err(End::Protocol);
                 }
+                if !self.wire_outputs.observe_snapshot(&s) {
+                    return Ok(());
+                }
                 self.owner_generation = owner_generation(&s.owner, device);
                 self.ordered_track_play = s.ordered_track_play;
                 EventKind::Snapshot(s)
             }
             Incoming::Ownership(o) => {
-                self.owner_generation = owner_generation(&o.owner, device);
+                if !self.wire_outputs.observe_ownership(&o) {
+                    return Ok(());
+                }
                 EventKind::Ownership(o)
             }
-            Incoming::State(s) => EventKind::State(s),
+            Incoming::State(s) => {
+                self.wire_outputs.observe_state(&s);
+                EventKind::State(s)
+            }
             Incoming::Execute(e) => EventKind::Execute(e),
             Incoming::Observation(o) => EventKind::Observation(o),
             Incoming::Offer(o) => EventKind::Offer(o),
@@ -1668,6 +1909,27 @@ impl Connection {
                                 ScopedWrite::OrderedPlay { legacy } => {
                                     // A snapshot can remove support while the write waits in the FIFO.
                                     if !self.ordered_track_play { frame.raw = legacy; }
+                                }
+                                ScopedWrite::Picker { scope, write } => {
+                                    // This actor owns both wire observation and start_send.
+                                    let valid = || frame.at.elapsed() <= MAX_QUEUE_AGE
+                                        && self.wire_outputs.permits(&scope, &write);
+                                    let sent = valid() && send_bulk(ws, frame.raw, session, mode_stamp, |start| {
+                                        valid() && start()
+                                    }).await?;
+                                    if !sent {
+                                        let dropped = match write {
+                                            PickerWrite::Select(id) => Some(EventKind::PickerWriteDropped(Some(id))),
+                                            PickerWrite::Rename => Some(EventKind::PickerWriteDropped(None)),
+                                            // The Select was already transmitted. Its real terminal
+                                            // receipt (including offer expiry) still applies.
+                                            PickerWrite::Accept(_) => None,
+                                        };
+                                        if let Some(dropped) = dropped {
+                                            signals.event(self.generation, dropped, device, false)?;
+                                        }
+                                    }
+                                    continue;
                                 }
                             }
                         }

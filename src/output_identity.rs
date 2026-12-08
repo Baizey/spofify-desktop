@@ -15,7 +15,28 @@ use rustix::{
     process::geteuid,
 };
 
-use crate::storage;
+use crate::{socket::valid_device_name, storage};
+
+pub(crate) fn default_output_name() -> String {
+    // Use the OS-visible hostname, not a serial, machine ID or DNS suffix.
+    let system = rustix::system::uname();
+    output_name_for_host(system.nodename().to_str().unwrap_or_default()).into()
+}
+
+fn output_name_for_host(hostname: &str) -> &str {
+    let short = hostname.trim().split('.').next().unwrap_or_default();
+    // Ignore common unconfigured hostnames and opaque machine-ID/UUID hostnames.
+    let opaque = short.len() >= 12 && short.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-');
+    if matches!(
+        short.to_ascii_lowercase().as_str(),
+        "localhost" | "localhost6" | "linux" | "unknown" | "(none)"
+    ) || opaque
+        || !valid_device_name(short)
+    {
+        return "Spofify Desktop";
+    }
+    short
+}
 
 pub(crate) struct Installation {
     seed: [u8; 16],
@@ -96,6 +117,25 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn labels_use_distinct_short_hostnames_and_reject_unusable_names() {
+        assert_eq!(output_name_for_host("study-pc.internal.test"), "study-pc");
+        assert_eq!(
+            output_name_for_host("kitchen-pc.internal.test"),
+            "kitchen-pc"
+        );
+        for host in [
+            "",
+            "LOCALHOST.localdomain",
+            "(none)",
+            "1c008d89-34b1-4768-b38b-fff00318f8ed",
+            "bad\nname",
+            &"a".repeat(65),
+        ] {
+            assert_eq!(output_name_for_host(host), "Spofify Desktop");
         }
     }
 
