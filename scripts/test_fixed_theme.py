@@ -31,7 +31,8 @@ class FixedTheme(unittest.TestCase):
         self.assertIn("border-width: 1px; border-radius: Theme.container-radius;", menu)
 
     def test_shared_glyphs_have_a_24_unit_viewport(self):
-        names = ("play", "pause", "prev", "next", "queue", "playlists", "devices", "search",
+        names = ("play", "pause", "prev", "next", "queue", "playlists", "search",
+                 "desktop-output", "mobile-output", "neutral-output",
                  "settings", "history", "shuffle", "repeat", "repeat-one", "lyrics", "album",
                  "artist", "note", "more")
         for name in names:
