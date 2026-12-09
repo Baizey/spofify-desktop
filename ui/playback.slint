@@ -366,7 +366,7 @@ export component PlayerBar inherits Rectangle {
                 duration: parent.show-time ? root.duration : 0;
                 position-known: parent.show-time;
                 // Change only the painting, not the slider, clocks, or dock bounds.
-                waveform: root.on-now-page && parent.show-time ? root.waveform : [];
+                waveform: parent.show-time ? root.waveform : [];
                 seekbar-style: root.seekbar-style;
                 horizontal-stretch: 1;
                 enabled: parent.show-time && !root.locked && root.can-seek;

@@ -134,7 +134,7 @@ fn drag(ui: &AppWindow, frames: &Path, label: &str, crop: Crop, x: f32, y: f32, 
 fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
     use PlaybackSeekStyle::*;
 
-    let samples = ui.get_waveform();
+    let waveform = ui.get_dock_waveform();
     let styles = [
         (Plain, "plain"),
         (CapsuleBars, "capsule-bars"),
@@ -170,7 +170,7 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
         crop.save(frames.join(format!("form-{name}.png"))).unwrap();
         rendered.push(crop);
 
-        ui.set_waveform(Default::default());
+        ui.set_dock_waveform(Default::default());
         assert!(
             frame(ui) == plain,
             "{name}: missing samples did not paint Plain"
@@ -180,14 +180,44 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
             style,
             "{name}: fallback reset selection"
         );
-        ui.set_waveform(samples.clone());
+        ui.set_dock_waveform(waveform.clone());
     }
 
+    for page in ["history", "search", "appearance", "now"] {
+        ui.set_page_kind(page.into());
+        for ((style, name), expected) in styles.into_iter().zip(&rendered) {
+            ui.set_seekbar_style(style);
+            let current = frame(ui);
+            let painted =
+                image::imageops::crop_imm(&current, x, y, right - x, bottom - y).to_image();
+            assert!(
+                painted == *expected,
+                "{name}: page {page} changed the shared seekbar paint"
+            );
+        }
+    }
     ui.set_page_kind("history".into());
-    ui.set_seekbar_style(Plain);
-    let history = frame(ui);
     ui.set_seekbar_style(Ribbon);
-    assert!(frame(ui) == history, "waveform painted outside Now Playing");
+    for (track, binding, duration) in [
+        ("next-track", "fixture-visit", 240.0),
+        ("fixture-track", "next-visit", 240.0),
+        ("fixture-track", "fixture-visit", 220.0),
+    ] {
+        ui.set_now_track_id(track.into());
+        ui.set_loudness_source_token(binding.into());
+        ui.set_duration(duration);
+        let fallback = frame(ui);
+        assert_eq!(ui.get_seekbar_style(), Ribbon);
+        ui.set_seekbar_style(Plain);
+        assert!(
+            frame(ui) == fallback,
+            "outdated waveform painted for {track} {binding} {duration}"
+        );
+        ui.set_seekbar_style(Ribbon);
+    }
+    ui.set_now_track_id("fixture-track".into());
+    ui.set_loudness_source_token("fixture-visit".into());
+    ui.set_duration(240.0);
     ui.set_page_kind("now".into());
     ui.set_seekbar_style(Plain);
     for _ in 0..32 {
@@ -217,7 +247,7 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
     press(ui, Key::Tab);
     ui.set_seekbar_style(CapsuleBars);
     println!(
-        "PASS six distinct seekbar forms, stable thumb and dock, Plain fallback, Now Playing eligibility and focus"
+        "PASS six dock forms across History, Search, Settings and Now Playing; stable thumb, focus and stale waveform fallback"
     );
 }
 
@@ -266,14 +296,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_duration(240.0);
     ui.set_elapsed(96.0);
     ui.set_local_volume(0.65);
-    ui.set_waveform(ModelRc::new(VecModel::from(
-        (0..128)
-            .map(|i| {
-                let swell = (0.5 + 0.5 * (i as f32 * 0.18).sin()).powi(3);
-                swell * (0.76 + 0.04 * (i % 7) as f32)
-            })
-            .collect::<Vec<_>>(),
-    )));
+    ui.set_loudness_source_token("fixture-visit".into());
+    ui.set_dock_waveform(DockWaveform {
+        track_id: ui.get_now_track_id(),
+        binding: ui.get_loudness_source_token(),
+        min_seconds: 239.75,
+        max_seconds: 240.25,
+        samples: ModelRc::new(VecModel::from(
+            (0..128)
+                .map(|i| {
+                    let swell = (0.5 + 0.5 * (i as f32 * 0.18).sin()).powi(3);
+                    swell * (0.76 + 0.04 * (i % 7) as f32)
+                })
+                .collect::<Vec<_>>(),
+        )),
+    });
     let weak = ui.as_weak();
     ui.on_seek(move |position| weak.unwrap().set_elapsed(position));
     let weak = ui.as_weak();
