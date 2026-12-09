@@ -4,6 +4,16 @@ import { IntegratedLoudnessLabel } from "track-loudness.slint";
 import { Action, AlbumLink, Caption, Cover, Divider, Eyebrow, Theme } from "theme.slint";
 
 export struct TimedLyricLine { start-ms: int, text: string, sung: bool }
+export struct LyricPosition { current: int, played: int }
+export struct LyricCueLayout { lines: [string], center: length, height: length }
+struct LyricSeekBinding { room: string, occurrence: string, snapshot: string, cutoff: int, revision: int }
+
+export global LyricSeekScale {
+    pure callback layout-cues([TimedLyricLine], length, length) -> [LyricCueLayout];
+    pure callback nearest-cue([TimedLyricLine], [LyricCueLayout], int, length) -> int;
+    pure callback seekable-cues([TimedLyricLine], int) -> [int];
+    pure callback cue-ordinal([int], int) -> int;
+}
 
 // The standard scrollbar is too faint when idle. Keep the proportional thumb
 // visible and draggable in a lane that never covers the last row of lyrics.
@@ -45,7 +55,7 @@ component LyricsReader inherits Rectangle {
     in property <string> lyrics;
     in property <[TimedLyricLine]> lines;
     in property <string> attribution;
-    in property <int> active-line: -1;
+    in property <LyricPosition> position: { current: -1, played: -1 };
     in property <string> status;
     in property <string> track-id;
     in property <length> reading-height;
@@ -68,24 +78,66 @@ component LyricsReader inherits Rectangle {
     callback reveal();
     property <bool> can-seek: root.active && root.seek-before-ms > 0 && root.seek-room != "" && root.seek-snapshot != "";
     property <int> chosen-line: -1;
+    property <int> dragged-line: -1;
     property <int> gesture-revision;
     function cancel-presses() {
         root.gesture-revision += 1;
-        reading-focus.activation-key = "";
+        root.dragged-line = -1;
+        root.activation-key = "";
     }
-    changed seek-room => { root.cancel-presses(); }
+    function retire-seek-binding() {
+        root.binding-revision += 1;
+        root.cancel-presses();
+        if root.has-reading-focus { root.take-focus(); }
+    }
+    function commit-current-cue(index: int) {
+        if index >= 0 && index < root.lines.length && root.line-can-seek(root.lines[index]) {
+            root.seek-line(index, root.seek-room, root.seek-snapshot);
+        }
+    }
+    pure function reading-label(line: TimedLyricLine) -> string {
+        return line.sung && line.start-ms >= 0 ? line.text + ", starts at " + root.lyric-time(line.start-ms) : line.text;
+    }
+    changed seek-room => { root.retire-seek-binding(); }
     // Retire the gesture even if the cutoff or outer scroll returns to its
     // original value before release. Release also checks the live values.
-    changed seek-before-ms => { root.cancel-presses(); }
+    changed seek-before-ms => { root.retire-seek-binding(); }
     changed outer-scroll-y => { root.cancel-presses(); }
-    changed seek-occurrence => { root.chosen-line = -1; root.cancel-presses(); }
-    changed seek-snapshot => { root.chosen-line = -1; root.cancel-presses(); }
+    changed seek-occurrence => { root.chosen-line = -1; root.retire-seek-binding(); }
+    changed seek-snapshot => { root.chosen-line = -1; root.retire-seek-binding(); }
     changed can-seek => {
         if !root.can-seek { root.chosen-line = -1; }
-        root.cancel-presses();
+        root.retire-seek-binding();
     }
-    out property <bool> has-reading-focus: reading-focus.has-focus;
-    public function take-focus() { reading-focus.focus(); }
+    out property <bool> has-reading-focus;
+    property <int> focus-request;
+    property <int> focus-delivered;
+    public function take-focus() {
+        if root.seekable-rail { root.focus-request += 1; }
+        else { browse-focus.focus(); }
+    }
+    function focus-changed(focused: bool) {
+        root.has-reading-focus = focused;
+        if focused { root.reveal(); }
+        else { root.cancel-presses(); root.chosen-line = -1; }
+    }
+    property <int> binding-revision;
+    property <LyricSeekBinding> seek-binding: {
+        room: root.seek-room, occurrence: root.seek-occurrence, snapshot: root.seek-snapshot,
+        cutoff: root.seek-before-ms, revision: root.binding-revision,
+    };
+    pure function is-current(binding: LyricSeekBinding) -> bool {
+        return root.seekable-rail && binding.room == root.seek-room && binding.occurrence == root.seek-occurrence
+            && binding.snapshot == root.seek-snapshot && binding.cutoff == root.seek-before-ms
+            && binding.revision == root.binding-revision;
+    }
+    function commit-accessible-cue(binding: LyricSeekBinding, index: int) {
+        if root.is-current(binding) && index >= 0 && index < root.lines.length && root.line-can-seek(root.lines[index]) {
+            root.cancel-presses();
+            root.chosen-line = index;
+            root.seek-line(index, binding.room, binding.snapshot);
+        }
+    }
     function pan(step: length) { reader.content-x = clamp(reader.content-x + step, -root.horizontal-limit, 0px); }
 
     property <length> heading-y: 10px;
@@ -97,11 +149,30 @@ component LyricsReader inherits Rectangle {
     property <length> horizontal-limit: max(0px, reader.content-width - reader.visible-width);
     property <length> vertical-limit: max(0px, reader.content-height - reader.visible-height);
     property <length> edge: 12px;
-    property <length> time-size: 13px * Theme.density;
-    property <length> time-width: time-sample.preferred-width;
-    property <length> rail-x: root.edge + root.time-width + 9px;
-    property <length> verse-x: root.rail-x + 15px;
+    property <length> rail-lane: 36px;
+    property <length> rail-x: root.rail-lane / 2;
+    property <length> verse-x: root.rail-lane + 5px;
     property <length> trailing-lane: 12px;
+    property <length> cue-padding: 5px;
+    property <length> line-height: line-sample.preferred-height;
+    property <[LyricCueLayout]> cue-layout: LyricSeekScale.layout-cues(root.lines, root.line-height, root.cue-padding);
+    property <int> first-timed: root.step-seek(root.lines, 2147483647, -1, true);
+    property <int> last-timed: root.step-seek(root.lines, 2147483647, -1, false);
+    property <[int]> seekable-cues: root.can-seek ? LyricSeekScale.seekable-cues(root.lines, root.seek-before-ms) : [];
+    property <int> first-seekable: root.seekable-cues[0];
+    property <int> last-seekable: root.seekable-cues[root.seekable-cues.length - 1];
+    property <bool> seekable-rail: root.seekable-cues.length > 0 && root.last-seekable < root.cue-layout.length;
+    property <int> rail-cue: root.dragged-line >= 0 ? root.dragged-line : root.chosen-line >= 0
+        && root.line-can-seek(root.lines[root.chosen-line]) ? root.chosen-line : root.position.played;
+    property <length> rail-start: root.cue-layout[root.first-timed].center;
+    property <length> rail-end: root.cue-layout[root.last-timed].center;
+    property <length> rail-value: root.cue-layout[root.rail-cue].center;
+    property <bool> rail-focused: root.seekable-rail && (root.has-reading-focus || root.dragged-line >= 0);
+    property <color> rail-accent: root.rail-focused ? Theme.tertiary : root.seekable-rail ? Theme.primary : Theme.muted;
+    changed cue-layout => { root.cancel-presses(); }
+    changed lines => { root.chosen-line = -1; root.retire-seek-binding(); }
+    changed width => { root.cancel-presses(); }
+    changed height => { root.cancel-presses(); }
     property <length> bottom-inset: 10px;
     preferred-height: root.heading-height + (root.has-lyrics ? root.reading-height : 50px);
     background: Theme.panel;
@@ -110,17 +181,9 @@ component LyricsReader inherits Rectangle {
     changed horizontal-limit => { reader.content-x = clamp(reader.content-x, -root.horizontal-limit, 0px); }
     changed vertical-limit => { reader.content-y = clamp(reader.content-y, -root.vertical-limit, 0px); }
 
-    // The validated starts are sorted. With the app's monospace font, the
-    // last stamp measures the whole gutter, without reserving four minute
-    // digits on every song or shifting the rail on a playback update.
-    time-sample := Text {
-        visible: false;
-        text: root.lines.length > 0 ? root.lyric-time(root.lines[root.lines.length - 1].start-ms) : "";
-        font-size: root.time-size; font-weight: 700;
-    }
     line-sample := Text {
         visible: false;
-        text: "M"; font-size: root.verse-size; font-weight: 700;
+        text: "M"; font-family: "JetBrains Mono"; font-size: root.verse-size; font-weight: 700;
     }
     Divider { x: root.edge; y: root.heading-height - 5px; width: max(0px, parent.width - 2 * self.x); }
 
@@ -133,86 +196,104 @@ component LyricsReader inherits Rectangle {
         font-weight: 700;
         vertical-alignment: center;
     }
-    reading-focus := FocusScope {
-        width: parent.width; height: parent.height;
-        enabled: root.active;
-        accessible-role: groupbox; accessible-label: "Lyrics";
-        accessible-description: !root.has-lyrics ? root.status
-            : root.can-seek && root.step-seek(root.lines, root.seek-before-ms, -1, true) >= 0 ? (root.horizontal-limit > 0px
-                ? "Up and Down select a line; Enter seeks. Left and Right read long lines."
-                : "Up and Down select a line; Enter seeks.")
-            : root.horizontal-limit > 0px ? "Use Left and Right arrows to read long lines" : "";
-        focus-on-click: false;
-        property <string> activation-key;
-        property <int> key-line: -1;
-        property <string> key-room;
-        property <string> key-occurrence;
-        property <string> key-snapshot;
-        property <int> key-revision;
-        property <int> key-cutoff;
-        property <length> key-outer-y;
-        changed has-focus => {
-            if self.has-focus { root.reveal(); }
-            else { self.activation-key = ""; root.chosen-line = -1; }
+    property <string> activation-key;
+    property <int> key-line: -1;
+    property <LyricSeekBinding> key-binding;
+    property <int> key-revision;
+    property <length> key-outer-y;
+    function key-down(event: KeyEvent) -> EventResult {
+        if event.modifiers.control || event.modifiers.alt || event.modifiers.meta { return reject; }
+        if root.seekable-rail && (event.text == Key.UpArrow || event.text == Key.DownArrow) {
+            let next = root.step-seek(root.lines, root.seek-before-ms, root.chosen-line, event.text == Key.DownArrow);
+            if next >= 0 || root.chosen-line >= 0 {
+                root.activation-key = "";
+                if next >= 0 { root.chosen-line = next; }
+                return accept;
+            }
         }
-        key-pressed(event) => {
-            if event.modifiers.control || event.modifiers.alt || event.modifiers.meta { return reject; }
-            if root.can-seek && (event.text == Key.UpArrow || event.text == Key.DownArrow) {
-                let next = root.step-seek(root.lines, root.seek-before-ms, root.chosen-line, event.text == Key.DownArrow);
-                if next >= 0 || root.chosen-line >= 0 {
-                    self.activation-key = "";
-                    if next >= 0 { root.chosen-line = next; }
-                    return accept;
-                }
+        if root.seekable-rail && root.chosen-line >= 0 && (event.text == Key.Return || event.text == Key.Space) {
+            if !event.repeat {
+                root.activation-key = event.text;
+                root.key-line = root.chosen-line;
+                root.key-binding = root.seek-binding;
+                root.key-revision = root.gesture-revision;
+                root.key-outer-y = root.outer-scroll-y;
             }
-            if root.can-seek && root.chosen-line >= 0 && (event.text == Key.Return || event.text == Key.Space) {
-                if !event.repeat {
-                    self.activation-key = event.text;
-                    self.key-line = root.chosen-line;
-                    self.key-room = root.seek-room;
-                    self.key-occurrence = root.seek-occurrence;
-                    self.key-snapshot = root.seek-snapshot;
-                    self.key-revision = root.gesture-revision;
-                    self.key-cutoff = root.seek-before-ms;
-                    self.key-outer-y = root.outer-scroll-y;
-                }
-                return accept;
-            }
-            if event.text == Key.LeftArrow || event.text == Key.RightArrow {
-                if root.horizontal-limit <= 0px { return reject; }
-                root.pan(event.text == Key.LeftArrow ? 80px : -80px);
-                root.reveal();
-                return accept;
-            }
-            if event.text == Key.Home && (root.horizontal-limit > 0px || root.vertical-limit > 0px) {
-                reader.content-x = 0px; reader.content-y = 0px;
-                root.reveal();
-                return accept;
-            }
-            if root.vertical-limit <= 0px || (event.text != Key.UpArrow && event.text != Key.DownArrow
-                && event.text != Key.PageUp && event.text != Key.PageDown && event.text != Key.End) { return reject; }
-            let step = event.text == Key.UpArrow ? 28px : event.text == Key.DownArrow ? -28px
-                : event.text == Key.PageUp ? max(32px, reader.visible-height - 28px)
-                : event.text == Key.PageDown ? -max(32px, reader.visible-height - 28px) : 0px;
-            reader.content-y = event.text == Key.End ? -root.vertical-limit
-                : clamp(reader.content-y + step, -root.vertical-limit, 0px);
+            return accept;
+        }
+        if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+            if root.horizontal-limit <= 0px { return reject; }
+            root.pan(event.text == Key.LeftArrow ? 80px : -80px);
             root.reveal();
             return accept;
         }
-        key-released(event) => {
-            if self.activation-key != "" && event.text == self.activation-key {
-                self.activation-key = "";
-                if self.key-line == root.chosen-line && self.key-line >= 0 && self.key-line < root.lines.length
-                    && root.line-can-seek(root.lines[self.key-line])
-                    && self.key-room == root.seek-room && self.key-occurrence == root.seek-occurrence
-                    && self.key-snapshot == root.seek-snapshot && self.key-revision == root.gesture-revision
-                    && self.key-cutoff == root.seek-before-ms && self.key-outer-y == root.outer-scroll-y
-                    && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
-                    root.seek-line(self.key-line, self.key-room, self.key-snapshot);
-                }
-                return accept;
+        if event.text == Key.Home && (root.horizontal-limit > 0px || root.vertical-limit > 0px) {
+            reader.content-x = 0px; reader.content-y = 0px;
+            root.reveal();
+            return accept;
+        }
+        if root.vertical-limit <= 0px || (event.text != Key.UpArrow && event.text != Key.DownArrow
+            && event.text != Key.PageUp && event.text != Key.PageDown && event.text != Key.End) { return reject; }
+        let step = event.text == Key.UpArrow ? 28px : event.text == Key.DownArrow ? -28px
+            : event.text == Key.PageUp ? max(32px, reader.visible-height - 28px)
+            : event.text == Key.PageDown ? -max(32px, reader.visible-height - 28px) : 0px;
+        reader.content-y = event.text == Key.End ? -root.vertical-limit
+            : clamp(reader.content-y + step, -root.vertical-limit, 0px);
+        root.reveal();
+        return accept;
+    }
+    function key-up(event: KeyEvent) -> EventResult {
+        if root.activation-key != "" && event.text == root.activation-key {
+            root.activation-key = "";
+            if root.key-line == root.chosen-line && root.is-current(root.key-binding)
+                && root.key-revision == root.gesture-revision && root.key-outer-y == root.outer-scroll-y
+                && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
+                root.commit-current-cue(root.key-line);
             }
-            return reject;
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        accessible-role: groupbox; accessible-label: "Lyrics";
+        // Keep the viewport mounted. Recreate only the actionable focus node
+        // when its seek binding changes; a queued AT action must keep its old binding.
+        for binding in root.seekable-rail ? [root.seek-binding] : []: FocusScope {
+            // Behind the viewport: AccessKit can focus it, but the rail's
+            // TouchArea handles pointer presses and scrolling first.
+            x: reader.x; y: reader.y; width: root.rail-lane; height: reader.height;
+            enabled: root.is-current(binding);
+            accessible-role: slider; accessible-orientation: vertical;
+            accessible-label: "Lyric seek";
+            accessible-description: (root.rail-cue >= 0 ? root.reading-label(root.lines[root.rail-cue]) : "Before the first line")
+                + ". Up and Down select a line; Enter seeks."
+                + (root.horizontal-limit > 0px ? " Left and Right read long lines." : "");
+            accessible-value: LyricSeekScale.cue-ordinal(root.seekable-cues, root.rail-cue);
+            accessible-value-minimum: 1;
+            accessible-value-maximum: root.seekable-cues.length;
+            accessible-value-step: 1;
+            accessible-action-increment => {
+                root.commit-accessible-cue(binding, root.step-seek(root.lines, binding.cutoff, root.rail-cue, true));
+            }
+            accessible-action-decrement => {
+                root.commit-accessible-cue(binding, root.step-seek(root.lines, binding.cutoff,
+                    root.rail-cue < 0 ? root.first-seekable : root.rail-cue, false));
+            }
+            accessible-action-set-value(value) => {
+                if value.is-float() {
+                    let ordinal = round(clamp(value.to-float(), 1, root.seekable-cues.length));
+                    root.commit-accessible-cue(binding, root.seekable-cues[ordinal - 1]);
+                }
+            }
+            changed has-focus => { if self.enabled { root.focus-changed(self.has-focus); } }
+            key-pressed(event) => { self.enabled ? root.key-down(event) : reject }
+            key-released(event) => { self.enabled ? root.key-up(event) : reject }
+            property <bool> focus-requested: self.enabled && root.focus-request != root.focus-delivered;
+            function focus-if-requested() {
+                if self.focus-requested { root.focus-delivered = root.focus-request; self.focus(); }
+            }
+            init => { self.focus-if-requested(); }
+            changed focus-requested => { self.focus-if-requested(); }
         }
         if !root.has-lyrics: Caption {
             x: root.edge; y: root.heading-height;
@@ -242,37 +323,38 @@ component LyricsReader inherits Rectangle {
                     padding-right: root.edge;
                     Text {
                         text: root.lyrics; color: Theme.text;
-                        font-size: root.verse-size; font-weight: 500; wrap: no-wrap;
+                        font-family: "JetBrains Mono"; font-size: root.verse-size; font-weight: 500; wrap: no-wrap;
                         accessible-role: text; accessible-label: self.text;
                     }
                 }
-                for line[index] in root.lines: lyric-row := Rectangle {
-                    property <bool> timed: line.sung && line.start-ms >= 0;
-                    property <bool> current: self.timed && index == root.active-line;
-                    property <bool> seekable: root.line-can-seek(line);
-                    property <bool> chosen: self.seekable && reading-focus.has-focus && index == root.chosen-line;
-                    property <bool> hovered: pointer.enabled && pointer.has-hover;
-                    property <string> timestamp-label: self.timed ? root.lyric-time(line.start-ms) : "";
-                    property <string> reading-label: self.timed ? line.text + ", starts at " + self.timestamp-label : line.text;
-                    property <length> row-inset: 3px;
-                    // The marker is centered on the first text line, even for an
-                    // authored cue with hard breaks. Both it and the tint scroll with this row.
-                    property <length> marker-y: 5px + line-sample.preferred-height / 2;
+                for row[index] in root.cue-layout: lyric-row := Rectangle {
+                    property <TimedLyricLine> line: root.lines[index];
+                    property <bool> current: index == root.position.current;
+                    property <bool> seekable: root.line-can-seek(self.line);
+                    property <bool> chosen: self.seekable && root.has-reading-focus && index == root.chosen-line;
+                    property <bool> hovered: (pointer.enabled && pointer.has-hover) || index == root.dragged-line;
+                    property <string> reading-label: root.reading-label(self.line);
+                    property <length> row-inset: 1px;
                     preferred-width: root.verse-x + measure.preferred-width + root.trailing-lane;
-                    height: max(line-sample.preferred-height, measure.preferred-height) + 10px;
+                    height: row.height;
                     // Playback emphasis cannot resize the scroller or move a hit target.
-                    measure := Text {
+                    measure := VerticalLayout {
                         visible: false;
-                        text: line.text; font-size: root.verse-size; font-weight: 700; wrap: no-wrap;
+                        for word-line in row.lines: Text {
+                            text: word-line; font-family: "JetBrains Mono"; font-size: root.verse-size;
+                            font-weight: 700; wrap: no-wrap;
+                        }
                     }
-                    if self.seekable: Rectangle {
+                    for binding in self.seekable ? [root.seek-binding] : []: Rectangle {
                         accessible-role: button;
                         accessible-label: lyric-row.reading-label;
                         accessible-description: lyric-row.current ? "Current line" : "";
                         accessible-item-selectable: true;
                         accessible-item-selected: lyric-row.chosen;
                         accessible-action-default => {
-                            if lyric-row.seekable { root.seek-line(index, root.seek-room, root.seek-snapshot); }
+                            if root.is-current(binding) && lyric-row.seekable {
+                                root.seek-line(index, binding.room, binding.snapshot);
+                            }
                         }
                     }
                     if !self.seekable: Rectangle {
@@ -291,53 +373,31 @@ component LyricsReader inherits Rectangle {
                             root.reveal();
                         }
                     }
-                    row-fill := Rectangle {
-                        x: lyric-row.row-inset - reader.content-x; y: 2px;
-                        width: max(0px, reader.visible-width - 2 * lyric-row.row-inset); height: max(0px, parent.height - 4px);
+                    Rectangle {
+                        x: root.rail-lane + lyric-row.row-inset - reader.content-x; y: 2px;
+                        width: max(0px, reader.visible-width - root.rail-lane - 2 * lyric-row.row-inset);
+                        height: max(0px, parent.height - 4px);
                         border-radius: Theme.control-radius;
                         background: lyric-row.current ? Theme.primary.with-alpha(0.11)
+                            : lyric-row.chosen ? Theme.tertiary.with-alpha(0.11)
                             : lyric-row.hovered ? Theme.raised : transparent;
-                    }
-                    // The timeline is laid out in each row, never in proportion to elapsed time.
-                    // Only sung cues have a timestamp and dot; an authored blank cue has neither.
-                    Rectangle {
-                        x: root.rail-x - reader.content-x; width: 1px; height: parent.height;
-                        background: index < root.active-line ? Theme.primary.with-alpha(0.52) : Theme.line;
-                        if lyric-row.current: Rectangle {
-                            width: 1px; height: lyric-row.marker-y; background: Theme.primary.with-alpha(0.52);
-                        }
-                    }
-                    if lyric-row.timed: timestamp := Text {
-                        x: root.edge - reader.content-x; y: lyric-row.marker-y - self.height / 2;
-                        width: root.time-width; height: self.preferred-height;
-                        text: lyric-row.timestamp-label; horizontal-alignment: right;
-                        font-size: root.time-size; font-weight: lyric-row.current ? 700 : 500;
-                        color: lyric-row.current ? Theme.primary : Theme.muted;
-                        accessible-role: none;
-                    }
-                    if lyric-row.timed: marker := Rectangle {
-                        width: lyric-row.current ? 9px : 6px; height: self.width;
-                        x: root.rail-x + (1px - self.width) / 2 - reader.content-x;
-                        y: lyric-row.marker-y - self.height / 2;
-                        border-radius: self.width / 2;
-                        background: lyric-row.current ? Theme.primary : Theme.subtle;
                     }
                     Rectangle {
                         x: root.verse-x - reader.content-x;
                         width: max(0px, reader.visible-width - root.verse-x - root.trailing-lane);
                         height: parent.height; clip: true;
-                        words := Text {
-                            x: reader.content-x; y: 5px;
-                            width: measure.preferred-width; height: measure.preferred-height;
-                            text: line.text;
-                            color: lyric-row.current || lyric-row.hovered ? Theme.text : Theme.muted;
-                            font-size: root.verse-size; font-weight: lyric-row.current ? 700 : 500;
-                            wrap: no-wrap; accessible-role: none;
+                        words := VerticalLayout {
+                            x: reader.content-x; y: root.cue-padding;
+                            width: measure.preferred-width; height: parent.height - 2 * self.y;
+                            for word-line in row.lines: Text {
+                                text: word-line;
+                                height: root.line-height;
+                                color: lyric-row.current || lyric-row.hovered || lyric-row.chosen ? Theme.text : Theme.muted;
+                                font-family: "JetBrains Mono"; font-size: root.verse-size;
+                                font-weight: lyric-row.current ? 700 : 500;
+                                vertical-alignment: center; wrap: no-wrap; accessible-role: none;
+                            }
                         }
-                    }
-                    if self.chosen: Rectangle {
-                        x: row-fill.x; y: row-fill.y; width: row-fill.width; height: row-fill.height;
-                        border-width: 2px; border-color: Theme.tertiary; border-radius: Theme.control-radius;
                     }
                     pointer := TouchArea {
                         // Keep the existing words-only hit region, clipped to the reading lane.
@@ -400,6 +460,88 @@ component LyricsReader inherits Rectangle {
                     }
                 }
             }
+            // One track in the vertically scrolling content; the inverse pan
+            // keeps the lane fixed while the words move horizontally behind it.
+            if root.first-timed >= 0 && root.last-timed < root.cue-layout.length: Rectangle {
+                x: root.rail-x - self.width / 2 - reader.content-x;
+                y: verses.y + root.rail-start; width: 4px; height: max(self.width, root.rail-end - root.rail-start);
+                border-radius: self.width / 2;
+                background: root.rail-focused ? Theme.tertiary.with-alpha(0.36) : Theme.subtle.with-alpha(0.38);
+                if root.rail-cue >= 0 && root.rail-cue < root.cue-layout.length: Rectangle {
+                    x: 0px; y: 0px; width: parent.width; height: max(0px, root.rail-value - root.rail-start);
+                    border-radius: self.width / 2; background: root.rail-accent;
+                }
+                if root.rail-cue >= 0 && root.rail-cue < root.cue-layout.length: Rectangle {
+                    x: (parent.width - self.width) / 2; y: root.rail-value - root.rail-start - self.height / 2;
+                    width: 11px; height: self.width; border-radius: self.width / 2; background: root.rail-accent;
+                }
+            }
+            if root.seekable-rail: rail-pointer := TouchArea {
+                x: -reader.content-x;
+                y: verses.y + root.cue-layout[root.first-seekable].center - 10px;
+                width: root.rail-lane;
+                height: root.cue-layout[root.last-seekable].center - root.cue-layout[root.first-seekable].center + 20px;
+                mouse-cursor: MouseCursor.pointer;
+                property <int> revision: -1;
+                property <string> down-room;
+                property <string> down-occurrence;
+                property <string> down-snapshot;
+                property <int> down-cutoff;
+                property <length> down-outer-y;
+                property <length> down-pan;
+                property <length> origin-x;
+                property <length> origin-y;
+                pure function still-current() -> bool {
+                    return root.seekable-rail && self.revision == root.gesture-revision
+                        && self.down-room == root.seek-room && self.down-occurrence == root.seek-occurrence
+                        && self.down-snapshot == root.seek-snapshot && self.down-cutoff == root.seek-before-ms
+                        && self.down-outer-y == root.outer-scroll-y && self.down-pan == reader.content-x
+                        && self.origin-x == self.absolute-position.x && self.origin-y == self.absolute-position.y;
+                }
+                pure function in-viewport() -> bool {
+                    let y = self.absolute-position.y + self.mouse-y - reader.absolute-position.y;
+                    return self.mouse-x >= 0px && self.mouse-x < self.width && y >= 0px && y < reader.visible-height;
+                }
+                function preview() {
+                    root.dragged-line = self.in-viewport()
+                        ? LyricSeekScale.nearest-cue(root.lines, root.cue-layout, root.seek-before-ms, self.y + self.mouse-y - verses.y)
+                        : -1;
+                }
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down {
+                        self.revision = -1;
+                        // As on the words, cancelled touch taps cannot be distinguished
+                        // from touch releases in this Slint version. Leave them to scrolling.
+                        if event.button == PointerEventButton.left && event.touch-finger-id == 0 && self.in-viewport() {
+                            root.take-focus();
+                            root.chosen-line = -1;
+                            self.revision = root.gesture-revision;
+                            self.down-room = root.seek-room;
+                            self.down-occurrence = root.seek-occurrence;
+                            self.down-snapshot = root.seek-snapshot;
+                            self.down-cutoff = root.seek-before-ms;
+                            self.down-outer-y = root.outer-scroll-y;
+                            self.down-pan = reader.content-x;
+                            self.origin-x = self.absolute-position.x;
+                            self.origin-y = self.absolute-position.y;
+                            self.preview();
+                        }
+                    } else if event.kind == PointerEventKind.up {
+                        if event.button == PointerEventButton.left && event.touch-finger-id == 0 && self.still-current() {
+                            self.preview();
+                            root.commit-current-cue(root.dragged-line);
+                        }
+                        self.revision = -1;
+                        root.dragged-line = -1;
+                    } else if event.kind == PointerEventKind.cancel {
+                        self.revision = -1;
+                        root.dragged-line = -1;
+                    } else if event.kind == PointerEventKind.move && event.touch-finger-id == 0 && self.still-current() {
+                        self.preview();
+                    }
+                }
+                scroll-event(_) => { root.cancel-presses(); return reject; }
+            }
             if reader.content-x != 0px && root.lyrics != "": Rectangle {
                 x: -reader.content-x; y: verses.y; width: root.edge; height: verses.height;
                 background: Theme.panel;
@@ -422,10 +564,22 @@ component LyricsReader inherits Rectangle {
             content-x <=> reader.content-x;
             take-reading-focus => { root.take-focus(); }
         }
-        if reading-focus.has-focus: Rectangle {
+        if browse-focus.has-focus: Rectangle {
             x: 6px; y: root.heading-y; width: heading.preferred-width + root.edge; height: root.heading-line;
             border-width: 2px; border-color: Theme.tertiary; border-radius: 5px;
         }
+    }
+    browse-focus := FocusScope {
+        width: root.width; height: root.height;
+        enabled: root.active && !root.seekable-rail;
+        focus-on-click: false;
+        accessible-role: groupbox; accessible-label: "Browse lyrics";
+        accessible-description: !root.has-lyrics ? root.status
+            : root.horizontal-limit > 0px ? "Use Left and Right arrows to read long lines" : "";
+        accessible-enabled: self.enabled;
+        changed has-focus => { if !root.seekable-rail { root.focus-changed(self.has-focus); } }
+        key-pressed(event) => { root.key-down(event) }
+        key-released(event) => { root.key-up(event) }
     }
 }
 
@@ -444,7 +598,7 @@ export component NowPlaying inherits Rectangle {
     in property <string> lyrics-text;
     in property <[TimedLyricLine]> lyrics-lines;
     in property <string> lyrics-attribution;
-    in property <int> active-lyric-line: -1;
+    in property <LyricPosition> lyric-position: { current: -1, played: -1 };
     in property <string> lyrics-status;
     in property <int> lyric-seek-before-ms;
     in property <string> lyric-seek-room;
@@ -606,7 +760,7 @@ export component NowPlaying inherits Rectangle {
                 track-id: root.track-id; lyrics: root.offline ? "" : root.lyrics-text;
                 lines: root.offline ? [] : root.lyrics-lines;
                 attribution: root.offline ? "" : root.lyrics-attribution;
-                active-line: root.active-lyric-line;
+                position: root.lyric-position;
                 seek-before-ms: root.lyric-seek-before-ms;
                 seek-room: root.lyric-seek-room;
                 seek-occurrence: root.lyric-seek-occurrence;

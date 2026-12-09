@@ -77,7 +77,8 @@ fn horizontal_run(
 }
 
 fn reader_ink(image: &RgbaImage) -> Rect {
-    // Locate the compact focus outline and the editorial reader's divider.
+    // This fixture has no seek authority. Locate the read-only reader's
+    // keyboard focus outline and divider.
     let ring = mask_bounds(image, |_, y, p| (120..DOCK_TOP).contains(&y) && *p == FOCUS)
         .expect("Lyrics shortcut did not paint the reader's keyboard focus ring");
     assert!(
@@ -123,8 +124,8 @@ fn lines(image: &RgbaImage, reader: Rect) -> Vec<Rect> {
 }
 
 fn timed_lines(image: &RgbaImage, [left, top, right, bottom]: Rect) -> Vec<Rect> {
-    // Ignore timestamp digits and the marker in the fixed leading lane.
-    scan_lines(image, [left + 64, top, right, bottom], 165)
+    // Ignore the seekbar in the fixed leading lane.
+    scan_lines(image, [left + 41, top, right, bottom], 165)
 }
 
 fn scan_lines(image: &RgbaImage, [left, top, right, bottom]: Rect, min_ink: u8) -> Vec<Rect> {
@@ -331,17 +332,18 @@ fn thumb(image: &RgbaImage, reader: Rect) -> Rect {
 
 fn overflow_playhead(ui: &AppWindow, base: &Path, reader: Rect, row: Rect) {
     ui.set_elapsed(3.0 * (FIRST.len() + 1) as f32);
-    let marker = |frame: &RgbaImage| {
-        let region = [reader[0] + 48, row[1] - 8, reader[0] + 64, row[3] + 8];
+    let playhead = |frame: &RgbaImage| {
+        let region = [reader[0] + 12, row[1] - 8, reader[0] + 30, row[3] + 8];
         mask_bounds(frame, |x, y, p| {
             (region[0]..region[2]).contains(&x)
                 && (region[1]..region[3]).contains(&y)
-                && *p == ACCENT
+                && *p == MUTED
         })
-        .expect("long current line lacks its leading marker")
+        .filter(|bounds| bounds[2] - bounds[0] >= 7)
+        .expect("long current line lacks a read-only seek thumb")
     };
     let before = frame(ui);
-    let anchored = marker(&before);
+    let anchored = playhead(&before);
     let resting_thumb = thumb(&before, reader);
     assert!(!ui.get_playing());
     shot(base, "active-long-before", &before);
@@ -352,9 +354,9 @@ fn overflow_playhead(ui: &AppWindow, base: &Path, reader: Rect, row: Rect) {
     let panned = frame(ui);
     only_reader(&before, &panned, reader, "active long line keyboard pan");
     assert_eq!(
-        marker(&panned),
+        playhead(&panned),
         anchored,
-        "keyboard pan moved the active marker"
+        "keyboard pan moved the lyric thumb"
     );
     assert!(
         thumb(&panned, reader)[0] > resting_thumb[0] + 20,
@@ -385,9 +387,9 @@ fn overflow_playhead(ui: &AppWindow, base: &Path, reader: Rect, row: Rect) {
     let dragged = frame(ui);
     only_reader(&before, &dragged, reader, "active long line pointer drag");
     assert_eq!(
-        marker(&dragged),
+        playhead(&dragged),
         anchored,
-        "thumb drag moved the active marker"
+        "pan-bar drag moved the lyric thumb"
     );
     assert!(
         thumb(&dragged, reader)[0] > resting_thumb[0] + 300,
@@ -405,7 +407,7 @@ fn overflow_playhead(ui: &AppWindow, base: &Path, reader: Rect, row: Rect) {
         None,
         "Home after drag did not restore the active verse"
     );
-    println!("PASS proportional thumb follows keyboard/drag; paused long-line marker is fixed");
+    println!("PASS proportional pan thumb follows keyboard/drag; the lyric seek thumb is fixed");
 }
 
 fn reading(ui: &AppWindow, base: &Path) {
@@ -415,8 +417,13 @@ fn reading(ui: &AppWindow, base: &Path) {
     assert!(
         has_color(
             &focused,
-            [reader[0], rows[1][1] - 3, reader[2], rows[1][3] + 3],
-            ACCENT
+            [
+                reader[0] + 12,
+                rows[1][1] - 3,
+                reader[0] + 30,
+                rows[1][3] + 3
+            ],
+            MUTED
         ),
         "paused line never acquired current paint"
     );
