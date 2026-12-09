@@ -18,6 +18,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let weak = ui.as_weak();
     ui.on_density_changed(move |scale| weak.unwrap().set_density_scale(scale));
     let weak = ui.as_weak();
+    ui.on_seekbar_style_changed(move |style| weak.unwrap().set_seekbar_style(style));
+    let weak = ui.as_weak();
     ui.on_crossfade_changed(move |enabled| {
         let ui = weak.unwrap();
         if errors {

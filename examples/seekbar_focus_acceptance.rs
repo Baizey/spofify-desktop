@@ -1,6 +1,14 @@
 //! Disposable native AppWindow fixture: no account, network, audio, or stores.
-//! Run with the software backend in a private scale-1 Cage session; pass a new
-//! directory for before/after PNGs and set the headless output to 1280×685.
+//! Run in a private scale-1 Cage session with a new frames directory:
+//! cargo build --offline --locked --example seekbar_focus_acceptance
+//! runtime=$(mktemp -d /dev/shm/seekbar.XXXXXX)
+//! env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u SLINT_MCP_PORT XDG_RUNTIME_DIR="$runtime" \
+//!   WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_HEADLESS_OUTPUTS=1 SLINT_BACKEND=winit-software \
+//!   cage -d -- sh -c 'wlr-randr --output HEADLESS-1 --custom-mode 1280x685@60Hz && exec "$@"' sh \
+//!   target/debug/examples/seekbar_focus_acceptance /path/to/new-frames
+//! rmdir "$runtime"
+//! For a ~320px seekbar, set the headless mode to 950x685@60Hz and pass
+//! `--narrow` after the frames directory. This runs the paint checks only.
 use image::{Rgba, RgbaImage};
 use slint::platform::{Key, PointerEventButton::Left, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, ModelRc, Timer, VecModel};
@@ -30,7 +38,6 @@ fn frame(ui: &AppWindow) -> RgbaImage {
         .window()
         .take_snapshot()
         .expect("native software snapshot");
-    assert_eq!((pixels.width(), pixels.height()), (1280, 685));
     RgbaImage::from_raw(pixels.width(), pixels.height(), pixels.as_bytes().to_vec()).unwrap()
 }
 
@@ -124,6 +131,96 @@ fn drag(ui: &AppWindow, frames: &Path, label: &str, crop: Crop, x: f32, y: f32, 
     });
 }
 
+fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
+    use PlaybackSeekStyle::*;
+
+    let samples = ui.get_waveform();
+    let styles = [
+        (Plain, "plain"),
+        (CapsuleBars, "capsule-bars"),
+        (Ribbon, "ribbon"),
+        (ThreadedRibbon, "threaded-ribbon"),
+        (Intensity, "intensity"),
+        (SparsePeaks, "sparse-peaks"),
+    ];
+    assert_eq!(ui.get_seekbar_style(), CapsuleBars);
+    ui.set_seekbar_style(Plain);
+    let plain = frame(ui);
+    // The topmost active pixel is part of the thumb, not the thin plain track.
+    let (thumb_x, _) = ink(&plain, dock, PRIMARY)[0];
+    let thumb_core = [thumb_x - 2, SEEK_Y - 2, thumb_x + 3, SEEK_Y + 3];
+    let [x, y, right, bottom] = dock;
+    let mut rendered = Vec::new();
+    for (style, name) in styles {
+        ui.set_seekbar_style(style);
+        let with_samples = frame(ui);
+        assert!(
+            points(thumb_core).all(|(px, py)| *with_samples.get_pixel(px, py) == PRIMARY),
+            "{name}: moved or recolored the shared thumb"
+        );
+        assert!(
+            points([0, 0, plain.width(), plain.height()]).all(|(px, py)| {
+                (px >= x && px < right && py >= y && py < bottom)
+                    || plain.get_pixel(px, py) == with_samples.get_pixel(px, py)
+            }),
+            "{name}: changed paint or geometry outside the seek rail"
+        );
+        let crop = image::imageops::crop_imm(&with_samples, x, y, right - x, bottom - y).to_image();
+        assert!(!rendered.contains(&crop), "{name}: not a distinct paint");
+        crop.save(frames.join(format!("form-{name}.png"))).unwrap();
+        rendered.push(crop);
+
+        ui.set_waveform(Default::default());
+        assert!(
+            frame(ui) == plain,
+            "{name}: missing samples did not paint Plain"
+        );
+        assert_eq!(
+            ui.get_seekbar_style(),
+            style,
+            "{name}: fallback reset selection"
+        );
+        ui.set_waveform(samples.clone());
+    }
+
+    ui.set_page_kind("history".into());
+    ui.set_seekbar_style(Plain);
+    let history = frame(ui);
+    ui.set_seekbar_style(Ribbon);
+    assert!(frame(ui) == history, "waveform painted outside Now Playing");
+    ui.set_page_kind("now".into());
+    ui.set_seekbar_style(Plain);
+    for _ in 0..32 {
+        if *frame(ui).get_pixel(thumb_x, SEEK_Y) == FOCUS {
+            break;
+        }
+        press(ui, Key::Tab);
+    }
+    for ((style, name), resting) in styles.into_iter().zip(rendered) {
+        ui.set_seekbar_style(style);
+        let focused = frame(ui);
+        assert_eq!(
+            *focused.get_pixel(thumb_x, SEEK_Y),
+            FOCUS,
+            "{name}: focus was lost"
+        );
+        let differs = |px, py| resting.get_pixel(px - x, py - y) != focused.get_pixel(px, py);
+        assert!(
+            points([x, y, thumb_x - 8, bottom]).any(|(px, py)| differs(px, py)),
+            "{name}: focus did not recolor the played waveform or track"
+        );
+        assert!(
+            points([thumb_x + 8, y, right, bottom]).all(|(px, py)| !differs(px, py)),
+            "{name}: focus changed paint beyond the shared thumb"
+        );
+    }
+    press(ui, Key::Tab);
+    ui.set_seekbar_style(CapsuleBars);
+    println!(
+        "PASS six distinct seekbar forms, stable thumb and dock, Plain fallback, Now Playing eligibility and focus"
+    );
+}
+
 fn check_timeline(ui: &AppWindow, frames: &Path, label: &str, crop: Crop) -> u32 {
     ui.set_elapsed(96.0);
     let focused = focus(ui, frames, label, crop, PRIMARY, false);
@@ -151,11 +248,13 @@ fn check_timeline(ui: &AppWindow, frames: &Path, label: &str, crop: Crop) -> u32
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let frames = std::env::args_os().nth(1).expect("new frame directory");
-    let frames = std::path::PathBuf::from(frames);
+    let mut args = std::env::args_os().skip(1);
+    let frames = std::path::PathBuf::from(args.next().expect("new frame directory"));
+    let narrow = args.next().is_some_and(|arg| arg == "--narrow");
+    let width = if narrow { 950 } else { 1280 };
     std::fs::create_dir(&frames)?;
     let ui = AppWindow::new()?;
-    ui.set_inspection_width(1280.0);
+    ui.set_inspection_width(width as f32);
     ui.set_inspection_height(685.0);
     ui.set_page_kind("now".into());
     ui.set_signed_in(true);
@@ -168,8 +267,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_elapsed(96.0);
     ui.set_local_volume(0.65);
     ui.set_waveform(ModelRc::new(VecModel::from(
-        (0..72)
-            .map(|i| 0.25 + (i * 7 % 11) as f32 / 15.0)
+        (0..128)
+            .map(|i| {
+                let swell = (0.5 + 0.5 * (i as f32 * 0.18).sin()).powi(3);
+                swell * (0.76 + 0.04 * (i % 7) as f32)
+            })
             .collect::<Vec<_>>(),
     )));
     let weak = ui.as_weak();
@@ -180,6 +282,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let weak = ui.as_weak();
     Timer::single_shot(Duration::from_millis(300), move || {
         let ui = weak.unwrap();
+        assert_eq!(frame(&ui).dimensions(), (width, 685));
+        let dock = if narrow { [235, 637, 715, 665] } else { DOCK };
+        check_styles(&ui, &frames, dock);
+        if narrow {
+            slint::quit_event_loop().unwrap();
+            return;
+        }
         check_timeline(&ui, &frames, "now-dock-waveform", DOCK);
         ui.set_page_kind("history".into());
         let thumb_x = check_timeline(&ui, &frames, "dock", DOCK);
