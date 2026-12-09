@@ -50,6 +50,8 @@ class Wire:
         self.details = []
         self.commands = []
         self.media = []
+        self.waveform_reads = []
+        self.lyric_reads = []
 
     @contextmanager
     def serve(self):
@@ -118,6 +120,17 @@ class Wire:
                             if self.trusted() and self.owned():
                                 return self.reply(dict(items=[dict(ALBUM, relation="release")], total=1,
                                                        offset=0, limit=int(args["limit"][0]), revision=base.REVISION))
+                        if path == f"/api/library/tracks/{TRACK['id']}/waveform":
+                            if self.trusted() and self.owned():
+                                wire.waveform_reads.append(path)
+                                return self.reply(dict(version=1, trackId=TRACK["id"], state="ready",
+                                                       sourceGeneration="source", productVersion="product",
+                                                       algorithmVersion="peak-u8-two-pass-v1-half-up",
+                                                       frames=48000, sampleRate=48000, channels=1,
+                                                       durationSeconds=1, bins=[64, 190, 160, 45] * 512))
+                            return
+                        if path.endswith("/lyrics"):
+                            wire.lyric_reads.append(path)
                         if path.endswith("/audio"):
                             wire.media.append(path)
                             return self.error(404)
@@ -271,6 +284,9 @@ def exercise(window, wire, output):
     direct(dock, 0, "dock")
     window.click("Close play queue")
 
+    waveform_path = f"/api/library/tracks/{TRACK['id']}/waveform"
+    wait("waveform read for the dock outside Now Playing", lambda: waveform_path in wire.waveform_reads, 4)
+    check(not wire.lyric_reads, "dock media demand opened lyrics during browsing")
     window.click("Open Now Playing")
     now = element_type(window.elements(), "NowPlaying")
     plain(now, "now-playing", paint=True)
@@ -299,6 +315,8 @@ def exercise(window, wire, output):
     check(all(set(args) == {"query", "limit"} and args["query"] in [[NAME], [TRACK["name"]]]
               for args in wire.searches), f"unexpected metadata Search: {wire.searches}")
     check(not wire.commands, f"metadata sent a playback or mutation command: {wire.commands}")
+    check(wire.waveform_reads == [waveform_path], f"navigation repeated the waveform read: {wire.waveform_reads}")
+    print("PASS dock fetches waveform while browsing, independently of lyrics and without refetching on navigation")
     check(all(path == f"/api/library/tracks/{TRACK['id']}/audio" for path in wire.media),
           f"unexpected media request: {wire.media}")
     print("PASS rendered History, playlist, Search, Album, dock, queue and Now Playing direct credits")

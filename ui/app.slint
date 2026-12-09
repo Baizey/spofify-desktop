@@ -31,6 +31,7 @@ export struct QueueRow {
 }
 
 export struct TrackLoudness { binding: string, text: string, min-seconds: float, max-seconds: float }
+export struct DockWaveform { track-id: string, binding: string, min-seconds: float, max-seconds: float, samples: [float] }
 export struct PlaylistSourceRestore { y: float, before: int, after: int, control: string, occurrence: string, serial: int }
 export struct PlaylistActions {
     play: bool, queue: bool, offline-action: string, rename: bool, rules: bool, remove-action: string,
@@ -233,7 +234,11 @@ export component AppWindow inherits Window {
     callback seek-lyric(int, string, string);
     pure callback step-lyric-seek([TimedLyricLine], int, int, bool) -> int;
     pure callback resolve-active-lyric([TimedLyricLine], float, float) -> int;
-    in property <[float]> waveform;
+    in property <DockWaveform> dock-waveform;
+    out property <[float]> waveform: root.dock-waveform.track-id == root.now-track-id
+        && root.dock-waveform.binding == root.loudness-source-token
+        && root.duration > 0 && root.duration >= root.dock-waveform.min-seconds
+        && root.duration <= root.dock-waveform.max-seconds ? root.dock-waveform.samples : [];
     in property <string> loudness-source-token;
     in property <TrackLoudness> track-loudness;
     out property <string> current-track-loudness: !root.local-mode && root.loudness-source-token != ""
