@@ -341,6 +341,16 @@ impl Audio {
             })
     }
 
+    /// Silence the trial without waking the parked run or advancing either
+    /// sample clock. A rejected deferred Pause can still adopt this decoder.
+    pub(crate) fn hold_trial(&mut self, hold: bool) {
+        if self.suspended.is_some()
+            && let Some(run) = &self.primary
+        {
+            run.pcm.suspended.store(hold, Ordering::Release);
+        }
+    }
+
     pub(crate) fn commit_trial(&mut self) {
         self.suspended = None;
     }

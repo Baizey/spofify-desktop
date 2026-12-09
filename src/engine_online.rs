@@ -200,7 +200,10 @@ impl Online {
         // Expose Resume without changing that canonical intent or starting audio.
         self.reachable_output().is_some()
             && self.claim_pending.as_ref().map_or_else(
-                || self.visible().is_some_and(|p| p.cursor.desired_playing),
+                || {
+                    self.native.can_defer_trial_pause()
+                        || self.visible().is_some_and(|p| p.cursor.desired_playing)
+                },
                 |pending| pending.target.desired_playing,
             )
     }
@@ -619,6 +622,9 @@ impl Engine {
                         {
                             self.confirm_play_start_load(command.as_ref());
                         }
+                        if cursor_changed && let Some(command) = &command {
+                            self.submit_trial_pause(generation, command);
+                        }
                         if cursor_changed && self.online.claim_pending.take().is_some() {
                             // An already-admitted shared transport update wins
                             // even if it reaches us before the claim repair.
@@ -737,6 +743,15 @@ impl Engine {
                         socket::ResultStatus::Unavailable => "Playback is unavailable.",
                         _ => "",
                     };
+                }
+                if matches!(
+                    result.status,
+                    socket::ResultStatus::Stale
+                        | socket::ResultStatus::Failed
+                        | socket::ResultStatus::Unavailable
+                ) && self.online.native.reject_trial_pause(&result.id)
+                {
+                    self.drive_native(NativeEvent::Tick);
                 }
             }
             EventKind::PickerWriteDropped(id) => {
@@ -1218,10 +1233,13 @@ impl Engine {
         } else {
             action
         };
-        let Some(socket) = &self.socket else {
+        let Some(action) = action.wire() else {
             return;
         };
-        let Some(action) = action.wire() else {
+        if matches!(action, socket::Action::Pause) && self.defer_online_trial_pause() {
+            return;
+        }
+        let Some(socket) = &self.socket else {
             return;
         };
         let Some(basis) = self.online.projection.basis(&action) else {
@@ -1265,6 +1283,53 @@ impl Engine {
                     self.begin_play_start(generation, start, true);
                 }
                 self.action_status = "";
+            }
+            Err(_) => self.action_status = "Playback command was not sent.",
+        }
+    }
+
+    pub(super) fn defer_online_trial_pause(&mut self) -> bool {
+        if self.online_generation().is_some()
+            && self.online.is_owner(&self.device_id)
+            && !self.private_audio()
+            && let Some(audio) = &mut self.audio
+            && self.online.native.defer_trial_pause(audio)
+        {
+            // Pause must not target the old confirmed cursor. Keep both runs
+            // silent until the ordered Play echo identifies the actual visit.
+            self.action_status = "";
+            true
+        } else {
+            false
+        }
+    }
+
+    fn submit_trial_pause(&mut self, transport: Generation, play: &socket::Command) {
+        let action = socket::Action::Pause;
+        let projection = &self.online.projection;
+        if self.online_generation() != Some(transport)
+            || self.private_audio()
+            || !self.online.is_owner(&self.device_id)
+        {
+            return;
+        }
+        let (Some(state), Some(socket)) = (projection.confirmed(), &self.socket) else {
+            return;
+        };
+        if !self.online.native.trial_pause_matches(state, play) {
+            return;
+        }
+        // Never reinterpret the Pause against a projected or placeholder visit.
+        let Some(basis) = projection.basis(&action).filter(|basis| {
+            basis.key == Some(state.cursor.key) && basis.occurrence == state.cursor.occurrence
+        }) else {
+            self.action_status = "Playback command was not sent.";
+            return;
+        };
+        match socket.command(transport, basis.clone(), action.clone()) {
+            Ok(id) => {
+                self.online.projection.register(id.clone(), basis, action);
+                self.online.native.trial_pause_submitted(id);
             }
             Err(_) => self.action_status = "Playback command was not sent.",
         }
@@ -2027,6 +2092,155 @@ mod tests {
         ))));
         assert!(e.online.native.trial_id().is_none());
         assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+    }
+
+    fn play_echo(id: &str, occurrence: &str, key: u64, revision: u64) -> socket::StateUpdate {
+        serde_json::from_value(serde_json::json!({
+            "generation": 1, "revision": revision,
+            "delta": {
+                "queue": {"kind": "replace", "rows": [{"id":"cached", "key":key, "order":1, "intent":"low"}]},
+                "cursor": {"key":key, "occurrence":occurrence, "positionMs":0, "desiredPlaying":true}
+            },
+            "command": {"type":"command", "id":id, "issuedAtMs":1,
+                "basis":{"sessionId":"room", "generation":1, "revision":revision - 1},
+                "action":{"type":"play", "selection":{"kind":"track", "track":{"id":"cached"}}}}
+        })).unwrap()
+    }
+
+    fn audible_trial(
+        e: &mut Engine,
+        peer: &mut socket::TestPeer,
+        pcm: &mut rodio::mixer::MixerSource,
+    ) -> String {
+        e.online_action(Action::Play {
+            selection: player::Selection::Track {
+                track: player::TrackRef {
+                    id: "cached".into(),
+                    ..Default::default()
+                },
+                context: None,
+                ordered_track_ids: None,
+            },
+            shuffle: false,
+        });
+        let play = peer.read().unwrap();
+        assert_eq!(play["action"]["type"], "play");
+        assert!(pcm.by_ref().take(80).any(|s| s != 0.0));
+        play["id"].as_str().unwrap().into()
+    }
+
+    #[tokio::test]
+    async fn pause_holds_provisional_pcm_and_targets_only_the_committed_visit() {
+        let (mut e, mut peer, mut pcm) = start_fixture();
+        e.tick_with_event(Some(start_event(EventKind::State(play_echo(
+            "controller:1",
+            "old-visit",
+            1,
+            2,
+        )))));
+        let old = e.online.primary.as_ref().unwrap().0.clone();
+        e.complete_online(old, Some(wav().into()));
+        assert!(pcm.by_ref().take(80).any(|s| s != 0.0));
+        while peer.read().is_some() {}
+        let play = audible_trial(&mut e, &mut peer, &mut pcm);
+        assert!(e.wants_pause());
+        let token = e.room_token().unwrap();
+        e.command(crate::engine::Command::Guarded(token, Action::Pause).scoped(e.epoch));
+        e.online_action(Action::Pause);
+        assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+        assert!(peer.read().is_none(), "never Pause the parked occurrence");
+
+        e.tick_with_event(Some(start_event(EventKind::State(play_echo(
+            &play,
+            "new-visit",
+            2,
+            3,
+        )))));
+        let pause = peer.read().unwrap();
+        assert_eq!(pause["action"]["type"], "pause");
+        assert_eq!(pause["basis"]["occurrence"], "new-visit");
+        assert_eq!(pause["basis"]["key"], 2);
+        assert_eq!(pause["basis"]["revision"], 3);
+        assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+        e.tick();
+        assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+        let echo: socket::Command = serde_json::from_value(pause).unwrap();
+        let mut cursor = e.online.projection.confirmed().unwrap().cursor.clone();
+        cursor.desired_playing = false;
+        e.tick_with_event(Some(start_event(EventKind::State(socket::StateUpdate {
+            generation: 1,
+            revision: 4,
+            delta: socket::PlayerDelta {
+                cursor: Some(cursor),
+                ..Default::default()
+            },
+            command: Some(echo),
+        }))));
+        assert!(!e.wants_pause());
+        assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+    }
+
+    #[tokio::test]
+    async fn guarded_pause_still_fences_a_play_echo_already_in_ingress() {
+        let (mut e, mut peer, mut pcm) = start_fixture();
+        let play = audible_trial(&mut e, &mut peer, &mut pcm);
+        let old_token = e.room_token().unwrap();
+        peer.events
+            .try_send(start_event(EventKind::State(play_echo(
+                &play,
+                "real-visit",
+                1,
+                2,
+            ))))
+            .unwrap();
+        e.command(crate::engine::Command::GuardedToggle(old_token).scoped(e.epoch));
+        let pause = peer.read().unwrap();
+        assert_eq!(pause["action"]["type"], "pause");
+        assert_eq!(pause["basis"]["occurrence"], "real-visit");
+        assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+    }
+
+    #[tokio::test]
+    async fn rejected_deferred_pause_falls_back_to_the_matching_play() {
+        let (mut e, mut peer, mut pcm) = start_fixture();
+        let play = audible_trial(&mut e, &mut peer, &mut pcm);
+        let run = e.audio.as_ref().unwrap().run_identity();
+        e.online_action(Action::Pause);
+        assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+        let socket = e.socket.as_ref().unwrap();
+        while socket.sync(START_TRANSPORT).is_ok() {}
+        e.tick_with_event(Some(start_event(EventKind::State(play_echo(
+            &play,
+            "real-visit",
+            1,
+            2,
+        )))));
+        assert_eq!(e.action_status, "Playback command was not sent.");
+        assert_eq!(e.audio.as_ref().unwrap().run_identity(), run);
+        assert!(pcm.by_ref().take(80).any(|s| s != 0.0));
+        assert!(
+            !std::iter::from_fn(|| peer.read()).any(|message| message["action"]["type"] == "pause")
+        );
+    }
+
+    #[tokio::test]
+    async fn unrelated_play_is_not_paused_even_when_it_selects_the_same_recording() {
+        let (mut e, mut peer, mut pcm) = start_fixture();
+        let _ = audible_trial(&mut e, &mut peer, &mut pcm);
+        e.online_action(Action::Pause);
+        assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+        e.tick_with_event(Some(start_event(EventKind::State(play_echo(
+            "controller:1",
+            "other-visit",
+            1,
+            2,
+        )))));
+        assert!(
+            !std::iter::from_fn(|| peer.read()).any(|message| message["action"]["type"] == "pause")
+        );
+        let current = e.online.primary.as_ref().unwrap().0.clone();
+        e.complete_online(current, Some(wav().into()));
+        assert!(pcm.by_ref().take(80).any(|s| s != 0.0));
     }
 
     #[tokio::test]

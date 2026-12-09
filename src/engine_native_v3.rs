@@ -114,6 +114,23 @@ struct Trial {
     track_id: String,
     run: u64,
     fence: Arc<TrialFence>,
+    pause: TrialPause,
+}
+
+#[derive(Default)]
+enum TrialPause {
+    #[default]
+    None,
+    Requested,
+    Submitted(String),
+}
+
+/// The exact Play was confirmed and Pause was admitted. Don't start that
+/// occurrence while waiting for the authoritative Pause or its rejection.
+struct PauseHold {
+    id: String,
+    cursor: Cursor,
+    fence: Arc<TrialFence>,
 }
 
 /// The exact live binding is needed before confirmation. A confirmed run can
@@ -145,6 +162,10 @@ impl TrialFence {
                 || (Instant::now() < self.deadline && (self.connected)()))
     }
 
+    fn bound(&self) -> bool {
+        (self.owner)() && (self.connected)()
+    }
+
     fn restore(&self, audio: &mut Audio) {
         if (self.owner)() {
             audio.cancel_trial();
@@ -160,6 +181,16 @@ impl Trial {
             && row.id == self.track_id
             && matches_play_selection(&command.action, row)
     }
+
+    fn commits(&self, state: &State, command: Option<&Command>, prior: Option<&State>) -> bool {
+        state.cursor.desired_playing
+            && state.cursor.position_ms == 0
+            && state.cursor.occurrence.is_some()
+            && prior.is_some_and(|prior| !same_visit(&prior.cursor, &state.cursor))
+            && command
+                .zip(state.current())
+                .is_some_and(|(command, row)| self.matches(command, row))
+    }
 }
 
 #[derive(Default)]
@@ -169,6 +200,7 @@ pub(crate) struct NativeV3 {
     confirmed: Option<State>,
     active: Option<Active>,
     trial: Option<Trial>,
+    pause_hold: Option<PauseHold>,
     pending: Option<Pending>,
     offered: Option<Offered>,
     waiting: Option<String>,
@@ -216,6 +248,7 @@ impl NativeV3 {
             || self.scope.is_none()
             || self.pending.is_some()
             || self.trial.is_some()
+            || self.pause_hold.is_some()
             || !fence.audible()
         {
             return;
@@ -229,6 +262,7 @@ impl NativeV3 {
                 id,
                 track_id,
                 fence,
+                pause: TrialPause::None,
                 run: audio
                     .run_identity()
                     .expect("successful trial has a native run"),
@@ -238,6 +272,51 @@ impl NativeV3 {
 
     pub(crate) fn trial_id(&self) -> Option<&str> {
         self.trial.as_ref().map(|trial| trial.id.as_str())
+    }
+
+    pub(crate) fn can_defer_trial_pause(&self) -> bool {
+        self.trial.as_ref().is_some_and(|trial| trial.fence.bound())
+    }
+
+    pub(crate) fn defer_trial_pause(&mut self, audio: &mut Audio) -> bool {
+        let Some(trial) = self
+            .trial
+            .as_mut()
+            .filter(|trial| trial.fence.bound() && audio.run_identity() == Some(trial.run))
+        else {
+            return false;
+        };
+        if matches!(trial.pause, TrialPause::None) {
+            audio.hold_trial(true);
+            trial.pause = TrialPause::Requested;
+        }
+        true
+    }
+
+    pub(crate) fn trial_pause_matches(&self, state: &State, command: &Command) -> bool {
+        self.trial.as_ref().is_some_and(|trial| {
+            matches!(trial.pause, TrialPause::Requested)
+                && trial.fence.bound()
+                && trial.commits(state, Some(command), self.confirmed.as_ref())
+        })
+    }
+
+    pub(crate) fn trial_pause_submitted(&mut self, id: String) {
+        if let Some(trial) = &mut self.trial {
+            trial.pause = TrialPause::Submitted(id);
+        }
+    }
+
+    pub(crate) fn reject_trial_pause(&mut self, id: &str) -> bool {
+        if self
+            .pause_hold
+            .as_ref()
+            .is_some_and(|hold| hold.id == id && hold.fence.bound())
+        {
+            self.pause_hold = None;
+            return true;
+        }
+        false
     }
 
     pub(crate) fn cancel_trial(&mut self, audio: &mut Audio, id: Option<&str>) {
@@ -271,12 +350,41 @@ impl NativeV3 {
         let current = &state.cursor;
         let row = row(state, current.key);
         let id = row.map(|r| r.id.as_str());
-        if let Some(trial) = self.trial.take() {
+        if self.pause_hold.as_ref().is_some_and(|hold| {
+            !same_scope
+                || !same_visit(&hold.cursor, current)
+                || !current.desired_playing
+                || (cx.snapshot && !hold.fence.bound())
+                || cx.command.is_some_and(|c| interrupts_play(&c.action))
+        }) {
+            self.pause_hold = None;
+        }
+        if let Some(mut trial) = self.trial.take() {
             let live = same_scope
                 && !cx.snapshot
                 && audio.run_identity() == Some(trial.run)
                 && audio.trial_is_live();
-            if live
+            let committing_pause = same_scope
+                && !cx.snapshot
+                && !matches!(trial.pause, TrialPause::None)
+                && trial.commits(state, cx.command, self.confirmed.as_ref());
+            if committing_pause && !(trial.fence.owner)() {
+                // The socket may have decoded demotion while this echo was
+                // being applied. Neither fallback nor rollback is authorized.
+                audio.clear();
+                return work;
+            }
+            if committing_pause && let TrialPause::Submitted(id) = std::mem::take(&mut trial.pause)
+            {
+                self.pause_hold = Some(PauseHold {
+                    id,
+                    cursor: current.clone(),
+                    fence: trial.fence.clone(),
+                });
+                // Don't relabel the paused decoder or revive the parked visit.
+                // Normal reconciliation records the new intent without starting PCM.
+                audio.stop();
+            } else if live
                 && current.desired_playing
                 && current.position_ms == 0
                 && cx
@@ -284,6 +392,8 @@ impl NativeV3 {
                     .zip(row)
                     .is_some_and(|(command, row)| trial.matches(command, row))
             {
+                // If Pause could not be admitted, adopt the same run normally.
+                audio.hold_trial(false);
                 trial.fence.committed.store(true, Ordering::Release);
                 audio.commit_trial();
                 self.retire_primary(&mut work);
@@ -303,8 +413,11 @@ impl NativeV3 {
                 self.drive(cx, audio, &mut work);
                 self.make_report(cx, audio, &mut work);
                 return work;
-            }
-            if live
+            } else if (live
+                || (!cx.snapshot
+                    && same_scope
+                    && matches!(trial.pause, TrialPause::Requested)
+                    && trial.fence.bound()))
                 && self
                     .confirmed
                     .as_ref()
@@ -314,8 +427,11 @@ impl NativeV3 {
                 self.confirmed = Some(state.clone());
                 self.trial = Some(trial);
                 return work;
+            } else if committing_pause {
+                audio.stop();
+            } else {
+                trial.fence.restore(audio);
             }
-            trial.fence.restore(audio);
         }
         let command = cx.command.filter(|c| {
             matches!(
@@ -464,8 +580,10 @@ impl NativeV3 {
         let mut work = Vec::new();
         if self.enter(cx, audio, &mut work) && self.confirmed.is_some() {
             if matches!(cx.mode, Mode::Detached) || self.same_scope(cx) {
-                if self.trial.is_some() {
-                    if audio.trial_is_live() {
+                if let Some(trial) = &self.trial {
+                    if audio.trial_is_live()
+                        || (matches!(trial.pause, TrialPause::Requested) && trial.fence.bound())
+                    {
                         return work;
                     }
                     self.cancel_trial(audio, None);
@@ -494,6 +612,7 @@ impl NativeV3 {
         let Some(c) = cx.command.filter(|c| conditional(&c.action)) else {
             return work;
         };
+        self.pause_hold = None;
         self.cancel_trial(audio, None);
         // Sample here as well as on tick. An EOF between ticks must not let
         // either action target a visit that has already ended.
@@ -1006,6 +1125,7 @@ impl NativeV3 {
                         return false;
                     }
                     self.reset_reports();
+                    self.pause_hold = None;
                     self.stream_handoff = false;
                     self.skip_remaining = 0;
                     self.binding = Some(connection_id.to_owned());
@@ -1020,6 +1140,14 @@ impl NativeV3 {
             }
             Mode::Detached => {
                 self.cancel_trial(audio, None);
+                if self.pause_hold.take().is_some()
+                    && let Some(active) = &mut self.active
+                {
+                    // The write cannot be replayed, but the detached visit can
+                    // honor the user's already-silent exact occurrence locally.
+                    active.cursor.desired_playing = false;
+                    active.phase = Phase::Anchored;
+                }
                 if self.binding.take().is_some() {
                     self.reset_reports();
                     self.pending = None;
@@ -1208,6 +1336,9 @@ impl NativeV3 {
     }
 
     fn drive(&mut self, cx: Context<'_>, audio: &mut Audio, work: &mut Vec<Work>) {
+        if self.pause_hold.is_some() {
+            return;
+        }
         let Some(a) = &self.active else { return };
         let Some(state) = &self.confirmed else { return };
         let current = a.track_id.clone();
@@ -1397,7 +1528,7 @@ impl NativeV3 {
     }
 
     fn make_report(&self, cx: Context<'_>, audio: &Audio, work: &mut Vec<Work>) {
-        if !matches!(cx.mode, Mode::Owner { .. }) {
+        if !matches!(cx.mode, Mode::Owner { .. }) || self.pause_hold.is_some() {
             return;
         }
         if self.applied_conditional.is_none()
