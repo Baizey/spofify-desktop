@@ -7,6 +7,8 @@ import { ReorderList, ReorderRow } from "reorder.slint";
 import { ArtistCredit } from "credits.slint";
 import { Editor, SignInView } from "forms.slint";
 import { DockLayout, PlayerBar } from "playback.slint";
+import { PlaybackSeekStyle } from "seekbar-form.slint";
+export { PlaybackSeekStyle }
 import { DeviceRow } from "output-picker.slint";
 import { NowPlaying, TimedLyricLine } from "now-playing.slint";
 import { Settings } from "settings.slint";
@@ -253,6 +255,8 @@ export component AppWindow inherits Window {
     callback crossfade-changed(bool);
     in property <float> density-scale: 1.0;
     callback density-changed(float);
+    in property <PlaybackSeekStyle> seekbar-style: PlaybackSeekStyle.capsule-bars;
+    callback seekbar-style-changed(PlaybackSeekStyle);
 
     in property <string> room-token;
     in property <string> media-track-token;
@@ -1042,6 +1046,8 @@ export component AppWindow inherits Window {
                                 scale: root.density-scale;
                                 sign-out => { root.sign-out(); } toggle-offline => { root.flip-offline(); }
                                 density-changed(scale) => { root.density-changed(scale); }
+                                seekbar-style: root.seekbar-style;
+                                seekbar-style-changed(style) => { root.seekbar-style-changed(style); }
                                 focused(y, h) => { catalog-scroll.reveal(catalog.y + self.y + y, h); }
                             }
                             if root.is-history && !root.history-show-top && root.browse-rows.length == 0 && !root.page-busy && !root.page-error: VerticalLayout {
@@ -1668,7 +1674,7 @@ export component AppWindow inherits Window {
             title-focus-serial: shell.dock-title-focus-serial;
             status: root.playback-status;
             artwork: root.cover-art; elapsed: root.elapsed; duration: root.duration;
-            waveform: root.waveform;
+            waveform: root.waveform; seekbar-style: root.seekbar-style;
             can-seek: root.can-seek && (!root.local-mode || root.local-playback);
             playing: root.wants-pause; can-toggle: root.can-control && (!root.local-mode || root.local-playback);
             can-skip: root.local-playback ? root.can-control : root.remote-controls;

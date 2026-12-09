@@ -131,7 +131,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let (auth_tx, auth_rx) = mpsc::unbounded_channel();
     ui.set_busy(true);
     ui.set_restoring_login(true);
-    preferences::install_density(&ui);
+    preferences::install_appearance(&ui);
     let (master_gain, _volume_writer) = preferences::install_local_volume(&ui);
     let output = engine::OutputPreferences {
         crossfade_enabled: preferences::install_playback(&ui),

@@ -1,0 +1,153 @@
+import { Theme } from "theme.slint";
+
+export enum PlaybackSeekStyle { plain, capsule-bars, ribbon, threaded-ribbon, intensity, sparse-peaks }
+
+// Paint only: the native slider underneath still owns focus and all input.
+export component SeekBarForm inherits Rectangle {
+    in property <PlaybackSeekStyle> style: PlaybackSeekStyle.capsule-bars;
+    in property <[float]> waveform;
+    in property <float> ratio;
+    in property <bool> position-known;
+    in property <color> accent;
+    in property <color> thumb-color;
+
+    property <length> inset: 8px;
+    property <length> rail-width: max(0px, root.width - 2 * root.inset);
+    property <length> played-width: root.position-known ? root.rail-width * root.ratio : 0px;
+    property <length> center: root.height / 2;
+    property <PlaybackSeekStyle> form: root.waveform.length == 0 ? PlaybackSeekStyle.plain : root.style;
+    property <length> slot: root.rail-width / max(1, root.waveform.length);
+    property <length> baseline: root.center + 5.5px;
+    property <bool> filled-ribbon: root.form == PlaybackSeekStyle.ribbon;
+    property <bool> threaded: root.form == PlaybackSeekStyle.threaded-ribbon;
+    property <string> curve: root.filled-ribbon
+        ? root.trace(-1) + " L " + root.point(root.waveform.length + 1, 1) + root.contour(1, -1) + " Z"
+        : root.threaded ? root.trace(-1) + root.trace(-0.5) + root.trace(0) + root.trace(0.5) + root.trace(1) : "";
+
+    pure function peak(index: int) -> float {
+        return clamp(root.waveform[clamp(index, 0, root.waveform.length - 1)], 0, 1);
+    }
+
+    // Tie the curve knots to the bar centers, repeating the end samples at
+    // the rail bounds. Smooth local peaks for the continuous ribbon forms.
+    pure function knot-x(knot: int) -> float {
+        return clamp((knot - 0.5) * root.slot, 0px, root.rail-width) / 1px;
+    }
+    pure function knot-y(knot: int, strand: float) -> float {
+        let envelope = (root.peak(knot - 2) + 2 * root.peak(knot - 1) + root.peak(knot)) / 4;
+        let amplitude = root.filled-ribbon ? 2 + 6 * envelope : 4.5 + 4.5 * envelope;
+        return root.center / 1px + strand * amplitude;
+    }
+    pure function point(knot: int, strand: float) -> string {
+        return root.knot-x(knot) + " " + root.knot-y(knot, strand);
+    }
+    pure function trace(strand: float) -> string {
+        return " M " + root.point(0, strand) + root.contour(strand, 1);
+    }
+    // Slint functions cannot loop; join fixed-size chunks into one continuous
+    // path without antialiased tile seams. Desktop supplies at most 128 peaks.
+    pure function segment(from: int, strand: float, direction: int) -> string {
+        let to = from + direction;
+        if min(from, to) < 0 || max(from, to) > root.waveform.length + 1 { return ""; }
+        let middle-x = (root.knot-x(from) + root.knot-x(to)) / 2;
+        return " C " + middle-x + " " + root.knot-y(from, strand) + " "
+            + middle-x + " " + root.knot-y(to, strand) + " " + root.point(to, strand);
+    }
+    pure function segments-4(from: int, strand: float, direction: int) -> string {
+        return root.segment(from, strand, direction) + root.segment(from + direction, strand, direction)
+            + root.segment(from + 2 * direction, strand, direction) + root.segment(from + 3 * direction, strand, direction);
+    }
+    pure function segments-16(from: int, strand: float, direction: int) -> string {
+        return root.segments-4(from, strand, direction) + root.segments-4(from + 4 * direction, strand, direction)
+            + root.segments-4(from + 8 * direction, strand, direction) + root.segments-4(from + 12 * direction, strand, direction);
+    }
+    pure function segments-64(from: int, strand: float, direction: int) -> string {
+        return root.segments-16(from, strand, direction) + root.segments-16(from + 16 * direction, strand, direction)
+            + root.segments-16(from + 32 * direction, strand, direction) + root.segments-16(from + 48 * direction, strand, direction);
+    }
+    pure function contour(strand: float, direction: int) -> string {
+        let from = direction > 0 ? 0 : root.waveform.length + 1;
+        return root.segments-64(from, strand, direction) + root.segments-64(from + 64 * direction, strand, direction)
+            + root.segment(from + 128 * direction, strand, direction);
+    }
+
+    // Match the dock surface to conceal the Slider's stock painting, not to
+    // introduce a separate backplate for any form.
+    background: Theme.rail;
+    accessible-role: none;
+
+    if root.form == PlaybackSeekStyle.plain: Rectangle {
+        x: root.inset; y: root.center - self.height / 2; width: root.rail-width; height: 3px;
+        background: Theme.line; border-radius: 2px;
+        Rectangle {
+            x: 0px; width: root.played-width; height: parent.height;
+            background: root.accent; border-radius: 2px;
+        }
+    }
+
+    // Both halves paint the same geometry behind adjacent clips. The waveform
+    // meets the thumb precisely, even if it is between two sample centers.
+    for played in (root.form == PlaybackSeekStyle.plain ? [] : [false, true]): Rectangle {
+        property <color> ink: played ? root.accent : Theme.subtle;
+        property <float> ink-alpha: played ? 1 : 0.54;
+        x: root.inset + (played ? 0px : root.played-width);
+        y: 0px; height: root.height;
+        width: played ? root.played-width : root.rail-width - root.played-width;
+        clip: true;
+        Rectangle {
+            x: played ? 0px : -root.played-width;
+            y: 0px; width: root.rail-width; height: root.height;
+
+            if root.filled-ribbon || root.threaded: Path {
+                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                fit: preserve;
+                commands: root.curve;
+                fill: root.filled-ribbon ? ink.with-alpha(ink-alpha) : transparent;
+                stroke: root.threaded ? ink.with-alpha(ink-alpha) : transparent;
+                stroke-width: 1.15px;
+            }
+            for sample[i] in (root.form == PlaybackSeekStyle.capsule-bars ? root.waveform : []): Rectangle {
+                x: (i + 0.5) * root.slot - self.width / 2;
+                width: min(3.5px, root.slot * 0.70);
+                height: 3px + clamp(sample, 0, 1) * 13px;
+                y: root.center - self.height / 2;
+                border-radius: self.width / 2;
+                background: ink.with-alpha(ink-alpha);
+            }
+            // Peak intensity changes opacity, not hue or thickness. Blend the
+            // start/end values across each slot so the band has no tile edges.
+            for sample[i] in (root.form == PlaybackSeekStyle.intensity ? root.waveform : []): Rectangle {
+                property <float> level: clamp(sample, 0, 1);
+                property <float> start-alpha: ink-alpha * (0.25 + 0.75 * (root.peak(i - 1) + self.level) / 2);
+                property <float> end-alpha: ink-alpha * (0.25 + 0.75 * (self.level + root.peak(i + 1)) / 2);
+                x: i * root.slot; width: root.slot;
+                height: 6px; y: root.center - self.height / 2;
+                background: @linear-gradient(90deg, ink.with-alpha(self.start-alpha), ink.with-alpha(self.end-alpha));
+            }
+            if root.form == PlaybackSeekStyle.sparse-peaks: Rectangle {
+                x: 0px; y: root.baseline; width: root.rail-width; height: 1px;
+                background: ink.with-alpha(0.62 * ink-alpha);
+            }
+            for sample[i] in (root.form == PlaybackSeekStyle.sparse-peaks ? root.waveform : []): Rectangle {
+                property <float> crest: clamp((sample - 0.18) / 0.82, 0, 1);
+                x: (i + 0.5) * root.slot - self.width / 2;
+                width: min(2.5px, root.slot * 0.58);
+                height: 15px * self.crest * self.crest;
+                y: root.baseline - self.height;
+                background: ink.with-alpha(ink-alpha);
+            }
+        }
+    }
+
+    if root.position-known: Rectangle {
+        // Keep the 11px thumb legible against even a full-height ribbon.
+        x: root.inset + root.played-width - self.width / 2;
+        y: root.center - self.height / 2;
+        width: 13px; height: 13px; border-radius: 7px;
+        background: Theme.rail;
+        Rectangle {
+            x: 1px; y: 1px; width: 11px; height: 11px; border-radius: 6px;
+            background: root.thumb-color;
+        }
+    }
+}
