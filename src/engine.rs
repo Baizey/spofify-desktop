@@ -189,6 +189,11 @@ enum Reply {
         request: native::MediaRequest,
         source: Option<crate::audio_input::AudioInput>,
     },
+    PlayStartMedia {
+        epoch: u64,
+        token: u64,
+        source: Option<crate::audio_input::AudioInput>,
+    },
     OfflineMedia {
         epoch: u64,
         operation: u64,
@@ -1780,6 +1785,11 @@ impl Engine {
                 request,
                 source,
             } if self.epoch == epoch => self.complete_online(request, source),
+            Reply::PlayStartMedia {
+                epoch,
+                token,
+                source,
+            } if self.epoch == epoch => self.complete_play_start(token, source),
             _ => {}
         }
     }

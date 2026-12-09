@@ -1,6 +1,6 @@
 //! Playback room actor. The socket binding fences messages; only device ownership
-//! authorizes the native executor. The optimistic controller is never an input
-//! to that executor.
+//! authorizes the native executor. Early native starts use their own admission
+//! and never consume the optimistic controller state.
 use super::{
     DeviceCommand, Engine, PlayerView, QueueEntryView, Reply, artist_subtitle, context_kind,
     metadata_id, native, online_credit_views,
@@ -10,20 +10,21 @@ use crate::{
     audio_input::AudioInput,
     offline,
     personal::{Command as PersonalCommand, Update as PersonalUpdate},
-    playback_sync::Projection,
+    playback_sync::{Projection, interrupts_play, matches_play_selection},
     player::{self, Action, LocalQueue},
     socket::{self, Claim, Event, EventKind, Generation, Link, State},
 };
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const EVENT_DRAIN_LIMIT: usize = 16;
+const PLAY_START_LIMIT: Duration = Duration::from_secs(5);
 
 fn device_kind_glyph(kind: socket::DeviceKind) -> &'static str {
     match kind {
@@ -87,6 +88,18 @@ pub(super) struct Online {
     primary: Option<(native::MediaRequest, tokio::task::JoinHandle<()>)>,
     preview: Option<(native::MediaRequest, tokio::task::JoinHandle<()>)>,
     claim_media: [Option<(native::MediaRequest, Option<AudioInput>)>; 2],
+    start_load: Option<PlayStartLoad>,
+    start_load_adopted: Option<(u64, native::MediaRequest)>,
+}
+
+struct PlayStartLoad {
+    token: u64,
+    transport: Generation,
+    start: socket::PlayStart,
+    deadline: Instant,
+    local_only: bool,
+    committing: bool,
+    task: tokio::task::JoinHandle<()>,
 }
 
 struct PickerTransfer {
@@ -193,11 +206,30 @@ impl Online {
     }
     pub fn cancel_loads(&mut self) {
         self.claim_media = Default::default();
+        self.start_load_adopted = None;
+        self.cancel_start_load(None);
         for (_, task) in self.primary.take().into_iter().chain(self.preview.take()) {
             task.abort();
         }
     }
+    fn cancel_start_load(&mut self, id: Option<&str>) {
+        if self
+            .start_load
+            .as_ref()
+            .is_some_and(|load| id.is_none_or(|id| id == load.start.command_id))
+            && let Some(load) = self.start_load.take()
+        {
+            load.task.abort();
+        }
+    }
     fn cancel(&mut self, request: &native::MediaRequest) {
+        if self
+            .start_load_adopted
+            .as_ref()
+            .is_some_and(|(_, adopted)| adopted == request)
+        {
+            self.start_load_adopted = None;
+        }
         let slot = if request.preview {
             &mut self.preview
         } else {
@@ -330,6 +362,7 @@ impl Engine {
             })
     }
     fn repair(&mut self, generation: Generation) {
+        self.cancel_play_start(None);
         if !self.online.repair_sent
             && self
                 .socket
@@ -387,6 +420,8 @@ impl Engine {
     }
 
     pub(super) fn leave_link(&mut self) {
+        // Never export a speculative run as a detached visit or reattach claim.
+        self.cancel_play_start(None);
         let departed = self.online.transport.take();
         self.disconnect_personal();
         self.online.claim_offer = None;
@@ -526,6 +561,7 @@ impl Engine {
                     self.online.claim_pending = resolving;
                     return;
                 }
+                self.cancel_play_start(None);
                 self.online.gap = false;
                 self.online.repair_sent = false;
                 self.online.refresh_at = None;
@@ -578,6 +614,11 @@ impl Engine {
                         self.repair(generation);
                         self.drive_native(NativeEvent::Tick);
                     } else if outcome.applied() && self.online.projection.revision() == revision {
+                        if cursor_changed
+                            || command.as_ref().is_some_and(|c| interrupts_play(&c.action))
+                        {
+                            self.confirm_play_start_load(command.as_ref());
+                        }
                         if cursor_changed && self.online.claim_pending.take().is_some() {
                             // An already-admitted shared transport update wins
                             // even if it reaches us before the claim repair.
@@ -585,6 +626,15 @@ impl Engine {
                             self.drive_native(NativeEvent::OpeningState(command.as_ref()));
                         } else {
                             self.drive_native(NativeEvent::State(command.as_ref()));
+                        }
+                        if self
+                            .online
+                            .start_load
+                            .as_ref()
+                            .is_some_and(|load| load.committing)
+                        {
+                            // The committed run chose a different, ready source.
+                            self.online.cancel_start_load(None);
                         }
                     }
                 }
@@ -603,7 +653,19 @@ impl Engine {
                         self.retire_saved_claim();
                         self.drive_native(NativeEvent::Snapshot);
                     }
+                    self.cancel_play_start(None);
                     self.drive_native(NativeEvent::Execute(&execute.command));
+                }
+            }
+            EventKind::PlayStart(start) => self.begin_play_start(generation, start, false),
+            EventKind::PlayStartCancel(cancel) => {
+                if self
+                    .online
+                    .projection
+                    .owner()
+                    .is_some_and(|owner| owner.generation == cancel.generation)
+                {
+                    self.cancel_play_start(Some(&cancel.command_id));
                 }
             }
             EventKind::Observation(update) => {
@@ -638,6 +700,9 @@ impl Engine {
                 }
             }
             EventKind::Result(result) => {
+                if result.status.is_terminal() {
+                    self.cancel_play_start(Some(&result.id));
+                }
                 if self
                     .online
                     .claim_pending
@@ -1113,6 +1178,7 @@ impl Engine {
                     socket.picker_select(generation, basis.clone(), owner.clone(), id)
                 }) {
                     Ok(id) => {
+                        self.cancel_play_start(None);
                         let registered = self.online.projection.register(id.clone(), basis, action);
                         self.online.picker_transfer =
                             transfer.filter(|_| registered).map(|mut pending| {
@@ -1167,12 +1233,204 @@ impl Engine {
         }
         match socket.command(generation, basis.clone(), action.clone()) {
             Ok(id) => {
-                self.online.projection.register(id, basis, action);
+                if interrupts_play(&action) {
+                    self.cancel_play_start(None);
+                }
+                let start = match &action {
+                    socket::Action::Play {
+                        shuffle: Some(false),
+                        selection: socket::Selection::Track { track, context, .. },
+                        ..
+                    } if context.as_ref().is_none_or(|context| {
+                        context.kind == socket::ContextKind::Playlist
+                            && track.entry_id.is_some()
+                            && self
+                                .personal
+                                .access()
+                                .can_play_shared_playlist(self.epoch, &context.id)
+                    }) =>
+                    {
+                        Some(socket::PlayStart {
+                            generation: basis.generation,
+                            revision: basis.revision,
+                            command_id: id.clone(),
+                            track_id: track.id.clone(),
+                        })
+                    }
+                    _ => None,
+                };
+                if self.online.projection.register(id, basis, action)
+                    && let Some(start) = start
+                {
+                    self.begin_play_start(generation, start, true);
+                }
                 self.action_status = "";
             }
             Err(_) => self.action_status = "Playback command was not sent.",
         }
     }
+
+    fn play_start_owner(&self, transport: Generation, start: &socket::PlayStart) -> bool {
+        self.online_generation() == Some(transport)
+            && self.online.is_owner(&self.device_id)
+            && self
+                .online
+                .projection
+                .owner()
+                .is_some_and(|owner| owner.generation == start.generation)
+            && !self.private_audio()
+            && self.online.claim_pending.is_none()
+            && self.online.projection.permits_trial(&start.command_id)
+    }
+
+    fn begin_play_start(
+        &mut self,
+        transport: Generation,
+        start: socket::PlayStart,
+        local_only: bool,
+    ) {
+        if !self.play_start_owner(transport, &start)
+            || self.online.projection.revision() != start.revision
+            || self.online.native.trial_id() == Some(start.command_id.as_str())
+        {
+            return;
+        }
+        self.cancel_play_start(None);
+        let deadline = Instant::now() + PLAY_START_LIMIT;
+        if let Some(source) = self.audio.as_ref().and_then(|audio| {
+            self.online
+                .native
+                .prepared_source(&start.track_id, audio, local_only)
+        }) {
+            self.render_play_start(transport, start, deadline, source);
+            return;
+        }
+        let Some(account) = &self.account else { return };
+        let (api, session, slot, replies, epoch) = (
+            account.api.clone(),
+            account.session.clone(),
+            self.local_read_slot.clone(),
+            self.results.clone(),
+            self.epoch,
+        );
+        let track_id = start.track_id.clone();
+        static TOKENS: AtomicU64 = AtomicU64::new(0);
+        let token = TOKENS.fetch_add(1, Ordering::Relaxed);
+        let task = tokio::spawn(async move {
+            let get = async {
+                if local_only {
+                    offline::read_verified(api, session, slot, track_id, || {
+                        OfflineStore::open_existing()?.ok_or(offline::Error::NotDownloaded)
+                    })
+                    .await
+                    .ok()
+                    .map(|(_, input)| input.source)
+                } else {
+                    offline::online_media(&api, &session, slot, &track_id)
+                        .await
+                        .ok()
+                        .map(|media| media.source)
+                }
+            };
+            let source = get.await;
+            let _ = replies
+                .send(Reply::PlayStartMedia {
+                    epoch,
+                    token,
+                    source,
+                })
+                .await;
+        });
+        self.online.start_load = Some(PlayStartLoad {
+            token,
+            transport,
+            start,
+            deadline,
+            local_only,
+            committing: false,
+            task,
+        });
+    }
+
+    fn confirm_play_start_load(&mut self, command: Option<&socket::Command>) {
+        let Some(load) = self.online.start_load.as_ref() else {
+            return;
+        };
+        let state = self.online.projection.confirmed();
+        let matches = !load.local_only
+            && self.play_start_owner(load.transport, &load.start)
+            && state.is_some_and(|state| {
+                state.cursor.desired_playing
+                    && state.cursor.position_ms == 0
+                    && command.zip(state.current()).is_some_and(|(command, row)| {
+                        command.id == load.start.command_id
+                            && row.id == load.start.track_id
+                            && matches_play_selection(&command.action, row)
+                    })
+            });
+        if matches {
+            self.online.start_load.as_mut().unwrap().committing = true;
+        } else {
+            self.online.cancel_start_load(None);
+        }
+    }
+
+    pub(super) fn complete_play_start(&mut self, token: u64, source: Option<AudioInput>) {
+        self.drain_online_events(None);
+        if self
+            .online
+            .start_load_adopted
+            .as_ref()
+            .is_some_and(|(adopted, _)| *adopted == token)
+        {
+            let (_, request) = self.online.start_load_adopted.take().unwrap();
+            self.complete_online(request, source);
+            return;
+        }
+        if self
+            .online
+            .start_load
+            .as_ref()
+            .is_some_and(|load| load.token == token)
+            && let Some(load) = self.online.start_load.take()
+            && let Some(source) = source
+        {
+            self.render_play_start(load.transport, load.start, load.deadline, source);
+        }
+    }
+
+    fn render_play_start(
+        &mut self,
+        transport: Generation,
+        start: socket::PlayStart,
+        deadline: Instant,
+        source: AudioInput,
+    ) {
+        if !self.play_start_owner(transport, &start) || Instant::now() >= deadline {
+            return;
+        }
+        let (Some(socket), Some(audio)) = (&self.socket, &mut self.audio) else {
+            return;
+        };
+        if socket.when_ingress_caught_up(transport, || {}) {
+            let fence = native::TrialFence::new(
+                deadline,
+                socket.play_start_live(transport, start.generation),
+                socket.play_start_owner_live(transport, start.generation),
+            );
+            self.online
+                .native
+                .start_trial(audio, start.command_id, start.track_id, source, fence);
+        }
+    }
+
+    fn cancel_play_start(&mut self, id: Option<&str>) {
+        self.online.cancel_start_load(id);
+        if let Some(audio) = &mut self.audio {
+            self.online.native.cancel_trial(audio, id);
+        }
+    }
+
     pub(super) fn detached_action(&mut self, action: Action) {
         let action = if matches!(action, Action::CycleRepeat) {
             let repeat = self
@@ -1232,6 +1490,15 @@ impl Engine {
         self.restore_paused_shared_transport();
     }
     pub(super) fn drive_native(&mut self, event: NativeEvent<'_>) {
+        if matches!(event, NativeEvent::Tick)
+            && self
+                .online
+                .start_load
+                .as_ref()
+                .is_some_and(|load| Instant::now() >= load.deadline)
+        {
+            self.online.cancel_start_load(None);
+        }
         if self.local_store.is_some() || self.online.claim_pending.is_some() {
             return;
         }
@@ -1317,6 +1584,21 @@ impl Engine {
                 native::Work::Cancel(request) => self.online.cancel(&request),
                 native::Work::Prepare(request) => {
                     let connected = self.online_generation().is_some() && !request.portable_only;
+                    if connected
+                        && !request.preview
+                        && self.online.start_load.as_ref().is_some_and(|load| {
+                            load.committing && load.start.track_id == request.id
+                        })
+                        && let Some(load) = self.online.start_load.take()
+                    {
+                        // The echo won the race with HTTP headers. Reuse that
+                        // authenticated request instead of issuing a second GET.
+                        self.online.start_load_adopted = Some((load.token, request.clone()));
+                        if let Some((_, old)) = self.online.primary.replace((request, load.task)) {
+                            old.abort();
+                        }
+                        continue;
+                    }
                     let Some(account) = &self.account else {
                         continue;
                     };
@@ -1656,6 +1938,137 @@ mod tests {
             data.extend(sample.to_le_bytes());
         }
         data.into()
+    }
+
+    const START_TRANSPORT: Generation = 11;
+
+    fn start_event(kind: EventKind) -> Event {
+        Event {
+            generation: START_TRANSPORT,
+            kind,
+            personal_stamp: None,
+        }
+    }
+
+    fn start_fixture() -> (Engine, socket::TestPeer, rodio::mixer::MixerSource) {
+        let mut e = crate::engine::tests::engine();
+        let api = Arc::new(connection("http://127.0.0.1:1").unwrap());
+        let session = api.test_session();
+        e.device_id = "owner".into();
+        e.account = Some(Account {
+            api,
+            session: session.clone(),
+        });
+        let (mixer, pcm) = rodio::mixer::mixer(1, 8000);
+        let mut audio = Audio::new_account_scoped(
+            session.clone(),
+            e.shared_epoch.clone(),
+            e.epoch,
+            e.master_gain.clone(),
+        );
+        audio.use_test_output(mixer, "cached".into(), wav());
+        e.audio = Some(audio);
+        let (socket, mut peer) = socket::Socket::test_peer(session, START_TRANSPORT);
+        e.socket = Some(socket);
+        let snap = socket::Snapshot {
+            session_id: "room".into(),
+            connection_id: "binding".into(),
+            ordered_track_play: false,
+            revision: 1,
+            owner: socket::Owner {
+                generation: 1,
+                device_id: Some("owner".into()),
+            },
+            devices: vec![socket::Device {
+                device_id: "owner".into(),
+                name: "Owner".into(),
+                can_play: true,
+                device_kind: socket::DeviceKind::Desktop,
+            }],
+            player: State::default(),
+            observation: None,
+            server_time_ms: now_ms(),
+        };
+        peer.set_opening_snapshot(&snap, true);
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(snap))));
+        while peer.read().is_some() {}
+        (e, peer, pcm)
+    }
+
+    #[tokio::test]
+    async fn active_desktop_starts_cached_play_before_any_server_response() {
+        let (mut e, mut peer, mut pcm) = start_fixture();
+        e.online_action(Action::Play {
+            selection: player::Selection::Track {
+                track: player::TrackRef {
+                    id: "cached".into(),
+                    ..Default::default()
+                },
+                context: None,
+                ordered_track_ids: None,
+            },
+            shuffle: false,
+        });
+        let play = peer
+            .read()
+            .expect("Play must be submitted before starting PCM");
+        assert_eq!(play["type"], "command");
+        assert_eq!(play["action"]["type"], "play");
+        assert!(pcm.by_ref().take(80).any(|s| s != 0.0));
+        e.tick();
+        assert!(e.online.projection.confirmed().unwrap().queue.is_empty());
+        assert!(!std::iter::from_fn(|| peer.read()).any(|message| message["type"] == "report"));
+        e.tick_with_event(Some(start_event(EventKind::Result(
+            socket::CommandResult {
+                id: play["id"].as_str().unwrap().into(),
+                revision: 1,
+                status: socket::ResultStatus::Unavailable,
+            },
+        ))));
+        assert!(e.online.native.trial_id().is_none());
+        assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+    }
+
+    #[tokio::test]
+    async fn queued_echo_adopts_pending_stream_instead_of_starting_another_get() {
+        use serde_json::json;
+        let (mut e, peer, mut pcm) = start_fixture();
+        let id = "controller:1";
+        let token = 1337;
+        e.online.start_load = Some(PlayStartLoad {
+            token,
+            transport: START_TRANSPORT,
+            start: socket::PlayStart {
+                generation: 1,
+                revision: 1,
+                command_id: id.into(),
+                track_id: "cold".into(),
+            },
+            deadline: Instant::now() + PLAY_START_LIMIT,
+            local_only: false,
+            committing: false,
+            task: tokio::spawn(std::future::pending()),
+        });
+        let echo: socket::StateUpdate = serde_json::from_value(json!({
+            "generation": 1, "revision": 2,
+            "delta": {
+                "queue": {"kind": "replace", "rows": [{"id":"cold", "key":1, "order":1, "intent":"low"}]},
+                "cursor": {"key":1, "occurrence":"real-visit", "positionMs":0, "desiredPlaying":true}
+            },
+            "command": {"type":"command", "id":id, "issuedAtMs":1, "basis":{"sessionId":"room", "generation":1, "revision":1},
+                "action":{"type":"play", "selection":{"kind":"track", "track":{"id":"cold"}}}}
+        })).unwrap();
+        peer.events
+            .try_send(start_event(EventKind::State(echo)))
+            .unwrap();
+        e.complete_play_start(token, Some(wav().into()));
+        assert!(e.online.primary.is_none() && e.online.start_load_adopted.is_none());
+        assert!(e.online.native.trial_id().is_none());
+        assert_eq!(
+            e.online.native.cursor().unwrap().occurrence.as_deref(),
+            Some("real-visit")
+        );
+        assert!(pcm.by_ref().take(80).any(|s| s != 0.0));
     }
 
     #[tokio::test]

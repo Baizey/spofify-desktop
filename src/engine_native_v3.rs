@@ -4,13 +4,21 @@
 use crate::{
     audio::{Audio, Facts},
     audio_input::AudioInput,
+    playback_sync::{interrupts_play, matches_play_selection},
     player::Authority,
     socket::{
         Action, Advance, Command, Cursor, Intent, Observation, ObservationStatus, Repeat, Report,
         Settlement, SettlementStatus, State, Track,
     },
 };
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 const SETTLEMENT_LIMIT: usize = 64;
 const RECEIPT_LIMIT: usize = 128;
@@ -99,12 +107,68 @@ struct Offered {
     run: Option<u64>,
 }
 
+/// The physical decoder may start before the shared visit and queue exist.
+/// Neither its samples nor its EOF are shared until the exact Play commits.
+struct Trial {
+    id: String,
+    track_id: String,
+    run: u64,
+    fence: Arc<TrialFence>,
+}
+
+/// The exact live binding is needed before confirmation. A confirmed run can
+/// drain on disconnect, but cannot outlive witnessed demotion during promotion.
+pub(crate) struct TrialFence {
+    deadline: Instant,
+    connected: Box<dyn Fn() -> bool + Send + Sync>,
+    owner: Box<dyn Fn() -> bool + Send + Sync>,
+    committed: AtomicBool,
+}
+
+impl TrialFence {
+    pub(crate) fn new(
+        deadline: Instant,
+        connected: impl Fn() -> bool + Send + Sync + 'static,
+        owner: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            deadline,
+            connected: Box::new(connected),
+            owner: Box::new(owner),
+            committed: AtomicBool::new(false),
+        }
+    }
+
+    fn audible(&self) -> bool {
+        (self.owner)()
+            && (self.committed.load(Ordering::Acquire)
+                || (Instant::now() < self.deadline && (self.connected)()))
+    }
+
+    fn restore(&self, audio: &mut Audio) {
+        if (self.owner)() {
+            audio.cancel_trial();
+        } else {
+            audio.clear();
+        }
+    }
+}
+
+impl Trial {
+    fn matches(&self, command: &Command, row: &Track) -> bool {
+        command.id == self.id
+            && row.id == self.track_id
+            && matches_play_selection(&command.action, row)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct NativeV3 {
     binding: Option<String>,
     scope: Option<(String, u64)>,
     confirmed: Option<State>,
     active: Option<Active>,
+    trial: Option<Trial>,
     pending: Option<Pending>,
     offered: Option<Offered>,
     waiting: Option<String>,
@@ -122,6 +186,70 @@ pub(crate) struct NativeV3 {
 }
 
 impl NativeV3 {
+    pub(crate) fn prepared_source(
+        &self,
+        id: &str,
+        audio: &Audio,
+        local_only: bool,
+    ) -> Option<AudioInput> {
+        let usable = |source: &AudioInput| {
+            (!local_only || !source.is_stream()) && !source.is_failed() && source.may_start()
+        };
+        self.media
+            .iter()
+            .find(|media| media.track_id == id)
+            .and_then(|media| media.source.as_ref())
+            .filter(|source| usable(source))
+            .cloned()
+            .or_else(|| audio.cached(id).filter(usable))
+    }
+
+    pub(crate) fn start_trial(
+        &mut self,
+        audio: &mut Audio,
+        id: String,
+        track_id: String,
+        source: AudioInput,
+        fence: TrialFence,
+    ) {
+        if self.binding.is_none()
+            || self.scope.is_none()
+            || self.pending.is_some()
+            || self.trial.is_some()
+            || !fence.audible()
+        {
+            return;
+        }
+        let fence = Arc::new(fence);
+        let gate = fence.clone();
+        let permit = Authority::online(move || gate.audible(), || true);
+        if audio.trial_play(track_id.clone(), source, permit) == crate::player::Status::Ok {
+            self.fade = None;
+            self.trial = Some(Trial {
+                id,
+                track_id,
+                fence,
+                run: audio
+                    .run_identity()
+                    .expect("successful trial has a native run"),
+            });
+        }
+    }
+
+    pub(crate) fn trial_id(&self) -> Option<&str> {
+        self.trial.as_ref().map(|trial| trial.id.as_str())
+    }
+
+    pub(crate) fn cancel_trial(&mut self, audio: &mut Audio, id: Option<&str>) {
+        if self
+            .trial_id()
+            .is_some_and(|active| id.is_none_or(|id| id == active))
+            && let Some(trial) = self.trial.take()
+        {
+            trial.fence.restore(audio);
+        }
+    }
+
     pub(crate) fn reconcile(
         &mut self,
         state: &State,
@@ -143,6 +271,52 @@ impl NativeV3 {
         let current = &state.cursor;
         let row = row(state, current.key);
         let id = row.map(|r| r.id.as_str());
+        if let Some(trial) = self.trial.take() {
+            let live = same_scope
+                && !cx.snapshot
+                && audio.run_identity() == Some(trial.run)
+                && audio.trial_is_live();
+            if live
+                && current.desired_playing
+                && current.position_ms == 0
+                && cx
+                    .command
+                    .zip(row)
+                    .is_some_and(|(command, row)| trial.matches(command, row))
+            {
+                trial.fence.committed.store(true, Ordering::Release);
+                audio.commit_trial();
+                self.retire_primary(&mut work);
+                self.finish_waiting(SettlementStatus::Stale);
+                self.remember(&trial.id);
+                self.waiting = Some(trial.id);
+                self.active = Some(Active {
+                    cursor: current.clone(),
+                    track_id: Some(trial.track_id),
+                    run: Some(trial.run),
+                    phase: Phase::Running,
+                });
+                self.confirmed = Some(state.clone());
+                // A short track may already have reached EOF. Only now do we
+                // have a visit, revision and complete traversal to advance.
+                self.natural(cx, audio, &mut work);
+                self.drive(cx, audio, &mut work);
+                self.make_report(cx, audio, &mut work);
+                return work;
+            }
+            if live
+                && self
+                    .confirmed
+                    .as_ref()
+                    .is_some_and(|old| old.cursor == *current)
+                && cx.command.is_none_or(|c| !interrupts_play(&c.action))
+            {
+                self.confirmed = Some(state.clone());
+                self.trial = Some(trial);
+                return work;
+            }
+            trial.fence.restore(audio);
+        }
         let command = cx.command.filter(|c| {
             matches!(
                 c.action,
@@ -290,6 +464,12 @@ impl NativeV3 {
         let mut work = Vec::new();
         if self.enter(cx, audio, &mut work) && self.confirmed.is_some() {
             if matches!(cx.mode, Mode::Detached) || self.same_scope(cx) {
+                if self.trial.is_some() {
+                    if audio.trial_is_live() {
+                        return work;
+                    }
+                    self.cancel_trial(audio, None);
+                }
                 self.natural(cx, audio, &mut work);
                 self.drive(cx, audio, &mut work);
                 self.make_report(cx, audio, &mut work);
@@ -314,6 +494,7 @@ impl NativeV3 {
         let Some(c) = cx.command.filter(|c| conditional(&c.action)) else {
             return work;
         };
+        self.cancel_trial(audio, None);
         // Sample here as well as on tick. An EOF between ticks must not let
         // either action target a visit that has already ended.
         self.natural(cx, audio, &mut work);
@@ -456,6 +637,9 @@ impl NativeV3 {
             }
             slot.failed = slot.source.is_none().then_some(request.portable_only);
         }
+        if self.trial.is_some() {
+            return work;
+        }
         self.drive(cx, audio, &mut work);
         self.make_report(cx, audio, &mut work);
         work
@@ -468,7 +652,11 @@ impl NativeV3 {
 
     /// Native visit and transport intent; actual position comes from Audio facts.
     pub(crate) fn cursor(&self) -> Option<&Cursor> {
-        self.active.as_ref().map(|a| &a.cursor)
+        // The trial's sample clock is not the confirmed visit's position.
+        self.active
+            .as_ref()
+            .filter(|_| self.trial.is_none())
+            .map(|a| &a.cursor)
     }
 
     /// The room that admitted this visit, not a later reconnect projection.
@@ -831,6 +1019,7 @@ impl NativeV3 {
                 true
             }
             Mode::Detached => {
+                self.cancel_trial(audio, None);
                 if self.binding.take().is_some() {
                     self.reset_reports();
                     self.pending = None;
@@ -1498,6 +1687,276 @@ mod tests {
         );
         audio.use_test_output(mixer, "a".into(), wav());
         (NativeV3::default(), state(), audio, output)
+    }
+
+    fn trial_command(shared: &State, track: &str) -> Command {
+        command(
+            shared,
+            Action::Play {
+                selection: crate::socket::Selection::Track {
+                    track: crate::socket::TrackRef {
+                        id: track.into(),
+                        ..Default::default()
+                    },
+                    context: None,
+                    ordered_track_ids: None,
+                },
+                shuffle: Some(false),
+                seed: None,
+            },
+            None,
+        )
+    }
+
+    fn test_trial_fence() -> TrialFence {
+        TrialFence::new(
+            Instant::now() + std::time::Duration::from_secs(5),
+            || true,
+            || true,
+        )
+    }
+
+    #[test]
+    fn trial_sounds_before_echo_and_adopts_without_restarting() {
+        let (mut native, mut shared, mut audio, mut output) = setup();
+        let opening = Context {
+            snapshot: true,
+            ..context()
+        };
+        native.reconcile(&shared, opening, &mut audio);
+        assert!(output.by_ref().take(40).any(|s| s != 0.0));
+        let outgoing = audio.run_identity().unwrap();
+        let play = trial_command(&shared, "b");
+        native.start_trial(
+            &mut audio,
+            play.id.clone(),
+            "b".into(),
+            wav().into(),
+            test_trial_fence(),
+        );
+        let early = audio.run_identity().unwrap();
+        assert_ne!(early, outgoing);
+        assert!(
+            output.by_ref().take(40).all(|s| s == 0.25),
+            "only provisional audio plays"
+        );
+        assert_eq!(native.state().unwrap().cursor, shared.cursor);
+        assert!(native.listening_run(&audio).is_none());
+        assert!(native.tick(&shared, context(), &mut audio).is_empty());
+        let position = audio.facts().elapsed;
+
+        shared.cursor = Cursor {
+            key: 2,
+            occurrence: Some("real-visit".into()),
+            position_ms: 0,
+            desired_playing: true,
+        };
+        let work = native.reconcile(
+            &shared,
+            Context {
+                revision: 11,
+                command: Some(&play),
+                ..context()
+            },
+            &mut audio,
+        );
+        assert_eq!(audio.run_identity(), Some(early));
+        assert_eq!(audio.facts().elapsed, position);
+        assert_eq!(native.cursor(), Some(&shared.cursor));
+        assert!(work.iter().any(|work| matches!(work, Work::Report(report)
+            if report.observation.occurrence.as_deref() == Some("real-visit"))));
+    }
+
+    #[test]
+    fn cancelled_trial_restores_prior_pcm_and_follower_cannot_resume_it() {
+        let (mut native, shared, mut audio, mut output) = setup();
+        native.reconcile(
+            &shared,
+            Context {
+                snapshot: true,
+                ..context()
+            },
+            &mut audio,
+        );
+        output.by_ref().take(80).for_each(drop);
+        let old_position = audio.facts().elapsed;
+        let old = audio.run_identity();
+        let start = |native: &mut NativeV3, audio: &mut Audio| {
+            native.start_trial(
+                audio,
+                "binding:1".into(),
+                "b".into(),
+                wav().into(),
+                test_trial_fence(),
+            )
+        };
+        start(&mut native, &mut audio);
+        output.by_ref().take(80).for_each(drop);
+        native.cancel_trial(&mut audio, Some("different-command"));
+        assert_ne!(audio.run_identity(), old);
+        native.cancel_trial(&mut audio, Some("binding:1"));
+        assert_eq!(audio.run_identity(), old);
+        assert_eq!(audio.facts().elapsed, old_position);
+        start(&mut native, &mut audio);
+        native.reconcile(
+            &shared,
+            Context {
+                mode: Mode::Follower,
+                generation: 2,
+                snapshot: true,
+                ..context()
+            },
+            &mut audio,
+        );
+        assert!(native.trial_id().is_none());
+        assert!(output.by_ref().take(80).all(|s| s == 0.0));
+    }
+
+    #[test]
+    fn demotion_during_echo_cannot_be_bypassed_by_promotion_or_rollback() {
+        use std::sync::atomic::AtomicU8;
+
+        let (mut native, mut shared, mut audio, mut output) = setup();
+        native.reconcile(
+            &shared,
+            Context {
+                snapshot: true,
+                ..context()
+            },
+            &mut audio,
+        );
+        let play = trial_command(&shared, "b");
+        let ownership = Arc::new(AtomicU8::new(0));
+        let witness = ownership.clone();
+        // Step 1 returns the previously valid witness but publishes demotion
+        // before reconcile can commit the confirmed flag.
+        let owner = move || match witness.load(Ordering::Acquire) {
+            0 => true,
+            1 => {
+                witness.store(2, Ordering::Release);
+                true
+            }
+            _ => false,
+        };
+        native.start_trial(
+            &mut audio,
+            play.id.clone(),
+            "b".into(),
+            wav().into(),
+            TrialFence::new(
+                Instant::now() + std::time::Duration::from_secs(5),
+                || true,
+                owner,
+            ),
+        );
+        assert!(output.by_ref().take(40).any(|s| s != 0.0));
+        ownership.store(1, Ordering::Release);
+        shared.cursor = Cursor {
+            key: 2,
+            occurrence: Some("real-visit".into()),
+            position_ms: 0,
+            desired_playing: true,
+        };
+        native.reconcile(
+            &shared,
+            Context {
+                revision: 11,
+                command: Some(&play),
+                ..context()
+            },
+            &mut audio,
+        );
+        assert_eq!(ownership.load(Ordering::Acquire), 2);
+        assert!(output.by_ref().take(80).all(|s| s == 0.0));
+
+        // If a terminal result beats the local snapshot, it must not restore
+        // the parked run after the socket has witnessed demotion.
+        let (mut native, shared, mut audio, mut output) = setup();
+        native.reconcile(
+            &shared,
+            Context {
+                snapshot: true,
+                ..context()
+            },
+            &mut audio,
+        );
+        let owner = Arc::new(AtomicBool::new(true));
+        let witness = owner.clone();
+        native.start_trial(
+            &mut audio,
+            play.id.clone(),
+            "b".into(),
+            wav().into(),
+            TrialFence::new(
+                Instant::now() + std::time::Duration::from_secs(5),
+                || true,
+                move || witness.load(Ordering::Acquire),
+            ),
+        );
+        owner.store(false, Ordering::Release);
+        native.cancel_trial(&mut audio, Some(&play.id));
+        assert!(audio.run_identity().is_none());
+        assert!(output.by_ref().take(80).all(|s| s == 0.0));
+    }
+
+    #[test]
+    fn trial_eof_advances_once_only_after_the_real_visit_exists() {
+        let (mut native, mut shared, mut audio, mut output) = setup();
+        native.reconcile(
+            &shared,
+            Context {
+                snapshot: true,
+                ..context()
+            },
+            &mut audio,
+        );
+        let play = trial_command(&shared, "b");
+        native.start_trial(
+            &mut audio,
+            play.id.clone(),
+            "b".into(),
+            wav().into(),
+            test_trial_fence(),
+        );
+        output.by_ref().take(1600).for_each(drop);
+        assert!(audio.facts().ended);
+        assert!(native.tick(&shared, context(), &mut audio).is_empty());
+        shared.cursor = Cursor {
+            key: 2,
+            occurrence: Some("chosen".into()),
+            position_ms: 0,
+            desired_playing: true,
+        };
+        let cx = Context {
+            revision: 11,
+            command: Some(&play),
+            ..context()
+        };
+        let work = native.reconcile(&shared, cx, &mut audio);
+        let report = work
+            .iter()
+            .find_map(|work| match work {
+                Work::Report(report) if report.advance.is_some() => Some(report),
+                _ => None,
+            })
+            .expect("deferred EOF must advance against the canonical queue");
+        let advance = report.advance.as_ref().unwrap();
+        assert_eq!(
+            (
+                advance.from_occurrence.as_str(),
+                advance.from_key,
+                advance.to_key
+            ),
+            ("chosen", 2, 3)
+        );
+        native.report_sent(report);
+        assert!(
+            !native
+                .tick(&shared, cx, &mut audio)
+                .iter()
+                .any(|work| matches!(work,
+            Work::Report(report) if report.advance.is_some()))
+        );
     }
 
     #[tokio::test]
