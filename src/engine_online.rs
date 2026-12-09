@@ -27,29 +27,36 @@ const EVENT_DRAIN_LIMIT: usize = 16;
 
 fn device_kind_glyph(kind: socket::DeviceKind) -> &'static str {
     match kind {
-        socket::DeviceKind::Desktop | socket::DeviceKind::Neutral => "desktop-output",
+        socket::DeviceKind::Desktop => "desktop-output",
         socket::DeviceKind::Mobile => "mobile-output",
+        socket::DeviceKind::Neutral => "neutral-output",
     }
 }
 
 #[cfg(test)]
 #[test]
 fn picker_glyphs_follow_roster_kind_not_names_or_ids() {
-    for (fields, expected) in [
-        (r#""name":"Phone","deviceKind":"desktop""#, "desktop-output"),
-        (r#""name":"Desktop","deviceKind":"mobile""#, "mobile-output"),
-        (
-            r#""name":"Phone","deviceKind":"television""#,
+    let devices: Vec<socket::Device> = serde_json::from_str(
+        r#"[
+            {"deviceId":"a","name":"Phone","canPlay":true,"deviceKind":"desktop"},
+            {"deviceId":"b","name":"Desktop","canPlay":true,"deviceKind":"mobile"},
+            {"deviceId":"c","name":"Phone","canPlay":true,"deviceKind":"television"},
+            {"deviceId":"d","name":"Desktop","canPlay":true}
+        ]"#,
+    )
+    .unwrap();
+    assert_eq!(
+        devices
+            .iter()
+            .map(|device| device_kind_glyph(device.device_kind))
+            .collect::<Vec<_>>(),
+        [
             "desktop-output",
-        ),
-        (r#""name":"Desktop""#, "desktop-output"),
-    ] {
-        let device: socket::Device = serde_json::from_str(&format!(
-            r#"{{"deviceId":"synthetic-opaque-id","canPlay":true,{fields}}}"#
-        ))
-        .unwrap();
-        assert_eq!(device_kind_glyph(device.device_kind), expected);
-    }
+            "mobile-output",
+            "neutral-output",
+            "neutral-output"
+        ]
+    );
 }
 
 fn cycle_repeat(repeat: socket::Repeat) -> player::Repeat {
@@ -1447,7 +1454,7 @@ impl Engine {
             .owner()
             .and_then(|o| o.device_id.as_deref());
         let active = self.online.reachable_output().filter(|_| live);
-        p.output_glyph = active.map_or("desktop-output", |d| device_kind_glyph(d.device_kind));
+        p.output_glyph = active.map_or("neutral-output", |d| device_kind_glyph(d.device_kind));
         p.output = if self.online.detached {
             "This desktop".into()
         } else {

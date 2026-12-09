@@ -69,7 +69,7 @@ fn baseline() -> Vec<DeviceRow> {
         row(
             "controller",
             "Library controller",
-            "desktop-output",
+            "neutral-output",
             false,
             true,
             false,
@@ -81,7 +81,7 @@ fn set(ui: &Fixture, rows: Vec<DeviceRow>) {
     ui.set_output_glyph(
         rows.iter()
             .find(|row| row.selected && row.available && row.can_play)
-            .map_or_else(|| "desktop-output".into(), |row| row.glyph.clone()),
+            .map_or_else(|| "neutral-output".into(), |row| row.glyph.clone()),
     );
     ui.set_roster(ModelRc::new(VecModel::from(rows)));
 }
@@ -199,6 +199,8 @@ fn exercise(ui: &Fixture, actions: &RefCell<Vec<RowAction>>, output: PathBuf, de
     );
     let mut kind_update = baseline();
     kind_update[1].glyph = "mobile-output".into();
+    kind_update[3].glyph = "mobile-output".into();
+    kind_update[4].glyph = "desktop-output".into();
     set(ui, kind_update);
     let refreshed_kind = save("15-kind-refresh");
     assert_eq!(
@@ -209,8 +211,12 @@ fn exercise(ui: &Fixture, actions: &RefCell<Vec<RowAction>>, output: PathBuf, de
     assert_eq!(
         glyph(&normal, last_y),
         glyph(&normal, last_y - two),
-        "unknown kind uses the same computer outline as an explicit computer glyph"
+        "missing kind uses the same neutral outline as an explicit neutral glyph"
     );
+    let neutral_row = glyph(&normal, last_y);
+    assert!(neutral_row.pixels().any(|pixel| pixel.0[..3] != PANEL));
+    assert_ne!(neutral_row, glyph(&refreshed_kind, last_y));
+    assert_ne!(neutral_row, glyph(&refreshed_kind, last_y - two));
     // Check the leading-independent selection marker; outline SVGs can have
     // different numbers of fully covered mint pixels at the same size.
     assert!(band(current_y - 10., 20., left + 252., 24., &normal, MINT) > 0);
@@ -523,20 +529,23 @@ fn exercise(ui: &Fixture, actions: &RefCell<Vec<RowAction>>, output: PathBuf, de
             .to_image()
     };
     let computer = trigger_glyph(&normal);
-    assert_ne!(trigger_glyph(&selected_phone), computer);
+    let mobile = trigger_glyph(&selected_phone);
+    assert_ne!(mobile, computer);
     let mut unknown = phone.clone();
-    unknown[2].glyph = "".into();
+    unknown[2].glyph = "neutral-output".into();
     unknown[2].name = "Phone".into(); // The label is not a trusted kind.
     set(ui, unknown);
-    assert_eq!(trigger_glyph(&save("17-unknown-kind")), computer);
+    let neutral = trigger_glyph(&save("17-unknown-kind"));
+    assert_ne!(neutral, computer);
+    assert_ne!(neutral, mobile);
     set(ui, phone.clone());
     ui.set_offline(true);
-    assert_eq!(trigger_glyph(&save("18-phone-offline")), computer);
+    assert_eq!(trigger_glyph(&save("18-phone-offline")), neutral);
     ui.set_offline(false);
     phone[2].available = false;
     set(ui, phone);
     let no_reachable_output = save("19-phone-disconnected");
-    assert_eq!(trigger_glyph(&no_reachable_output), computer);
+    assert_eq!(trigger_glyph(&no_reachable_output), neutral);
     assert_eq!(
         band(
             top(&no_reachable_output),
