@@ -2,7 +2,7 @@
 //! guard alive through `ui.run()`. Access owns the account and offline fence.
 
 use crate::{
-    AppWindow, DockWaveform, LyricPosition, TimedLyricLine, TrackLoudness,
+    AppWindow, DockWaveform, LyricPosition, TimedLyricLine,
     api::{Api, ApiError, Session},
     desk::Access,
     media,
@@ -263,7 +263,6 @@ pub(crate) fn clear(ui: &AppWindow) {
     ui.set_lyrics_attribution(Default::default());
     ui.set_lyrics_status(Default::default());
     ui.set_dock_waveform(Default::default());
-    ui.set_track_loudness(Default::default());
     ui.set_media_status(Default::default());
 }
 
@@ -778,44 +777,23 @@ impl MediaDelivery {
         let track = self.request.track.clone();
         let binding = self.request.loudness_binding.clone();
         self.apply(move |ui| {
-            let (mut samples, mut loudness) = (DockWaveform::default(), TrackLoudness::default());
-            if let Some(envelope) = waveform.envelope {
+            let samples = if let Some(envelope) = waveform.envelope {
                 let duration = envelope.duration.as_secs_f32();
                 let tolerance = envelope.duration_tolerance().as_secs_f32();
-                samples = DockWaveform {
+                DockWaveform {
                     track_id: track.into(),
-                    binding: binding.as_str().into(),
+                    binding: binding.into(),
                     min_seconds: duration - tolerance,
                     max_seconds: duration + tolerance,
                     samples: ModelRc::new(VecModel::from(timeline_peaks(&envelope.bins))),
-                };
-                if let Some(level) = waveform
-                    .integrated_loudness_lufs
-                    .filter(|_| !binding.is_empty())
-                {
-                    loudness = TrackLoudness {
-                        binding: binding.into(),
-                        text: format_loudness(level).into(),
-                        min_seconds: samples.min_seconds,
-                        max_seconds: samples.max_seconds,
-                    };
                 }
-            }
+            } else {
+                DockWaveform::default()
+            };
             // The dock checks identity and duration at paint time. Reports can
             // arrive after analysis, or become incompatible after it loads.
             ui.set_dock_waveform(samples);
-            ui.set_track_loudness(loudness);
         });
-    }
-}
-
-fn format_loudness(value: f64) -> String {
-    // Use the real minus glyph; normalize signed zero at display precision.
-    let sign = if value <= -0.05 { "−" } else { "" };
-    if value.abs() >= 1e6 {
-        format!("{sign}{:.1e} LUFS", value.abs())
-    } else {
-        format!("{sign}{:.1} LUFS", value.abs())
     }
 }
 
