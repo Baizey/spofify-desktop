@@ -7,9 +7,9 @@ pub(crate) use wire::{
     Action, Advance, Artist, Claim, Command, CommandBasis, CommandResult, Context, ContextKind,
     Cursor, Device, DeviceKind, Execute, FIRST_PREVIEW_KEY, Intent, MAX_ORDERED_TRACK_IDS,
     MAX_SAFE_INTEGER, Observation, ObservationStatus, ObservationUpdate, Offer, Owner, Ownership,
-    PlaybackContext, PlayerDelta, QueueEdit, QueueEditKind, ReattachBasis, Repeat, Report,
-    ResultStatus, Selection, Settlement, SettlementStatus, Snapshot, State, StateUpdate, Track,
-    TrackRef, catalog_id, name as valid_device_name,
+    PlayStart, PlayStartCancel, PlaybackContext, PlayerDelta, QueueEdit, QueueEditKind,
+    ReattachBasis, Repeat, Report, ResultStatus, Selection, Settlement, SettlementStatus, Snapshot,
+    State, StateUpdate, Track, TrackRef, catalog_id, name as valid_device_name,
 };
 
 use std::{
@@ -18,7 +18,7 @@ use std::{
     io::{self, Write},
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -116,6 +116,8 @@ pub(crate) enum EventKind {
     /// A picker write was refused before transmission; not a server receipt.
     PickerWriteDropped(Option<String>),
     Execute(Execute),
+    PlayStart(PlayStart),
+    PlayStartCancel(PlayStartCancel),
     SampleClock(SampleClock),
     Personal(Value),
 }
@@ -141,17 +143,53 @@ pub(crate) struct Socket {
     pub(crate) events: mpsc::Receiver<Event>,
     last_owner: watch::Receiver<Option<(Generation, bool)>>,
     outbound: mpsc::Sender<WriteFrame>,
-    binding: Arc<Mutex<Option<Binding>>>,
+    binding: Arc<BindingStore>,
     order_gate: Arc<Mutex<IngressSequence>>,
     personal_applied: watch::Sender<u64>,
     session: Session,
     task: tokio::task::JoinHandle<()>,
 }
 
+#[derive(Default)]
+struct BindingStore {
+    state: Mutex<BindingState>,
+    owner_serial: Arc<AtomicU64>,
+}
+
+#[derive(Default)]
+struct BindingState {
+    current: Option<Binding>,
+    // The last authenticated local tenure, independent of transport retirement.
+    observed_owner: Option<(String, u64)>,
+}
+
+impl BindingStore {
+    fn lock(&self) -> MutexGuard<'_, BindingState> {
+        self.state.lock().expect("socket binding")
+    }
+
+    fn observe_owner(&self, state: &mut BindingState, room: &str, generation: Option<u64>) {
+        let observed = state
+            .observed_owner
+            .as_ref()
+            .map(|(room, generation)| (room.as_str(), *generation));
+        if observed != generation.map(|generation| (room, generation)) {
+            // Writers hold state. Saturate rather than ever revive a witness on wrap.
+            let serial = self.owner_serial.load(Ordering::Relaxed);
+            self.owner_serial
+                .store(serial.saturating_add(1), Ordering::Release);
+            state.observed_owner = generation.map(|generation| (room.to_owned(), generation));
+        }
+    }
+}
+
 struct Binding {
     transport: Generation,
     connection_id: String,
+    session_id: String,
     owner_generation: Option<u64>,
+    // Receivers pin the version at admission; a later reacquisition cannot revive them.
+    play_start_authority: watch::Sender<()>,
     ordered_track_play: bool,
     // Only the initial owner snapshot can authorize one reconciliation attempt.
     reconcile_basis: Option<ReattachBasis>,
@@ -160,11 +198,18 @@ struct Binding {
 }
 
 impl Binding {
-    fn new(transport: Generation, connection_id: String, owner_generation: Option<u64>) -> Self {
+    fn new(
+        transport: Generation,
+        connection_id: String,
+        session_id: String,
+        owner_generation: Option<u64>,
+    ) -> Self {
         Self {
             transport,
             connection_id,
+            session_id,
             owner_generation,
+            play_start_authority: watch::channel(()).0,
             ordered_track_play: false,
             reconcile_basis: None,
             command_counter: 0,
@@ -174,7 +219,12 @@ impl Binding {
 
     fn opening(transport: Generation, snapshot: &Snapshot, own: bool) -> Self {
         let owner = own.then_some(snapshot.owner.generation);
-        let mut binding = Self::new(transport, snapshot.connection_id.clone(), owner);
+        let mut binding = Self::new(
+            transport,
+            snapshot.connection_id.clone(),
+            snapshot.session_id.clone(),
+            owner,
+        );
         binding.ordered_track_play = snapshot.ordered_track_play;
         binding.reconcile_basis = owner.map(|generation| ReattachBasis {
             session_id: snapshot.session_id.clone(),
@@ -183,6 +233,18 @@ impl Binding {
             occurrence: snapshot.player.cursor.occurrence.clone(),
         });
         binding
+    }
+
+    fn publish_owner(&mut self, owner_generation: Option<u64>, session_rebound: bool) {
+        let owner_changed = self.owner_generation != owner_generation;
+        if session_rebound || owner_changed {
+            self.play_start_authority.send_replace(());
+        }
+        if owner_changed {
+            self.report_sequence = 0;
+            self.reconcile_basis = None;
+            self.owner_generation = owner_generation;
+        }
     }
 
     fn next_command_id(&self) -> Result<(u64, String), SocketError> {
@@ -233,7 +295,7 @@ pub(crate) fn spawn(
     let (event_out, events) = mpsc::channel(EVENT_CAPACITY);
     let (link_out, link) = watch::channel(Link::Connecting);
     let (owner_out, last_owner) = watch::channel(None);
-    let binding = Arc::new(Mutex::new(None));
+    let binding = Arc::new(BindingStore::default());
     let order_gate = Arc::new(Mutex::new(IngressSequence::default()));
     let personal_applied = watch::channel(0).0;
     let claims = ClaimRequests {
@@ -284,6 +346,73 @@ impl Socket {
             .map(|(_, own)| own)
     }
 
+    /// Fence speculative playback against the socket's ingress-side authority,
+    /// which changes before the engine receives a demotion.
+    pub(crate) fn play_start_live(
+        &self,
+        generation: Generation,
+        owner_generation: u64,
+    ) -> impl Fn() -> bool + Send + Sync + 'static {
+        let mut mode = self.session.network_changes();
+        let online = *mode.borrow_and_update() & 1 == 0;
+        let authority = if online && !self.session.is_expired() {
+            // Signals publishes or retires the link under the binding lock.
+            let binding = self.binding.lock();
+            binding
+                .current
+                .as_ref()
+                .filter(|b| {
+                    b.transport == generation
+                        && b.owner_generation == Some(owner_generation)
+                        && *self.link.borrow() == Link::Connected(generation)
+                })
+                .map(|b| b.play_start_authority.subscribe())
+        } else {
+            None
+        };
+        // PCM calls this per sample. Only inspect the watch versions, never
+        // borrow their values or acknowledge changes. Expiry retires the binding
+        // in the socket worker, like all other terminal transport changes.
+        move || {
+            authority
+                .as_ref()
+                .is_some_and(|epoch| matches!(epoch.has_changed(), Ok(false)))
+                && matches!(mode.has_changed(), Ok(false))
+        }
+    }
+
+    /// Once admitted on the exact binding, witness that the server has not
+    /// changed this local owner's tenure. Disconnect alone is not a demotion.
+    pub(crate) fn play_start_owner_live(
+        &self,
+        transport: Generation,
+        owner_generation: u64,
+    ) -> impl Fn() -> bool + Send + Sync + 'static {
+        let witness = self.binding.owner_serial.clone();
+        let serial = {
+            let binding = self.binding.lock();
+            binding
+                .current
+                .as_ref()
+                .filter(|b| {
+                    b.transport == transport
+                        && b.owner_generation == Some(owner_generation)
+                        && *self.link.borrow() == Link::Connected(transport)
+                        && binding
+                            .observed_owner
+                            .as_ref()
+                            .is_some_and(|(room, generation)| {
+                                room == &b.session_id && *generation == owner_generation
+                            })
+                })
+                .map(|_| witness.load(Ordering::Acquire))
+                .filter(|serial| *serial != u64::MAX)
+        };
+        // The atomic outlives the transport and cannot hide a prior revocation
+        // when the socket worker exits. The PCM path never locks.
+        move || serial.is_some_and(|serial| witness.load(Ordering::Acquire) == serial)
+    }
+
     /// Returns the generated ID after local admission only, not a server receipt.
     pub(crate) fn command(
         &self,
@@ -323,8 +452,9 @@ impl Socket {
         action: Action,
         picker: Option<PickerScope>,
     ) -> Result<String, SocketError> {
-        let mut binding = self.binding.lock().expect("socket binding");
+        let mut binding = self.binding.lock();
         let b = binding
+            .current
             .as_mut()
             .filter(|b| b.transport == generation)
             .ok_or(SocketError::NotConnected)?;
@@ -372,8 +502,9 @@ impl Socket {
         if !basis.valid() || !cursor.valid() {
             return Err(SocketError::Invalid);
         }
-        let mut binding = self.binding.lock().expect("socket binding");
+        let mut binding = self.binding.lock();
         let b = binding
+            .current
             .as_mut()
             .filter(|b| b.transport == transport && b.owner_generation == Some(basis.generation))
             .ok_or(SocketError::NotConnected)?;
@@ -401,8 +532,9 @@ impl Socket {
         if !report.valid() {
             return Err(SocketError::Invalid);
         }
-        let mut binding = self.binding.lock().expect("socket binding");
+        let mut binding = self.binding.lock();
         let b = binding
+            .current
             .as_mut()
             .filter(|b| b.transport == generation && b.owner_generation == Some(report.generation))
             .ok_or(SocketError::NotConnected)?;
@@ -429,8 +561,8 @@ impl Socket {
         generation: Generation,
         owner_generation: u64,
     ) -> Result<(), SocketError> {
-        let binding = self.binding.lock().expect("socket binding");
-        if !binding.as_ref().is_some_and(|b| {
+        let binding = self.binding.lock();
+        if !binding.current.as_ref().is_some_and(|b| {
             b.transport == generation && b.owner_generation == Some(owner_generation)
         }) {
             return Err(SocketError::NotConnected);
@@ -697,7 +829,7 @@ pub(crate) struct TestPeer {
     pub(crate) events: mpsc::Sender<Event>,
     pub(crate) link: watch::Sender<Link>,
     last_owner: watch::Sender<Option<(Generation, bool)>>,
-    binding: Arc<Mutex<Option<Binding>>>,
+    binding: Arc<BindingStore>,
     outbound: mpsc::Receiver<WriteFrame>,
 }
 
@@ -755,18 +887,26 @@ impl TestPeer {
 
     /// Install the opening snapshot's writer scope before delivering the test event.
     pub(crate) fn set_opening_snapshot(&self, snapshot: &Snapshot, own: bool) {
-        let mut binding = self.binding.lock().unwrap();
-        let transport = binding.as_ref().unwrap().transport;
-        *binding = Some(Binding::opening(transport, snapshot, own));
+        let mut binding = self.binding.lock();
+        let transport = binding.current.as_ref().unwrap().transport;
+        self.binding.observe_owner(
+            &mut binding,
+            &snapshot.session_id,
+            own.then_some(snapshot.owner.generation),
+        );
+        binding.current = Some(Binding::opening(transport, snapshot, own));
         self.last_owner.send_replace(Some((transport, own)));
     }
 
     pub(crate) fn set_owner_generation(&self, owner_generation: Option<u64>) {
-        let mut binding = self.binding.lock().unwrap();
-        let binding = binding.as_mut().unwrap();
-        binding.owner_generation = owner_generation;
+        let mut binding = self.binding.lock();
+        let room = binding.current.as_ref().unwrap().session_id.clone();
+        self.binding
+            .observe_owner(&mut binding, &room, owner_generation);
+        let current = binding.current.as_mut().unwrap();
+        current.publish_owner(owner_generation, false);
         self.last_owner
-            .send_replace(Some((binding.transport, owner_generation.is_some())));
+            .send_replace(Some((current.transport, owner_generation.is_some())));
     }
 }
 
@@ -785,11 +925,13 @@ impl Socket {
         let (owner_out, last_owner) = watch::channel(None);
         let (event_out, events) = mpsc::channel(capacity);
         let (outbound, input) = mpsc::channel(OUTBOUND_CAPACITY);
-        let binding = Arc::new(Mutex::new(Some(Binding::new(
+        let binding = Arc::new(BindingStore::default());
+        binding.lock().current = Some(Binding::new(
             generation,
             "test-connection".into(),
+            String::new(),
             None,
-        ))));
+        ));
         let socket = Self {
             link,
             events,
@@ -1023,7 +1165,7 @@ struct Signals {
     personal_applied: watch::Sender<u64>,
     link: watch::Sender<Link>,
     last_owner: watch::Sender<Option<(Generation, bool)>>,
-    binding: Arc<Mutex<Option<Binding>>>,
+    binding: Arc<BindingStore>,
     events: mpsc::Sender<Event>,
 }
 
@@ -1038,22 +1180,30 @@ impl Signals {
         let mut gate = self.order_gate.lock().expect("socket order admission gate");
         if let EventKind::Snapshot(snapshot) = &kind {
             let own_generation = owner_generation(&snapshot.owner, device);
-            // Publish the fence before attempting to enqueue its display projection.
-            // Retirement leaves this value intact. A fresh hello must obtain the
+            let mut binding = self.binding.lock();
+            if first
+                || binding
+                    .current
+                    .as_ref()
+                    .is_some_and(|b| b.transport == generation)
+            {
+                self.binding
+                    .observe_owner(&mut binding, &snapshot.session_id, own_generation);
+                if !first && let Some(b) = &mut binding.current {
+                    let session_rebound = b.session_id != snapshot.session_id;
+                    b.publish_owner(own_generation, session_rebound);
+                    if session_rebound {
+                        b.session_id.clone_from(&snapshot.session_id);
+                    }
+                    b.ordered_track_play = snapshot.ordered_track_play;
+                }
+            }
+            drop(binding);
+            // Publish authority before attempting to enqueue its display projection.
+            // Retirement leaves last_owner intact. A fresh hello must obtain the
             // engine's claim before a new transport can replace it.
             self.last_owner
                 .send_replace(Some((generation, own_generation.is_some())));
-            if !first {
-                let mut binding = self.binding.lock().expect("socket binding");
-                if let Some(b) = binding.as_mut().filter(|b| b.transport == generation) {
-                    b.ordered_track_play = snapshot.ordered_track_play;
-                    if b.owner_generation != own_generation {
-                        b.report_sequence = 0;
-                        b.reconcile_basis = None;
-                    }
-                    b.owner_generation = own_generation;
-                }
-            }
         }
         let permit = match self.events.try_reserve() {
             Ok(permit) => permit,
@@ -1068,8 +1218,8 @@ impl Signals {
             let EventKind::Snapshot(s) = &kind else {
                 unreachable!("first frame is a snapshot")
             };
-            let mut binding = self.binding.lock().expect("socket binding");
-            *binding = Some(Binding::opening(
+            let mut binding = self.binding.lock();
+            binding.current = Some(Binding::opening(
                 generation,
                 s,
                 owner_generation(&s.owner, device).is_some(),
@@ -1089,9 +1239,10 @@ impl Signals {
     }
 
     fn retire(&self, link: Link) {
-        let mut binding = self.binding.lock().expect("socket binding");
+        let mut binding = self.binding.lock();
+        // Close only the provisional watch. The owner witness survives the link.
+        binding.current = None;
         self.link.send_replace(link);
-        *binding = None;
     }
 }
 
@@ -1671,7 +1822,8 @@ fn decode(raw: &str, device: &str) -> Result<Incoming, End> {
 }
 
 fn decode_link(raw: &str, device: &str, bulk: bool) -> Result<Incoming, End> {
-    if raw.len() > MAX_INBOUND {
+    // Internally tagged Serde enums can also accept positional sequences.
+    if raw.len() > MAX_INBOUND || !raw.trim_start().starts_with('{') {
         return Err(End::Protocol);
     }
     let incoming: Incoming = serde_json::from_str(raw).map_err(|_| End::Protocol)?;
@@ -1817,6 +1969,8 @@ impl Connection {
                 EventKind::State(s)
             }
             Incoming::Execute(e) => EventKind::Execute(e),
+            Incoming::PlayStart(s) => EventKind::PlayStart(s),
+            Incoming::PlayStartCancel(c) => EventKind::PlayStartCancel(c),
             Incoming::Observation(o) => EventKind::Observation(o),
             Incoming::Offer(o) => EventKind::Offer(o),
             Incoming::Result(r) => EventKind::Result(r),
@@ -1994,6 +2148,151 @@ mod tests;
 #[cfg(test)]
 #[path = "bulk_socket_tests.rs"]
 mod bulk_tests;
+
+#[cfg(test)]
+mod play_start_tests {
+    use super::*;
+
+    #[test]
+    fn play_start_frames_are_strict() {
+        let start = r#"{"type":"playStart","generation":3,"revision":8,"commandId":"conn:1","trackId":"track"}"#;
+        let cancel = r#"{"type":"playStartCancel","generation":3,"commandId":"conn:1"}"#;
+        let Ok(Incoming::PlayStart(start_frame)) = decode(start, "desk") else {
+            panic!("expected playStart");
+        };
+        assert_eq!(
+            start_frame,
+            PlayStart {
+                generation: 3,
+                revision: 8,
+                command_id: "conn:1".into(),
+                track_id: "track".into(),
+            }
+        );
+        assert!(matches!(
+            decode(cancel, "desk"),
+            Ok(Incoming::PlayStartCancel(c)) if c.generation == 3 && c.command_id == "conn:1"
+        ));
+        for raw in [
+            r#"["playStart",3,8,"conn:1","track"]"#.into(),
+            start.replace("\"revision\":8,", ""),
+            start.replace("\"revision\":8", "\"revision\":9007199254740992"),
+            start.replace("\"track\"", r#""\u0000""#),
+            start.replace("\"track\"", "null"),
+            cancel.replace("\"conn:1\"", "\"conn:01\""),
+            cancel.replace("\"generation\":3", "\"generation\":9007199254740992"),
+            cancel.replace('}', r#", "revision": 8}"#),
+        ] {
+            assert!(matches!(decode(&raw, "desk"), Err(End::Protocol)), "{raw}");
+        }
+    }
+
+    fn snapshot(generation: u64, device_id: Option<String>) -> Snapshot {
+        Snapshot {
+            session_id: "session".into(),
+            connection_id: "conn".into(),
+            ordered_track_play: false,
+            revision: 8,
+            owner: Owner {
+                generation,
+                device_id,
+            },
+            devices: Vec::new(),
+            player: State::default(),
+            observation: None,
+            server_time_ms: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn play_start_live_uses_binding_before_the_actor_drains_ingress() {
+        let api = Api::new(crate::api::Origin::parse("http://127.0.0.1:1").unwrap()).unwrap();
+        let session = api.test_session();
+        let (socket, peer) = Socket::test_peer(session.clone(), 0);
+        let opening = snapshot(3, Some("desk".into()));
+        let mut receive = peer.begin_receive(&socket, opening.clone(), "desk");
+        let transport = receive.generation();
+        let live = socket.play_start_live(transport, 3);
+        assert!(live());
+        assert!(!socket.play_start_live(0, 3)());
+        assert!(!socket.play_start_live(transport, 2)());
+
+        let owner_live = socket.play_start_owner_live(transport, 3);
+        receive.snapshot(opening.clone());
+        assert!(live()); // Identical snapshots are not revocations.
+        assert!(owner_live());
+        receive.snapshot(snapshot(4, None));
+        assert!(!live());
+        assert!(!owner_live());
+        let mut reacquired = opening;
+        // A new server session can reuse the same owner generation on this transport.
+        reacquired.session_id = "new-session".into();
+        receive.snapshot(reacquired.clone());
+        assert!(!live());
+        assert!(!owner_live());
+        assert_eq!(socket.events.len(), 4); // The actor hasn't consumed any snapshots.
+        let live = socket.play_start_live(transport, 3);
+        let owner_live = socket.play_start_owner_live(transport, 3);
+        assert!(live());
+        assert!(owner_live());
+
+        // Even a direct session rebind with an identical generation revokes the guard.
+        reacquired.session_id = "another-session".into();
+        receive.snapshot(reacquired.clone());
+        assert!(!live());
+        assert!(!owner_live());
+        let live = socket.play_start_live(transport, 3);
+        let owner_live = socket.play_start_owner_live(transport, 3);
+        assert!(live());
+        session.set_offline(true);
+        assert!(!live());
+        assert!(owner_live());
+        session.set_offline(false);
+        assert!(!live());
+
+        receive.signals.retire(Link::Disconnected);
+        let receive = peer.begin_receive(&socket, reacquired, "desk");
+        let current = socket.play_start_live(receive.generation(), 3);
+        assert!(current());
+        assert!(!socket.play_start_live(transport, 3)());
+        receive.signals.retire(Link::Disconnected);
+        assert!(!current());
+    }
+
+    #[tokio::test]
+    async fn owner_witness_survives_retirement_and_same_tenure_rebind() {
+        let api = Api::new(crate::api::Origin::parse("http://127.0.0.1:1").unwrap()).unwrap();
+        let (socket, peer) = Socket::test_peer(api.test_session(), 0);
+        let opening = snapshot(3, Some("desk".into()));
+        let receive = peer.begin_receive(&socket, opening.clone(), "desk");
+        let transport = receive.generation();
+        let owner_live = socket.play_start_owner_live(transport, 3);
+        assert!(owner_live());
+        assert!(!socket.play_start_owner_live(transport, 2)());
+
+        receive.signals.retire(Link::Disconnected);
+        drop(receive);
+        assert!(owner_live());
+        assert!(!socket.play_start_owner_live(transport, 3)());
+        let mut receive = peer.begin_receive(&socket, opening, "desk");
+        let rebound = receive.generation();
+        assert_ne!(transport, rebound);
+        assert!(owner_live());
+        assert!(!socket.play_start_owner_live(transport, 3)());
+        let rebound_live = socket.play_start_owner_live(rebound, 3);
+        assert!(rebound_live());
+
+        receive.snapshot(snapshot(4, Some("desk".into())));
+        let current = socket.play_start_owner_live(rebound, 4);
+        assert!(current());
+        drop(receive);
+        drop(peer);
+        drop(socket);
+        assert!(!owner_live());
+        assert!(!rebound_live());
+        assert!(current());
+    }
+}
 
 async fn run_links<S, F>(
     session: Session,

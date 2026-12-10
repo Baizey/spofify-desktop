@@ -7,6 +7,8 @@ import { ReorderList, ReorderRow } from "reorder.slint";
 import { ArtistCredit } from "credits.slint";
 import { Editor, SignInView } from "forms.slint";
 import { DockLayout, PlayerBar } from "playback.slint";
+import { PlaybackSeekStyle } from "seekbar-form.slint";
+export { PlaybackSeekStyle }
 import { DeviceRow } from "output-picker.slint";
 import { NowPlaying, TimedLyricLine } from "now-playing.slint";
 import { Settings } from "settings.slint";
@@ -29,6 +31,7 @@ export struct QueueRow {
 }
 
 export struct TrackLoudness { binding: string, text: string, min-seconds: float, max-seconds: float }
+export struct DockWaveform { track-id: string, binding: string, min-seconds: float, max-seconds: float, samples: [float] }
 export struct PlaylistSourceRestore { y: float, before: int, after: int, control: string, occurrence: string, serial: int }
 export struct PlaylistActions {
     play: bool, queue: bool, offline-action: string, rename: bool, rules: bool, remove-action: string,
@@ -231,11 +234,14 @@ export component AppWindow inherits Window {
     callback seek-lyric(int, string, string);
     pure callback step-lyric-seek([TimedLyricLine], int, int, bool) -> int;
     pure callback resolve-active-lyric([TimedLyricLine], float, float) -> int;
-    in property <[float]> waveform;
+    in property <DockWaveform> dock-waveform;
+    out property <[float]> waveform: root.dock-waveform.track-id == root.now-track-id
+        && root.dock-waveform.binding == root.loudness-source-token
+        && root.duration > 0 && root.duration >= root.dock-waveform.min-seconds
+        && root.duration <= root.dock-waveform.max-seconds ? root.dock-waveform.samples : [];
     in property <string> loudness-source-token;
-    in property <bool> saved-playback;
     in property <TrackLoudness> track-loudness;
-    out property <string> current-track-loudness: (!root.local-mode || root.saved-playback) && root.loudness-source-token != ""
+    out property <string> current-track-loudness: !root.local-mode && root.loudness-source-token != ""
         && root.track-loudness.binding == root.loudness-source-token
         && root.duration > 0 && root.duration >= root.track-loudness.min-seconds
         && root.duration <= root.track-loudness.max-seconds ? root.track-loudness.text : "";
@@ -248,12 +254,15 @@ export component AppWindow inherits Window {
     in property <bool> account-actions-available: true;
     in property <bool> saved-queue-enabled: true;
     in property <bool> local-playback;
+    in property <bool> saved-playback;
     in property <string> music-storage;
     in property <bool> crossfade-enabled;
     in property <string> crossfade-status;
     callback crossfade-changed(bool);
     in property <float> density-scale: 1.0;
     callback density-changed(float);
+    in property <PlaybackSeekStyle> seekbar-style: PlaybackSeekStyle.capsule-bars;
+    callback seekbar-style-changed(PlaybackSeekStyle);
 
     in property <string> room-token;
     in property <string> media-track-token;
@@ -1043,6 +1052,8 @@ export component AppWindow inherits Window {
                                 scale: root.density-scale;
                                 sign-out => { root.sign-out(); } toggle-offline => { root.flip-offline(); }
                                 density-changed(scale) => { root.density-changed(scale); }
+                                seekbar-style: root.seekbar-style;
+                                seekbar-style-changed(style) => { root.seekbar-style-changed(style); }
                                 focused(y, h) => { catalog-scroll.reveal(catalog.y + self.y + y, h); }
                             }
                             if root.is-history && !root.history-show-top && root.browse-rows.length == 0 && !root.page-busy && !root.page-error: VerticalLayout {
@@ -1669,7 +1680,7 @@ export component AppWindow inherits Window {
             title-focus-serial: shell.dock-title-focus-serial;
             status: root.playback-status;
             artwork: root.cover-art; elapsed: root.elapsed; duration: root.duration;
-            waveform: root.waveform;
+            waveform: root.waveform; seekbar-style: root.seekbar-style;
             can-seek: root.can-seek && (!root.local-mode || root.local-playback);
             playing: root.wants-pause; can-toggle: root.can-control && (!root.local-mode || root.local-playback);
             can-skip: root.local-playback ? root.can-control : root.remote-controls;

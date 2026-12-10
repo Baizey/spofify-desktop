@@ -460,27 +460,33 @@ pub struct Item {
 enum AudioRequest {
     Listening,
     Offline,
+    OfflineBundle,
+}
+
+struct OfflineHeaders {
+    deadline: tokio::time::Instant,
+    preserve_not_found: bool,
 }
 
 impl AudioRequest {
     fn header_budget(self) -> Duration {
         match self {
             Self::Listening => REQUEST_TIMEOUT,
-            Self::Offline => OFFLINE_PREP_TIMEOUT,
+            Self::Offline | Self::OfflineBundle => OFFLINE_PREP_TIMEOUT,
         }
     }
 
     fn timeout_error(self) -> ApiError {
         match self {
             Self::Listening => NETWORK,
-            Self::Offline => api_auth::TRANSIENT_NETWORK,
+            Self::Offline | Self::OfflineBundle => api_auth::TRANSIENT_NETWORK,
         }
     }
 
     fn transport_error(self) -> fn(reqwest::Error) -> ApiError {
         match self {
             Self::Listening => network_error,
-            Self::Offline => api_auth::auth_probe_transport,
+            Self::Offline | Self::OfflineBundle => api_auth::auth_probe_transport,
         }
     }
 }
@@ -691,6 +697,7 @@ impl Api {
                 .header(header::CONNECTION, "Upgrade")
                 .header(header::UPGRADE, "websocket")
                 .header("X-Spofify-Device-Kind", "desktop")
+                .header("Spofify-Playback-Start", "1")
                 .header(header::SEC_WEBSOCKET_VERSION, "13")
                 .header(header::SEC_WEBSOCKET_KEY, key);
             let response = self
@@ -804,7 +811,10 @@ impl Api {
                 false,
                 false,
                 kind.transport_error(),
-                matches!(kind, AudioRequest::Offline).then_some(deadline),
+                (!matches!(kind, AudioRequest::Listening)).then_some(OfflineHeaders {
+                    deadline,
+                    preserve_not_found: matches!(kind, AudioRequest::OfflineBundle),
+                }),
             ),
         )
         .await
@@ -1025,18 +1035,65 @@ impl Api {
         session: &Session,
         track_id: &str,
     ) -> Result<Option<Vec<u8>>, ApiError> {
-        match self
-            .offline_track_json(session, track_id, "bundle", crate::media::saved::MAX_BUNDLE)
+        self.with_authenticated_network(session, async {
+            let url = self.offline_track_url(track_id, "bundle")?;
+            let response = match self
+                .send_audio_headers(
+                    session,
+                    url,
+                    "application/json",
+                    AudioRequest::OfflineBundle,
+                )
+                .await
+            {
+                Ok(response) => response,
+                Err(err) if matches!(err.status, 405 | 501) => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            tokio::time::timeout(BODY_STALL, async {
+                if response.status() == 404 {
+                    // A legacy router can return an untyped 404. The bundle route's
+                    // typed denial is authoritative and must not reopen /media.
+                    if content_type(&response).as_deref() == Ok("application/json") {
+                        #[derive(Deserialize)]
+                        struct OfflineDenial {
+                            error: OfflineCode,
+                        }
+                        #[derive(Deserialize)]
+                        struct OfflineCode {
+                            code: String,
+                        }
+                        let failure = Self::response_error(404, false);
+                        let body = self
+                            .resource_bytes(
+                                session,
+                                response,
+                                4096,
+                                failure,
+                                api_auth::auth_probe_transport,
+                            )
+                            .await?;
+                        if serde_json::from_slice::<OfflineDenial>(&body)
+                            .is_ok_and(|denial| denial.error.code == "MEDIA_UNAVAILABLE")
+                        {
+                            return Err(failure);
+                        }
+                    }
+                    return Ok(None);
+                }
+                match self
+                    .offline_json_body(session, response, crate::media::saved::MAX_BUNDLE)
+                    .await
+                {
+                    Ok(body) => Ok(Some(body)),
+                    Err(err) if err == INVALID_RESPONSE => Ok(None),
+                    Err(err) => Err(err),
+                }
+            })
             .await
-        {
-            Ok(body) => Ok(Some(body)),
-            // Legacy route absence or an incompatible/oversized representation.
-            // /media remains authoritative (including on a genuine track 404).
-            Err(err) if err == INVALID_RESPONSE || matches!(err.status, 404 | 405 | 501) => {
-                Ok(None)
-            }
-            Err(err) => Err(err),
-        }
+            .map_err(|_| api_auth::TRANSIENT_NETWORK)?
+        })
+        .await
     }
 
     async fn offline_track_json(
@@ -1365,7 +1422,7 @@ impl Api {
         login: bool,
         upgrading: bool,
         transport_error: fn(reqwest::Error) -> ApiError,
-        offline_header_deadline: Option<tokio::time::Instant>,
+        offline_headers: Option<OfflineHeaders>,
     ) -> Result<Response, ApiError> {
         let (client, request) = request.build_split();
         let mut request = request.map_err(transport_error)?;
@@ -1389,6 +1446,10 @@ impl Api {
                 .await?;
             let status = response.status();
             if status.is_success()
+                || status == 404
+                    && offline_headers
+                        .as_ref()
+                        .is_some_and(|headers| headers.preserve_not_found)
                 || upgrading
                     && session.is_some()
                     && status == reqwest::StatusCode::SWITCHING_PROTOCOLS
@@ -1403,7 +1464,10 @@ impl Api {
                 // An offline header deadline must not cut the 429 sleep and
                 // turn it into a transient timeout the pin worker can retry.
                 let wake = tokio::time::Instant::now() + delay;
-                if offline_header_deadline.is_some_and(|deadline| wake > deadline) {
+                if offline_headers
+                    .as_ref()
+                    .is_some_and(|headers| wake > headers.deadline)
+                {
                     return Err(Self::response_error(status.as_u16(), login));
                 }
                 // Do not drain an untrusted error body, or hold the response across the wait.
@@ -2521,7 +2585,10 @@ mod tests {
                 false,
                 false,
                 api_auth::auth_probe_transport,
-                Some(deadline),
+                Some(OfflineHeaders {
+                    deadline,
+                    preserve_not_found: false,
+                }),
             ),
         )
         .await
@@ -2697,6 +2764,82 @@ mod tests {
             assert_eq!(request.header("accept"), Some("application/json"));
             assert!(request.header("cookie").is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn offline_bundle_typed_absence_is_authoritative_but_legacy_absence_reads_media() {
+        use crate::offline::{Error, OfflineStore};
+        use std::{fs, os::unix::fs::DirBuilderExt};
+
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Fixture(root);
+        let store = OfflineStore::open(&root.0).unwrap();
+        let item = Item {
+            id: "track".into(),
+            name: "Fixture track".into(),
+            kind: "track".into(),
+            artists: "Fixture artist".into(),
+            artist_credits: vec![],
+            album_artist: None,
+            album_id: String::new(),
+            album_name: String::new(),
+            duration_ms: 1000,
+            has_audio: true,
+            track_number: 1,
+            disc_number: 1,
+        };
+        let typed = Wire::new(vec![reply(
+            404,
+            &[("Content-Type", "application/json")],
+            r#"{"error":{"code":"MEDIA_UNAVAILABLE","message":"The offline media request could not be completed."}}"#,
+        )]);
+        let api = typed.api();
+        assert_eq!(
+            store
+                .download(&api, &api.test_session(), &item)
+                .await
+                .unwrap_err(),
+            Error::Api(Api::response_error(404, false)),
+        );
+        assert_eq!(
+            typed
+                .recorded()
+                .iter()
+                .map(|r| r.first_line.as_str())
+                .collect::<Vec<_>>(),
+            ["GET /api/me/offline/v1/tracks/track/bundle HTTP/1.1",]
+        );
+
+        let legacy = Wire::new(vec![
+            reply(404, &[("Content-Type", "text/plain")], "404 page not found"),
+            reply(403, &[], "denied"),
+        ]);
+        let api = legacy.api();
+        assert_eq!(
+            store
+                .download(&api, &api.test_session(), &item)
+                .await
+                .unwrap_err(),
+            Error::Api(Api::response_error(403, false)),
+        );
+        assert_eq!(
+            legacy
+                .recorded()
+                .iter()
+                .map(|r| r.first_line.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "GET /api/me/offline/v1/tracks/track/bundle HTTP/1.1",
+                "GET /api/me/offline/v1/tracks/track/media HTTP/1.1",
+            ]
+        );
     }
 
     #[tokio::test]
@@ -2985,6 +3128,8 @@ mod tests {
         assert_eq!(socket.header("upgrade"), Some("websocket"));
         assert!(socket.header("sec-websocket-protocol").is_none());
         assert_eq!(socket.header("sec-websocket-version"), Some("13"));
+        assert_eq!(socket.header("spofify-playback-start"), Some("1"));
+        assert!(ticket.header("spofify-playback-start").is_none());
         assert!(socket.body.is_empty());
         assert!(socket.header("x-csrf-token").is_none());
         assert!(

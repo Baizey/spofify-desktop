@@ -1,11 +1,15 @@
 //! Confirmed room intent plus an initiator-only projection. This reducer never
 //! executes a command, turns a position sample into intent, or replays a write.
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use crate::socket::{
     Action, Command, CommandBasis, CommandResult, Cursor, Device, Intent, MAX_SAFE_INTEGER,
     Observation, ObservationStatus, ObservationUpdate, Owner, Ownership, PlayerDelta,
-    QueueEditKind, ReattachBasis, Repeat, ResultStatus, Snapshot, State, StateUpdate, Track,
+    QueueEditKind, ReattachBasis, Repeat, ResultStatus, Selection, Snapshot, State, StateUpdate,
+    Track,
 };
 
 const MAX_PENDING: usize = 64;
@@ -111,6 +115,14 @@ impl Projection {
 
     pub(crate) fn can_submit(&self) -> bool {
         self.attached && !self.needs_sync && self.pending.len() < MAX_PENDING
+    }
+
+    pub(crate) fn permits_trial(&self, id: &str) -> bool {
+        self.can_submit()
+            && self
+                .pending
+                .iter()
+                .all(|p| p.reflected || p.id == id || !interrupts_play(&p.action))
     }
 
     pub(crate) fn basis(&self, action: &Action) -> Option<CommandBasis> {
@@ -270,13 +282,14 @@ impl Projection {
             }
             return Apply::Ignored;
         }
+        let cursor_changed = frame.delta.cursor.is_some();
         if current.revision.checked_add(1) != Some(frame.revision)
-            || apply_delta(&mut current.player, &frame.delta).is_err()
+            || apply_delta(&mut current.player, frame.delta).is_err()
         {
             return self.gap();
         }
         current.revision = frame.revision;
-        if frame.delta.cursor.is_some() {
+        if cursor_changed {
             // Seek/Pause can change execution without changing the occurrence.
             current.observation = None;
         }
@@ -418,22 +431,22 @@ impl Projection {
         let Some(confirmed) = &self.confirmed else {
             return;
         };
-        let mut pending = self
+        // A pending catalog Play hides stale observations but does not change
+        // the queue. Borrow it until a command actually changes the projection.
+        let mut state = Cow::Borrowed(&confirmed.player);
+        for command in self
             .pending
             .iter()
             .filter(|p| !p.reflected && p.basis.generation == confirmed.owner.generation)
-            .peekable();
-        if pending.peek().is_none() {
-            return;
-        }
-        let mut state = confirmed.player.clone();
-        for command in pending {
+        {
             let observed = (!self.suppress_observation)
                 .then_some(confirmed.observation.as_ref())
                 .flatten();
             self.suppress_observation |= project(&mut state, command, observed);
         }
-        self.projected = Some(state);
+        if let Cow::Owned(state) = state {
+            self.projected = Some(state);
+        }
     }
 }
 
@@ -472,11 +485,11 @@ fn duration_ms(row: &Track) -> Option<u64> {
 
 /// Apply a keyed server delta transactionally; port of the legacy queue edit
 /// interpreter, not its playback semantics or cursor format.
-fn apply_delta(state: &mut State, delta: &PlayerDelta) -> Result<(), ()> {
+fn apply_delta(state: &mut State, delta: PlayerDelta) -> Result<(), ()> {
     let cursor = delta.cursor.as_ref().unwrap_or(&state.cursor);
-    if let Some(edit) = &delta.queue {
+    if let Some(edit) = delta.queue {
         let queue = match edit.kind {
-            QueueEditKind::Replace => edit.rows.clone(),
+            QueueEditKind::Replace => edit.rows,
             QueueEditKind::Insert => {
                 let at = if edit.before == 0 {
                     state.queue.len()
@@ -485,9 +498,9 @@ fn apply_delta(state: &mut State, delta: &PlayerDelta) -> Result<(), ()> {
                 };
                 state.queue[..at]
                     .iter()
-                    .chain(&edit.rows)
-                    .chain(&state.queue[at..])
                     .cloned()
+                    .chain(edit.rows)
+                    .chain(state.queue[at..].iter().cloned())
                     .collect()
             }
             QueueEditKind::Remove => {
@@ -544,8 +557,8 @@ fn apply_delta(state: &mut State, delta: &PlayerDelta) -> Result<(), ()> {
     } else if delta.cursor.is_some() && !cursor_in(&state.queue, cursor) {
         return Err(());
     }
-    if let Some(cursor) = &delta.cursor {
-        state.cursor = cursor.clone();
+    if let Some(cursor) = delta.cursor {
+        state.cursor = cursor;
     }
     if let Some(repeat) = delta.repeat {
         state.repeat = repeat;
@@ -600,6 +613,35 @@ pub(crate) fn successor_key(state: &State, natural: bool) -> u64 {
         .map_or(0, |r| r.key)
 }
 
+/// A provisional source commits only to the exact selected occurrence, not
+/// merely another row that happens to refer to the same track.
+pub(crate) fn matches_play_selection(action: &Action, row: &Track) -> bool {
+    let Action::Play {
+        selection: Selection::Track { track, context, .. },
+        ..
+    } = action
+    else {
+        return false;
+    };
+    row.id == track.id
+        && row.entry_id == track.entry_id
+        && row.target_id == track.target_id
+        && row.occurrence_id == track.occurrence_id
+        && context.as_ref().is_none_or(|requested| {
+            row.playback_context.as_ref().is_some_and(|actual| {
+                actual.context.kind == requested.kind && actual.context.id == requested.id
+            })
+        })
+}
+
+/// Actions that must be addressed to confirmed playback, never a trial run.
+pub(crate) fn interrupts_play(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Play { .. } | Action::Jump { .. } | Action::Close | Action::Select { .. }
+    ) || transport_action(action)
+}
+
 fn transport_action(action: &Action) -> bool {
     matches!(
         action,
@@ -619,7 +661,7 @@ fn choose(state: &mut State, key: u64) {
 /// Replay one user intent, returning whether it conflicts with the last actual
 /// observation. Play/Add haven't resolved catalog provenance; project neither
 /// invented queue rows nor replacement IDs for those requests.
-fn project(state: &mut State, command: &Pending, obs: Option<&Observation>) -> bool {
+fn project(state: &mut Cow<'_, State>, command: &Pending, obs: Option<&Observation>) -> bool {
     let action = &command.action;
     let basis = &command.basis;
     let pos = index(state, state.cursor.key);
@@ -636,13 +678,15 @@ fn project(state: &mut State, command: &Pending, obs: Option<&Observation>) -> b
     match action {
         Action::Play { .. } => return true,
         Action::Add { .. } | Action::Select { .. } => {}
-        Action::Repeat { repeat } => state.repeat = *repeat,
+        Action::Repeat { repeat } => state.to_mut().repeat = *repeat,
         Action::Shuffle { shuffle, seed } if *shuffle != state.shuffle => {
+            let state = state.to_mut();
             state.shuffle = *shuffle;
             shuffle_upcoming(&mut state.queue, upcoming, *shuffle, *seed);
         }
         Action::Shuffle { .. } => {}
         Action::Close => {
+            let state = state.to_mut();
             state.queue.clear();
             state.cursor = Cursor::default();
             state.collection_first = 0;
@@ -650,12 +694,14 @@ fn project(state: &mut State, command: &Pending, obs: Option<&Observation>) -> b
             return true;
         }
         Action::Clear if upcoming < state.queue.len() => {
+            let state = state.to_mut();
             state.queue.truncate(upcoming);
             state.collection_first = 0;
         }
         Action::Clear => {}
         Action::Remove { key } => {
             if let Some(at) = index(state, *key).filter(|&at| at >= upcoming) {
+                let state = state.to_mut();
                 state.queue.remove(at);
                 state.collection_first = 0;
             }
@@ -673,6 +719,7 @@ fn project(state: &mut State, command: &Pending, obs: Option<&Observation>) -> b
                 };
                 anchor + 1
             };
+            let state = state.to_mut();
             let row = state.queue.remove(at);
             state
                 .queue
@@ -685,11 +732,12 @@ fn project(state: &mut State, command: &Pending, obs: Option<&Observation>) -> b
         }
         Action::Jump { key } => {
             if index(state, *key).is_some() {
-                choose(state, *key);
+                choose(state.to_mut(), *key);
                 return true;
             }
         }
         Action::Pause => {
+            let state = state.to_mut();
             state.cursor.desired_playing = false;
             state.cursor.position_ms = measured;
             return true;
@@ -700,13 +748,14 @@ fn project(state: &mut State, command: &Pending, obs: Option<&Observation>) -> b
             {
                 return false;
             }
+            let state = state.to_mut();
             state.cursor.desired_playing = true;
             state.cursor.position_ms = measured;
             return true;
         }
         Action::Seek { position_ms } => {
             if *position_ms <= MAX_SAFE_INTEGER {
-                state.cursor.position_ms = *position_ms;
+                state.to_mut().cursor.position_ms = *position_ms;
                 return true;
             }
         }
@@ -715,6 +764,7 @@ fn project(state: &mut State, command: &Pending, obs: Option<&Observation>) -> b
             if basis.successor_key != Some(key) {
                 return false;
             }
+            let state = state.to_mut();
             if key == 0 {
                 state.cursor.desired_playing = false;
                 state.cursor.position_ms = measured;
@@ -734,7 +784,8 @@ fn project(state: &mut State, command: &Pending, obs: Option<&Observation>) -> b
                 } else {
                     pos
                 };
-                choose(state, state.queue[target].key);
+                let key = state.queue[target].key;
+                choose(state.to_mut(), key);
                 return true;
             }
         }
@@ -888,6 +939,11 @@ mod tests {
         let mut unavailable = room();
         let previous = unavailable.confirmed().unwrap().clone();
         register(&mut unavailable, 1, history.clone());
+        assert!(
+            unavailable.projected.is_none(),
+            "Play must not copy the existing queue"
+        );
+        assert!(unavailable.suppress_observation);
         assert!(result(&mut unavailable, 1, "unavailable", 10));
         assert_eq!(unavailable.projected(), Some(&previous));
 
@@ -940,6 +996,25 @@ mod tests {
         assert!(controller.pending.is_empty());
         let next = register(&mut controller, 3, Action::Next);
         assert_eq!(next["basis"]["successorKey"], 5);
+    }
+
+    #[test]
+    fn replacement_installs_the_received_queue_without_copying_rows() {
+        let mut room = room();
+        let frame: StateUpdate = decode(json!({
+            "type": "state", "generation": 1, "revision": 11,
+            "delta": {
+                "queue": {"kind": "replace", "rows": [
+                    {"id": "new", "key": 5, "order": 5, "intent": "low"}
+                ]},
+                "cursor": cursor(5, "visit-new", 0, true)
+            }
+        }));
+        let incoming = frame.delta.queue.as_ref().unwrap().rows.as_ptr();
+        assert_eq!(room.apply_state(frame), Apply::Applied);
+        let state = room.confirmed().unwrap();
+        assert_eq!(state.queue.as_ptr(), incoming);
+        assert_eq!(state.current().unwrap().id, "new");
     }
 
     #[test]

@@ -67,6 +67,7 @@ pub struct Audio {
     #[cfg(test)]
     test_eager: bool,
     primary: Option<Run>,
+    suspended: Option<SuspendedRun>,
     crossfade: Option<Crossfade>,
     master_gain: MasterGain,
     cached: Option<(String, AudioInput)>,
@@ -117,6 +118,14 @@ impl Drop for Run {
         self.authority.revoke();
         self.sink.stop();
     }
+}
+
+/// Preserve the confirmed decoder and media while a Play is speculative.
+struct SuspendedRun {
+    primary: Option<Run>,
+    cached: Option<(String, AudioInput)>,
+    elapsed: f64,
+    duration: f64,
 }
 
 struct Crossfade {
@@ -201,6 +210,7 @@ impl Audio {
             #[cfg(test)]
             test_eager: false,
             primary: None,
+            suspended: None,
             crossfade: None,
             master_gain,
             cached: None,
@@ -288,6 +298,17 @@ impl Audio {
         authority: Authority,
     ) -> Status {
         self.stop();
+        self.start(id, source.into(), elapsed, duration, authority)
+    }
+
+    fn start(
+        &mut self,
+        id: String,
+        source: AudioInput,
+        elapsed: f64,
+        duration: f64,
+        authority: Authority,
+    ) -> Status {
         self.anchor(elapsed, duration);
         if !self.current() || !authority.may_start() {
             return Status::Rejected;
@@ -298,7 +319,6 @@ impl Audio {
             return e;
         }
         let output = self.playback_mixer().expect("output initialized");
-        let source = source.into();
         let run = match self.attach(&output, source.clone(), self.elapsed, authority, false) {
             Ok(run) => run,
             Err(e) => return e,
@@ -307,6 +327,66 @@ impl Audio {
         self.primary = Some(run);
         Status::Ok
     }
+    /// Render a new run without discarding the previously admitted source. The
+    /// caller must commit it against a matching Play or restore the old run.
+    pub(crate) fn trial_play(
+        &mut self,
+        id: String,
+        source: AudioInput,
+        authority: Authority,
+    ) -> Status {
+        self.cancel_trial();
+        self.cancel_crossfade();
+        let previous = SuspendedRun {
+            primary: self.primary.take(),
+            cached: self.cached.take(),
+            elapsed: self.elapsed,
+            duration: self.duration,
+        };
+        if let Some(run) = &previous.primary {
+            run.pcm.suspended.store(true, Ordering::Release);
+        }
+        self.suspended = Some(previous);
+        let status = self.start(id, source, 0.0, 0.0, authority);
+        if status != Status::Ok {
+            self.cancel_trial();
+        }
+        status
+    }
+
+    pub(crate) fn trial_is_live(&self) -> bool {
+        self.suspended.is_some()
+            && self.primary.as_ref().is_some_and(|run| {
+                run.authority.is_valid() && !run.was_fenced() && run.pcm.failure().is_none()
+            })
+    }
+
+    /// Silence the trial without waking the parked run or advancing either
+    /// sample clock. A rejected deferred Pause can still adopt this decoder.
+    pub(crate) fn hold_trial(&mut self, hold: bool) {
+        if self.suspended.is_some()
+            && let Some(run) = &self.primary
+        {
+            run.pcm.suspended.store(hold, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn commit_trial(&mut self) {
+        self.suspended = None;
+    }
+
+    pub(crate) fn cancel_trial(&mut self) {
+        if let Some(previous) = self.suspended.take() {
+            self.primary = previous.primary;
+            self.cached = previous.cached;
+            self.elapsed = previous.elapsed;
+            self.duration = previous.duration;
+            if let Some(run) = &self.primary {
+                run.pcm.suspended.store(false, Ordering::Release);
+            }
+        }
+    }
+
     fn attach(
         &self,
         (mixer, format): &(Mixer, Format),
@@ -384,6 +464,7 @@ impl Audio {
     pub fn stop(&mut self) {
         let facts = self.facts();
         self.primary = None;
+        self.suspended = None;
         self.crossfade = None;
         self.anchor(facts.elapsed, facts.duration);
         if self

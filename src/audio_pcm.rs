@@ -81,6 +81,7 @@ pub(super) struct State {
     terminal: AtomicU8,
     io: IoWatch,
     pub started: AtomicBool,
+    pub suspended: AtomicBool,
     pub exhausted: AtomicBool,
     pub fenced_out: AtomicBool,
     #[cfg(test)]
@@ -97,6 +98,7 @@ impl State {
             terminal: AtomicU8::new(DECODING),
             io: IoWatch::new(),
             started: AtomicBool::new(false),
+            suspended: AtomicBool::new(false),
             exhausted: AtomicBool::new(false),
             fenced_out: AtomicBool::new(false),
             #[cfg(test)]
@@ -479,6 +481,7 @@ pub(super) struct Pcm {
     next: usize,
     channel: u16,
     real_frame: bool,
+    suspended_frame: bool,
 }
 impl Pcm {
     pub fn new(state: Arc<State>, fence: Fence, gain: MasterGain) -> Self {
@@ -490,6 +493,7 @@ impl Pcm {
             next: 0,
             channel: 0,
             real_frame: false,
+            suspended_frame: false,
         }
     }
 }
@@ -503,6 +507,13 @@ impl Iterator for Pcm {
         let terminal = state.terminal.load(Ordering::Acquire);
         if matches!(terminal, MEDIA | LOAD) {
             return None;
+        }
+        if self.channel == 0 {
+            self.suspended_frame = state.suspended.load(Ordering::Acquire);
+        }
+        if self.suspended_frame {
+            self.channel = (self.channel + 1) % state.format.channels;
+            return Some(0.0);
         }
         if self.channel == 0 {
             if self.next == self.chunk.len() {

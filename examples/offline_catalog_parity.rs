@@ -122,7 +122,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ui = AppWindow::new()?;
     playlist_view::install(&ui);
     motion::install(&ui);
-    preferences::install_density(&ui);
+    preferences::install_appearance(&ui);
     let (master_gain, _writer) = preferences::install_local_volume(&ui);
     let output = engine::OutputPreferences {
         crossfade_enabled: preferences::install_playback(&ui),

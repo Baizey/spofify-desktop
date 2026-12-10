@@ -246,16 +246,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_now_context_name("Night trains".into());
     ui.set_duration(248.0);
     ui.set_local_volume(0.65);
-    ui.set_waveform(model(
-        (0..128)
-            .map(|i| {
-                let phase = i as f32 / 127.0;
-                let envelope = 0.28 + 0.47 * (phase * 11.0).sin().abs();
-                envelope * (0.35 + 0.65 * (i * 13 % 23) as f32 / 23.0)
-            })
-            .collect(),
-    ));
     select(&ui, usize::from(plain));
+    ui.set_dock_waveform(DockWaveform {
+        track_id: ui.get_now_track_id(),
+        binding: ui.get_loudness_source_token(),
+        min_seconds: 247.75,
+        max_seconds: 248.25,
+        samples: model(
+            (0..128)
+                .map(|i| {
+                    let phase = i as f32 / 127.0;
+                    let envelope = 0.28 + 0.47 * (phase * 11.0).sin().abs();
+                    envelope * (0.35 + 0.65 * (i * 13 % 23) as f32 / 23.0)
+                })
+                .collect(),
+        ),
+    });
     delivery(&ui, overflow);
 
     // Whole seconds are enough for the fixture timeline; exact lyric selection,

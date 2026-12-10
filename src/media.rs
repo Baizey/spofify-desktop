@@ -411,12 +411,10 @@ pub struct Envelope {
 }
 
 impl Envelope {
-    /// Discard only the visual decoration on a mismatch; normal seek remains available.
-    pub fn matches_duration(&self, actual: Duration) -> bool {
-        !actual.is_zero()
-            && !self.bins.is_empty()
-            && self.duration.abs_diff(actual)
-                <= Duration::from_millis(250).max(self.duration / self.bins.len() as u32)
+    /// The visual envelope may differ from playback by up to one bin, with
+    /// a small allowance for rounded duration metadata.
+    pub(crate) fn duration_tolerance(&self) -> Duration {
+        Duration::from_millis(250).max(self.duration / self.bins.len().max(1) as u32)
     }
 }
 
@@ -692,8 +690,7 @@ mod tests {
             "channels":2,"durationSeconds":0.0000625,"bins":[0,0,0]});
         let model = parse(&data).unwrap().envelope.unwrap();
         assert_eq!(model.bins, [0, 0, 0]);
-        assert!(model.matches_duration(Duration::from_millis(1)));
-        assert!(!model.matches_duration(Duration::from_millis(251)));
+        assert_eq!(model.duration_tolerance(), Duration::from_millis(250));
         data["bins"] = json!([0, 256, 0]);
         assert!(parse(&data).is_err());
         data["bins"] = json!([0, 0]);

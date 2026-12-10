@@ -1,4 +1,5 @@
 import { Action, Caption, Divider, Theme } from "theme.slint";
+import { PlaybackSeekStyle } from "seekbar-form.slint";
 
 component SettingsLabel inherits Text {
     color: Theme.text;
@@ -148,11 +149,13 @@ export component Settings inherits Rectangle {
     in property <bool> crossfade-enabled;
     in property <string> crossfade-status;
     in property <float> scale;
+    in property <PlaybackSeekStyle> seekbar-style;
     callback sign-out();
     callback toggle-offline();
     callback crossfade-changed(bool);
     callback open-downloads();
     callback density-changed(float);
+    callback seekbar-style-changed(PlaybackSeekStyle);
     callback focused(length, length);
     min-height: content.preferred-height;
     vertical-stretch: 0;
@@ -231,6 +234,27 @@ export component Settings inherits Rectangle {
                         focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
                         clicked => { root.density-changed(choice.scale); }
                     }
+                }
+            }
+        }
+        SettingsPanel {
+            inset: root.inset;
+            title: "Seekbar style";
+            FlexboxLayout {
+                flex-wrap: wrap; alignment: stretch; spacing: 5px;
+                for choice in [
+                    { name: "Plain", style: PlaybackSeekStyle.plain },
+                    { name: "Capsule bars", style: PlaybackSeekStyle.capsule-bars },
+                    { name: "Ribbon", style: PlaybackSeekStyle.ribbon },
+                    { name: "Threaded ribbon", style: PlaybackSeekStyle.threaded-ribbon },
+                    { name: "Intensity", style: PlaybackSeekStyle.intensity },
+                    { name: "Sparse peaks", style: PlaybackSeekStyle.sparse-peaks },
+                ]: SettingsChoice {
+                    text: choice.name;
+                    horizontal-stretch: 1;
+                    selected: root.seekbar-style == choice.style;
+                    focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
+                    clicked => { root.seekbar-style-changed(choice.style); }
                 }
             }
         }
