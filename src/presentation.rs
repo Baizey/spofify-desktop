@@ -633,7 +633,11 @@ fn project_saved(
     let waveform = extras.waveform.and_then(|waveform| {
         let envelope = waveform.envelope?;
         duration
-            .is_some_and(|d| envelope.matches_duration(d))
+            .is_some_and(|d| {
+                !d.is_zero()
+                    && !envelope.bins.is_empty()
+                    && envelope.duration.abs_diff(d) <= envelope.duration_tolerance()
+            })
             .then_some(envelope)
     });
     let lyrics = visible.then(|| {
