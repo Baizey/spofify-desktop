@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Action, Caption, Divider, Eyebrow, Field, Notice, Theme } from "theme.slint";
-import { Copy, EmptyState, Hero, MediaLine } from "catalog.slint";
+import { Copy, EmptyState, Hero, MediaLine, TrackPlayback } from "catalog.slint";
 import { PlaylistDetailHeader } from "playlist-detail.slint";
 import { PlaylistListOffline, PlaylistOfflineMark } from "playlist-list-offline.slint";
 import { ReorderList, ReorderRow } from "reorder.slint";
@@ -46,7 +46,7 @@ component BrowseLine inherits MediaLine {
     in property <int> index;
     in property <string> page-kind;
     in property <bool> is-playlist;
-    title: entry.title; subtitle: entry.subtitle; kind: entry.kind;
+    track-id: entry.track-id; title: entry.title; subtitle: entry.subtitle; kind: entry.kind;
     playlist-list-row: page-kind == "playlists" && entry.kind == "playlist";
     playlist-list-offline: entry.playlist-list-offline;
     align-credit-fallback: self.playlist-list-row;
@@ -77,6 +77,7 @@ export component AppWindow inherits Window {
     in property <bool> indicator-preference-pending;
     property <bool> indicator-motion: root.indicator-window-active && !root.minimized
         && !root.reduced-motion && !root.indicator-preference-pending;
+    changed indicator-motion => { TrackPlayback.motion-enabled = root.indicator-motion; }
     preferred-width: 1280px;
     preferred-height: 790px;
     min-width: root.inspection-width > 0px ? root.inspection-width : 480px;
@@ -100,7 +101,7 @@ export component AppWindow inherits Window {
     in property <string> now-detail: "Find a track to begin";
     in property <string> player-status;
     in property <string> update-notice;
-    in property <bool> playing;
+    in-out property <bool> playing <=> TrackPlayback.playing;
     in property <bool> wants-pause;
     in property <bool> can-control;
     in property <bool> remote-controls;
@@ -214,7 +215,7 @@ export component AppWindow inherits Window {
     in property <bool> form-busy;
     in-out property <string> form-help;
 
-    in property <string> now-track-id;
+    in-out property <string> now-track-id <=> TrackPlayback.track-id;
     in property <string> now-album-id;
     in property <string> now-album-name;
     in property <[ArtistCredit]> now-credits;
@@ -1194,12 +1195,9 @@ export component AppWindow inherits Window {
                                         page-kind: root.page-kind; is-playlist: root.is-playlist;
                                         paint-left: main.inset; paint-right: main.inset;
                                         artwork: i < root.browse-artwork.length ? root.browse-artwork[i] : root.no-artwork;
-                                        current-track: self.entry.track-id != "" && self.entry.track-id == root.now-track-id;
-                                        playing-track: self.current-track && root.playing;
                                         compact: main.width < 435px; window-height: root.height;
                                         menu-key: root.page-key + "|" + root.browse-model-key + "|" + i;
                                         playlist-track-row: true;
-                                        state-motion: root.indicator-motion;
                                         title-focus-key: root.page-key + "/" + self.entry.occurrence-key;
                                         property <length> row-y: catalog-list.top + i * catalog-list.pitch;
                                         row-viewport-y: self.row-y + catalog-scroll.content-y;
@@ -1270,9 +1268,6 @@ export component AppWindow inherits Window {
                                             page-kind: root.page-kind; is-playlist: false;
                                             paint-left: main.inset; paint-right: main.inset;
                                             artwork: i < root.browse-artwork.length ? root.browse-artwork[i] : root.no-artwork;
-                                            current-track: self.entry.track-id != "" && self.entry.track-id == root.now-track-id;
-                                            playing-track: self.current-track && root.playing;
-                                            state-motion: root.indicator-motion;
                                             compact: main.width < 435px; window-height: root.height;
                                             menu-key: root.page-key + "|" + root.browse-model-key + "|" + i;
                                             property <length> row-y: catalog-list.top + other-rows.y + shelf-row.y + self.y;
@@ -1329,11 +1324,8 @@ export component AppWindow inherits Window {
                                         width: parent.width; height: parent.height;
                                         entry: slot.browse-entry; index: i; page-kind: root.page-kind;
                                         align-credit-fallback: true;
-                                        state-motion: root.indicator-motion;
                                         paint-left: main.inset; paint-right: main.inset;
                                         artwork: self.index < root.browse-artwork.length ? root.browse-artwork[self.index] : root.no-artwork;
-                                        current-track: self.entry.track-id != "" && self.entry.track-id == root.now-track-id;
-                                        playing-track: self.current-track && root.playing;
                                         compact: main.width < 435px;
                                         window-height: root.height;
                                         menu-key: root.page-key + "|" + root.browse-model-key + "|" + self.index;
@@ -1598,16 +1590,12 @@ export component AppWindow inherits Window {
                                         }
                                         if self.member: MediaLine {
                                             title: row.title; subtitle: row.subtitle; kind: "track";
-                                            // Queue rows name occurrences. Only the cursor row is current,
-                                            // even if the recording also occurs in Played or Up Next.
-                                            property <bool> matches-current-art: row.current && row.track-id != "" && row.track-id == root.now-track-id;
-                                            current-track: row.current;
-                                            playing-track: self.matches-current-art && root.playing;
-                                            state-motion: root.indicator-motion;
+                                            track-id: row.track-id;
+                                            show-playback-marker: row.current;
                                             credits: row.credits; metadata-enabled: !root.editor-open;
                                             title-opens-album: true;
                                             album-id: row.album-id; album-name: row.album-name; current-album-id: root.page-album-id;
-                                            artwork: self.matches-current-art ? root.cover-art : root.no-artwork;
+                                            artwork: row.current && TrackPlayback.matches(row.track-id) ? root.cover-art : root.no-artwork;
                                             can-open: false; compact: true; queue-row: true;
                                             occurrence-description: row.current ? "" : row.upcoming ? "Up next" : "Played";
                                             paint-left: queue-pane.inset-left; paint-right: queue-pane.inset-right;

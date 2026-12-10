@@ -21,6 +21,8 @@ mod audio_input;
 mod auth;
 #[path = "../src/collections.rs"]
 mod collections;
+#[path = "../src/credits.rs"]
+mod credits;
 #[path = "../src/desk.rs"]
 mod desk;
 #[path = "../src/engine.rs"]

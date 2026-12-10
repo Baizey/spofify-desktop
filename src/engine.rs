@@ -14,6 +14,10 @@ use crate::{
     api::{Api, ApiError, Session},
     audio::{Audio, MasterGain},
     auth::{self, Kind, Retention, Success, Write, Writer},
+    credits::{
+        CreditView, artist_subtitle, authored_credits, catalog_credits, credit_model,
+        with_album_artist,
+    },
     desk::Access,
     login_store::{LoginProfile, LoginStore, StoreError},
     mode::ModeControl,
@@ -2032,8 +2036,9 @@ fn queue_order_rows(queue: &[QueueEntryView]) -> Vec<crate::ReorderRow> {
         }) {
             rows.push(crate::ReorderRow {
                 key: row.key.as_str().into(),
+                track_id: row.track_id.as_str().into(),
                 title: row.title.as_str().into(),
-                subtitle: row.subtitle.as_str().into(),
+                subtitle: artist_subtitle(&row.credits).into(),
                 reorderable: phase == 1,
                 section: if first { section.into() } else { "".into() },
             });
@@ -2043,31 +2048,8 @@ fn queue_order_rows(queue: &[QueueEntryView]) -> Vec<crate::ReorderRow> {
     rows
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct CreditView {
-    id: String,
-    name: String,
-    album_artist: bool,
-}
-
-fn with_album_artist(mut credits: Vec<CreditView>, owner: Option<(&str, &str)>) -> Vec<CreditView> {
-    if let Some((id, name)) =
-        owner.filter(|(id, _)| !id.is_empty() && !credits.iter().any(|c| c.id == *id))
-    {
-        credits.insert(
-            0,
-            CreditView {
-                id: id.into(),
-                name: crate::pages::artist_label(name),
-                album_artist: true,
-            },
-        );
-    }
-    credits
-}
-
 fn local_credit_views(track: &LocalTrack) -> Vec<CreditView> {
-    with_album_artist(local_credits(track), track.music.album_artist_action())
+    catalog_credits(&track.music, &track.subtitle)
 }
 
 fn local_album(track: &LocalTrack) -> String {
@@ -2077,56 +2059,15 @@ fn local_album(track: &LocalTrack) -> String {
     }
 }
 fn local_credits(track: &LocalTrack) -> Vec<CreditView> {
-    let mut credits: Vec<_> = track
-        .music
-        .credits
-        .iter()
-        .map(|c| CreditView {
-            id: match &c.target {
-                Some(crate::pages::Route::Artist(id)) => metadata_id(id).into(),
-                _ => String::new(),
-            },
-            name: crate::pages::artist_label(&c.name),
-            album_artist: false,
-        })
-        .collect();
-    if credits.is_empty() {
-        // LocalTrack.subtitle is the saved Item.artists field, not playback status.
-        let name = crate::pages::legacy_artist_label(&track.subtitle);
-        if !name.is_empty() {
-            credits.push(CreditView {
-                id: String::new(),
-                name,
-                album_artist: false,
-            });
-        }
-    }
-    credits
+    authored_credits(&track.music, &track.subtitle)
 }
 
 fn credits_match(credits: &[CreditView], model: &ModelRc<ArtistCredit>) -> bool {
     model.row_count() == credits.len()
-        && credits.iter().zip(model.iter()).all(|(credit, row)| {
-            credit.id == row.id.as_str()
-                && credit.name == row.name.as_str()
-                && credit.album_artist == row.album_artist
-        })
-}
-
-fn credit_model(credits: Vec<CreditView>) -> ModelRc<ArtistCredit> {
-    if credits.is_empty() {
-        return ModelRc::default();
-    }
-    ModelRc::new(VecModel::from(
-        credits
-            .into_iter()
-            .map(|a| ArtistCredit {
-                id: a.id.into(),
-                name: a.name.into(),
-                album_artist: a.album_artist,
-            })
-            .collect::<Vec<_>>(),
-    ))
+        && credits
+            .iter()
+            .zip(model.iter())
+            .all(|(credit, row)| credit.id == row.id.as_str() && credit.name == row.name.as_str())
 }
 
 #[derive(Default)]
@@ -2432,7 +2373,6 @@ fn credit_views(artists: &[socket::Artist]) -> Vec<CreditView> {
         .map(|a| CreditView {
             id: metadata_id(a.id.as_deref().unwrap_or_default()).into(),
             name: crate::pages::artist_label(&a.name),
-            album_artist: false,
         })
         .collect()
 }
@@ -2448,15 +2388,6 @@ fn online_credit_views(track: &socket::Track) -> Vec<CreditView> {
     )
 }
 
-fn artist_subtitle(credits: &[CreditView]) -> String {
-    credits
-        .iter()
-        .filter(|a| !a.album_artist)
-        .map(|a| a.name.as_str())
-        .filter(|name| !name.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
 #[cfg(test)]
 fn connection(input: &str) -> Result<Api, ApiError> {
     Api::new(crate::api::Origin::parse(input)?)
@@ -2632,7 +2563,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_album_artist_is_separate_read_only_metadata_and_dedupes_by_id() {
+    fn queue_uses_the_linked_owner_once_and_keeps_authored_metadata() {
         let mut track: socket::Track = serde_json::from_value(serde_json::json!({
             "id": "recording", "key": 1, "order": 1, "intent": "low",
             "artists": [{"name": "Same name"}],
@@ -2640,10 +2571,9 @@ mod tests {
         }))
         .unwrap();
         let credits = online_credit_views(&track);
-        assert_eq!(credits.len(), 2);
-        assert!(credits[0].album_artist);
+        assert_eq!(credits.len(), 1);
         assert_eq!(credits[0].id, "exact-owner");
-        assert!(credits[1].id.is_empty());
+        assert_eq!(track.artists[0].id, None);
         assert_eq!(artist_subtitle(&credits), "Same name");
         assert!(
             serde_json::to_value(&track)
@@ -2655,11 +2585,10 @@ mod tests {
             id: Some("exact-owner".into()),
             name: "Different label".into(),
         });
-        assert!(
-            online_credit_views(&track)
-                .iter()
-                .all(|credit| !credit.album_artist)
-        );
+        let credits = online_credit_views(&track);
+        assert_eq!(credits.len(), 1);
+        assert_eq!(credits[0].id, "exact-owner");
+        assert_eq!(credits[0].name, "Different label");
     }
 
     #[test]
@@ -2672,7 +2601,6 @@ mod tests {
             credits: vec![CreditView {
                 id: "artist/1".into(),
                 name: "Artist".into(),
-                album_artist: false,
             }],
             album_id: "album/1".into(),
             album_name: "Album".into(),
@@ -2686,9 +2614,6 @@ mod tests {
         assert!(!next.matches(&row));
         let mut next = entry();
         next.credits[0].id = "artist/2".into();
-        assert!(!next.matches(&row));
-        let mut next = entry();
-        next.credits[0].album_artist = true;
         assert!(!next.matches(&row));
         let mut next = entry();
         next.album_id = "album/2".into();

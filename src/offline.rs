@@ -1867,7 +1867,10 @@ mod tests {
             Some(crate::pages::Route::Artist("real-owner".into()))
         );
         assert_eq!(music.credits[1].target, None);
-        assert_eq!(music.album_artist_action(), None);
+        assert_eq!(
+            music.album_artist_target(),
+            Some(("real-owner", "Album artist label"))
+        );
     }
 
     fn track(id: &str) -> Track {

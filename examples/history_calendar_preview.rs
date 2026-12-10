@@ -34,7 +34,11 @@ fn rows() -> Vec<BrowseRow> {
         ("Two Thousand and Seventeen", "Four Tet", "6 plays"),
         ("Loud Places", "Jamie xx & Romy", "5 plays"),
         ("Retrograde", "James Blake", "4 plays"),
+        // Keep the list scrollable at both documented window heights.
         ("Later rank", "A fixture artist", "2 plays"),
+        ("Cirrus", "Bonobo", "2 plays"),
+        ("Hours", "Tycho", "1 play"),
+        ("Sunset Lover", "Petit Biscuit", "1 play"),
     ]
     .into_iter()
     .enumerate()
@@ -44,11 +48,39 @@ fn rows() -> Vec<BrowseRow> {
         detail: detail.into(),
         kind: "track".into(),
         occurrence_key: format!("rank-{i}").into(),
+        track_id: format!("track-{i}").into(),
         playable: true,
         actions: ModelRc::new(VecModel::from(vec!["play".into(), "queue".into()])),
         ..Default::default()
     })
     .collect()
+}
+
+// Two different IDs with unchanged dock metadata isolate the row's paint.
+fn check_rank_highlight(ui: &AppWindow) {
+    let capture = |track: &str| {
+        ui.set_now_track_id(track.into());
+        ui.window().take_snapshot().expect("native render")
+    };
+    let other = capture("outside-ranking");
+    let current = capture("track-0");
+    // All three ranking leaves use the same list origin. Look between the
+    // left artwork and right actions, within the first row's title line.
+    let width = current.width() as usize;
+    let (left, right) = if width < 820 {
+        (180, width - 80)
+    } else {
+        (260, 850)
+    };
+    assert!(
+        (120..174).any(|y| (left..right).any(|x| {
+            let i = y * width + x;
+            let pixel = current.as_slice()[i];
+            (pixel.r, pixel.g, pixel.b) == (0x66, 0xe3, 0xb4) && pixel != other.as_slice()[i]
+        })),
+        "ranked track title did not acquire the playing highlight"
+    );
+    ui.set_now_track_id("".into());
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -155,10 +187,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match step.get() {
                 0 => {
                     capture("recent");
-                    click(&ui, 65.0, if narrow { 190.0 } else { 236.0 });
+                    click(&ui, 65.0, 236.0);
                 }
                 1 => {
                     assert_eq!(ui.get_history_top_controls().period_key, "2026-12");
+                    check_rank_highlight(&ui);
                     capture("month");
                     click(&ui, if narrow { 420.0 } else { 470.0 }, 89.0);
                     capture("filter-open");
@@ -187,13 +220,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         events.borrow_mut().pop(),
                         Some(("jump".into(), "2020-03".into(), "".into()))
                     );
-                    click(&ui, 65.0, if narrow { 164.0 } else { 209.0 });
+                    click(&ui, 65.0, 209.0);
                 }
                 3 => {
                     assert_eq!(ui.get_history_top_controls().period_key, "2026");
                     assert_eq!(ui.get_history_top_controls().kind, "artists");
+                    // Exercise the same Year layout with its track filter.
+                    let artist_filter = ui.get_history_top_controls();
+                    ui.set_history_top_controls(HistoryTopControls {
+                        kind: "tracks".into(),
+                        ..artist_filter.clone()
+                    });
+                    check_rank_highlight(&ui);
+                    ui.set_history_top_controls(artist_filter);
                     capture("year");
-                    click(&ui, 65.0, if narrow { 137.0 } else { 181.0 });
+                    click(&ui, 65.0, 181.0);
                 }
                 4 => {
                     assert_eq!(ui.get_history_top_controls().period_key, "all");
@@ -205,11 +246,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         events.borrow_mut().pop(),
                         Some(("kind".into(), "tracks".into(), "".into()))
                     );
+                    check_rank_highlight(&ui);
                     if narrow {
                         click(&ui, width as f32 - 175.0, height as f32 - 119.0);
                         assert!(!ui.get_history_top_visible(), "compact Queue covers Top");
                         capture("compact-queue");
-                        click(&ui, 65.0, 190.0);
+                        click(&ui, 65.0, 236.0);
                         assert!(
                             ui.get_history_top_visible(),
                             "sidebar Month dismisses Queue"
@@ -217,7 +259,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         assert_eq!(ui.get_history_ranked_leaf(), "month");
                         assert_eq!(ui.get_history_top_controls().period_key, "2026-12");
                         capture("month-from-queue");
-                        click(&ui, 65.0, 137.0);
+                        click(&ui, 65.0, 181.0);
                         assert_eq!(ui.get_history_ranked_leaf(), "top");
                     }
                 }

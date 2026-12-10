@@ -6,7 +6,7 @@ Use the [Rust cross-native tests](../../docs/native-listener.md) with the dispos
 
 Build the real app with `SLINT_EMIT_DEBUG_INFO=1 cargo build --locked --features slint/mcp --bin spofify-desktop`. Run `python3 -B scripts/acceptance/track_credit_interactions.py target/debug/spofify-desktop /path/to/new-capture-dir` with Cage, wlr-randr and ImageMagick. An owned, paused synthetic peer verifies exact detail requests, ordinary Search, and keyboard/pointer interactions on a private software-rendered Wayland display. It never serves audio.
 
-For paired acceptance, build `cmd/offline-fixture` from the exact clean Go revision with `-ldflags "-X main.sourceRevision=$GO_REVISION"`. Run the same Desktop command with `--fixture-binary /path/to/go-fixture --fixture-revision "$GO_REVISION"` (and `--temp-parent /dev/shm` if the default temp filesystem cannot support SQLite or hard links). The runner opts into `--mobile-row-credits` and checks that the name-only credit and guest stay inert, the separate album owner opens its exact discography, and an already credited canonical ID does not get a duplicate link.
+For paired acceptance, build `cmd/offline-fixture` from the exact clean Go revision with `-ldflags "-X main.sourceRevision=$GO_REVISION"`. Run the same Desktop command with `--fixture-binary /path/to/go-fixture --fixture-revision "$GO_REVISION"` (and `--temp-parent /dev/shm` if the default temp filesystem cannot support SQLite or hard links). The runner opts into `--mobile-row-credits` and checks that the owner name appears once per row and opens its exact discography. The guest without a supplied ID stays inert.
 
 ## Historical v1 wire scenarios (not working with v3)
 

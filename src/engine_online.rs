@@ -1940,16 +1940,19 @@ impl Engine {
             .queue
             .iter()
             .enumerate()
-            .map(|(i, t)| QueueEntryView {
-                key: t.key.to_string(),
-                track_id: t.id.clone(),
-                title: t.name.clone(),
-                subtitle: artist_subtitle(&online_credit_views(t)),
-                album_name: t.album_name.clone(),
-                album_id: metadata_id(&t.album_id).into(),
-                credits: online_credit_views(t),
-                current: pos == Some(i),
-                upcoming: pos.is_some_and(|p| i > p),
+            .map(|(i, t)| {
+                let credits = online_credit_views(t);
+                QueueEntryView {
+                    key: t.key.to_string(),
+                    track_id: t.id.clone(),
+                    title: t.name.clone(),
+                    subtitle: artist_subtitle(&credits),
+                    album_name: t.album_name.clone(),
+                    album_id: metadata_id(&t.album_id).into(),
+                    credits,
+                    current: pos == Some(i),
+                    upcoming: pos.is_some_and(|p| i > p),
+                }
             })
             .collect();
     }

@@ -124,6 +124,15 @@ pub struct Credit {
     pub target: Option<Route>,
 }
 
+impl Credit {
+    pub(crate) fn artist_id(&self) -> Option<&str> {
+        match &self.target {
+            Some(Route::Artist(id)) if catalog::segment_id(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MusicMetadata {
     pub credits: Vec<Credit>,
@@ -133,17 +142,9 @@ pub struct MusicMetadata {
 }
 
 impl MusicMetadata {
-    pub(crate) fn album_artist_action(&self) -> Option<(&str, &str)> {
+    pub(crate) fn album_artist_target(&self) -> Option<(&str, &str)> {
         let owner = self.album_artist.as_ref()?;
-        let route @ Route::Artist(id) = owner.target.as_ref()? else {
-            return None;
-        };
-        (catalog::segment_id(id)
-            && !self
-                .credits
-                .iter()
-                .any(|c| c.target.as_ref() == Some(route)))
-        .then_some((id, &owner.name))
+        Some((owner.artist_id()?, &owner.name))
     }
 
     pub(crate) fn track_credits(
@@ -211,6 +212,9 @@ pub struct Row {
     pub detail: String,
     pub playable: bool,
     pub id: String,
+    /// History can identify a recording whose catalog item has disappeared.
+    /// Use that ID to highlight the row, while leaving its actions and artwork unavailable.
+    pub(crate) display_only_track_id: Option<Box<str>>,
     pub music: MusicMetadata,
     pub key: RowKey,
     pub route: Option<Route>,
@@ -1042,15 +1046,16 @@ fn catalog_row(item: CatalogItem, context: Option<&Arc<PlaybackContext>>) -> Row
 }
 
 /// Entity rankings navigate; only a Top Tracks showing can issue track Play.
-pub(crate) fn calendar_row(rank: &crate::history_calendar::Rank) -> Row {
-    calendar_rank(rank, false)
-}
-
 pub(crate) fn calendar_rank(rank: &crate::history_calendar::Rank, track_play: bool) -> Row {
     let mut row = rank
         .item
         .clone()
         .map_or_else(Row::default, |item| catalog_row(item, None));
+    if track_play && rank.item.is_none() {
+        // Top Tracks still supplies the recording ID when catalog metadata is missing.
+        row.kind = "track".into();
+        row.display_only_track_id = Some(rank.id.as_str().into());
+    }
     if rank.metadata_missing {
         row.title = "Unavailable track".into();
         row.kind = "track".into();
@@ -1082,7 +1087,7 @@ fn history_row(entry: library::HistoryEntry, zone: &crate::history_calendar::Zon
     row.key = RowKey::HistoryEvent(format!("{origin}:{}", entry.id));
     if entry.metadata_missing {
         row.title = "Unavailable track".into();
-        row.id.clear();
+        row.display_only_track_id = Some(std::mem::take(&mut row.id).into_boxed_str());
         row.music = MusicMetadata::default();
         row.subtitle.clear();
         row.detail.clear();
@@ -1484,18 +1489,21 @@ mod tests {
             Some(Route::Artist("homonym".into()))
         );
         assert_eq!(
-            row.music.album_artist_action(),
+            row.music.album_artist_target(),
             Some(("manual-owner", "Same name"))
         );
         assert_eq!(row.item.unwrap().album_artist, Some(owner.clone()));
 
-        // A different display name for the same ID still suppresses the extra action.
+        // Keep the authored alias and the supplied owner distinct in stored metadata.
         item.artists.push(ArtistCredit {
             id: owner.id,
             name: "Alias".into(),
         });
         let row = catalog_row(item, None);
-        assert_eq!(row.music.album_artist_action(), None);
+        assert_eq!(
+            row.music.album_artist_target(),
+            Some(("manual-owner", "Same name"))
+        );
         let saved = row.item.unwrap();
         assert_eq!(
             saved.album_artist.as_ref().map(|artist| artist.id.as_str()),
@@ -1950,6 +1958,11 @@ mod tests {
         assert_ne!(offline.key, online.key);
         assert_ne!(repeated.key, online.key);
         let missing = history_row(history_entry("old-event", true), &zone);
+        assert_eq!(
+            missing.display_only_track_id.as_deref(),
+            Some(online.id.as_str())
+        );
+        assert!(missing.id.is_empty());
         assert!(!missing.playable && missing.item.is_none() && missing.route.is_none());
     }
 

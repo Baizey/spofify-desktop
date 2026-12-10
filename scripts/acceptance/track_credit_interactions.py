@@ -211,7 +211,7 @@ def exercise(window, wire, output):
         artist = ARTISTS[index]
         label = "Open artist: " + artist["name"]
         node = button(window, label, surface)
-        check(not any(window.matches(e, "Open album artist.*")
+        check(not any(window.matches(e, re.escape("Open artist: " + DUPLICATE_OWNER["name"]))
                       for e in window.subtree(surface, max_elements=1000)), "duplicate album artist action")
         before = len(wire.details)
         if paint:
@@ -353,7 +353,7 @@ def paired(window, descriptor, output):
     for width in (1280, 480):
         resize(window, (width, 840 if width == 1280 else 570))
         source = subtree(window, "catalog-scroll")
-        owner_label = "Open album artist: " + descriptor["ownerArtistName"]
+        owner_label = "Open artist: " + descriptor["ownerArtistName"]
         owner = button(window, owner_label, source)
         hover(window, owner)
         check(includes(Image(window, output / f"go-{width}-playlist.png"), owner, MINT),
@@ -366,13 +366,13 @@ def paired(window, descriptor, output):
             source = subtree(window, "catalog-scroll")
             if width == 480:
                 window.scroll_catalog(-220, within=source)
-            if variant == "linked":
-                check(not any(window.matches(e, re.escape("Open album artist: " + artist))
-                              for e in window.subtree(source, max_elements=1000)), "duplicate canonical link")
-                label = "Open artist: " + artist
-            else:
-                label = owner_label
-            window.click_element(button(window, label, source))
+            link = button(window, "Open artist: " + artist, source)
+            # Other tracks may legitimately credit the same artist.
+            link_y = bounds(link)[1]
+            check(sum(e.get("accessibleRole") == "Button" and
+                      window.matches(e, re.escape("Open artist: " + artist)) and abs(bounds(e)[1] - link_y) < 1
+                      for e in window.subtree(source, max_elements=1000)) == 1, "duplicate artist in one row")
+            window.click_element(link)
             window.title(artist)
             Image(window, output / f"go-{width}-{variant}.png")
             # The owner homonyms have no releases. The expected album proves the
@@ -394,15 +394,9 @@ def paired(window, descriptor, output):
 
         if width == 480:
             pan(owner, 140)
-        authored = inert(window, source, descriptor["ownerArtistName"])
-        hover(window, authored)
-        image = Image(window, output / f"go-{width}-same-name.png")
-        check(includes(image, authored, GREY) and not includes(image, authored, MINT),
-              "same-name authored credit painted like a link")
-        window.click_element(authored)
-        authored = inert(window, source, descriptor["ownerArtistName"])
-        if width == 480:
-            pan(authored, 1)
+        check(not any(e.get("accessibleRole") == "Text" and
+                      window.matches(e, re.escape(descriptor["ownerArtistName"]))
+                      for e in window.subtree(source, max_elements=1000)), "duplicate plain owner credit")
         try:
             guest = inert(window, source, descriptor["guestArtistName"])
         except Failure:
