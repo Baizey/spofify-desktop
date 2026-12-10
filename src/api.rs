@@ -887,9 +887,32 @@ impl Api {
         use crate::history_calendar::WireTop;
         self.with_authenticated_network(session, async {
             let request = self.history_top_request(session, period, kind, zone)?;
-            self.calendar_send::<WireTop>(session, request)
-                .await?
-                .project(period, kind, zone)
+            let wire = self.calendar_send::<WireTop>(session, request).await?;
+            if wire.artist_id.is_some() {
+                return Err(INVALID_RESPONSE);
+            }
+            wire.project(period, kind, zone).ok_or(INVALID_RESPONSE)
+        })
+        .await
+    }
+
+    pub(crate) async fn artist_plays(
+        &self,
+        session: &Session,
+        artist: &str,
+    ) -> Result<crate::history_calendar::Snapshot, ApiError> {
+        use crate::history_calendar::{Kind, WireTop, Zone};
+        let zone = Zone::parse("UTC").expect("UTC is supported");
+        self.with_authenticated_network(session, async {
+            let request = self
+                .history_top_request(session, "all", Kind::Tracks, &zone)?
+                .query(&[("artistId", artist)]);
+            let wire = self.calendar_send::<WireTop>(session, request).await?;
+            if wire.artist_id.as_deref() != Some(artist) {
+                return Err(INVALID_RESPONSE);
+            }
+            wire.project("all", Kind::Tracks, &zone)
+                .filter(|snapshot| snapshot.items.len() <= 5)
                 .ok_or(INVALID_RESPONSE)
         })
         .await
@@ -2309,25 +2332,43 @@ mod tests {
                 }
                 track["libraryPath"] = json!("/recorded/synthetic-track.flac");
             }
-            let wire = Wire::new(vec![
-                json(
-                    &json!({"items":[artist.clone()],"resultCount":1,
+            let releases = json(
+                &json!({"items":[album.clone()],"limit":20,"offset":0,"total":1,"revision":43})
+                    .to_string(),
+            );
+            let scoped = json(&json!({"artistId":"root","period":"all","kind":"tracks","timeZone":"UTC",
+                "asOf":"2026-03-01T00:00:00Z","totalPlays":2,"items":[{"id":"one","name":"Hidden Place",
+                "plays":2,"item":{"id":"one","kind":"track","name":"Hidden Place","hasAudio":true,
+                "coverage":{"tracks":1,"inLibrary":1,"albums":0}}}]}).to_string());
+            let wire = Wire::with_responder(
+                vec![
+                    json(
+                        &json!({"items":[artist.clone()],"resultCount":1,
                     "expiresAt":"2026-05-01T12:00:00.123456789Z"})
-                    .to_string(),
-                ),
-                json(&json!({"item":detail,"revision":42}).to_string()),
-                // Detail and child listing legitimately read separate revisions.
-                json(
-                    &json!({"items":[album.clone()],"limit":20,"offset":0,"total":1,
-                    "revision":43})
-                    .to_string(),
-                ),
-                json(&json!({"item":album,"revision":43}).to_string()),
-                json(
-                    &json!({"items":[track],"limit":20,"offset":0,"total":1,"revision":43})
                         .to_string(),
-                ),
-            ]);
+                    ),
+                    json(&json!({"item":detail,"revision":42}).to_string()),
+                    Vec::new(),
+                    Vec::new(), // Concurrent release and personal ranking reads.
+                    json(&json!({"item":album,"revision":43}).to_string()),
+                    json(
+                        &json!({"items":[track],"limit":20,"offset":0,"total":1,"revision":43})
+                            .to_string(),
+                    ),
+                ],
+                move |request, response| {
+                    if request.first_line.starts_with("GET /api/me/history/") {
+                        scoped.clone()
+                    } else if request
+                        .first_line
+                        .starts_with("GET /api/library?kind=albums")
+                    {
+                        releases.clone()
+                    } else {
+                        response
+                    }
+                },
+            );
             let api = Arc::new(wire.api());
             let mut session = api.test_session();
             session.role = role.into();
@@ -2352,14 +2393,17 @@ mod tests {
             let page = pages::load(&access, &target).await.unwrap();
             assert_eq!(page.title, "Björk");
             assert_eq!(page.subtitle, "1 available song");
-            assert_eq!(page.rows.len(), 1);
+            assert_eq!(page.artist_play_rows, 1);
+            assert_eq!(page.rows.len(), 2);
+            assert_eq!(page.rows[0].detail, "2 plays");
+            assert!(page.rows[0].playable);
             assert!(!page.more);
-            assert!(page.rows[0].music.credits[1].name.is_empty()); // Presentation supplies the label.
+            assert!(page.rows[1].music.credits[1].name.is_empty()); // Presentation supplies the label.
             assert_eq!(
-                page.rows[0].music.credits[1].target,
+                page.rows[1].music.credits[1].target,
                 Some(Route::Artist("guest-record".into()))
             );
-            let release = page.rows[0].route.clone().unwrap();
+            let release = page.rows[1].route.clone().unwrap();
             assert_eq!(release, Route::Album("album".into()));
             let album = pages::load(&access, &release).await.unwrap();
             assert_eq!(album.title, "Vespertine");
@@ -2406,7 +2450,8 @@ mod tests {
                 &history_page
             ));
 
-            let reads = wire.recorded();
+            let mut reads = wire.recorded();
+            reads[2..4].sort_by(|a, b| a.first_line.cmp(&b.first_line));
             assert_eq!(
                 reads
                     .iter()
@@ -2416,6 +2461,7 @@ mod tests {
                     "GET /search?query=Bj%C3%B6rk&limit=20 HTTP/1.1",
                     "GET /api/library/artists/root HTTP/1.1",
                     "GET /api/library?kind=albums&scope=all&availability=in-library&limit=20&offset=0&artistId=root&releaseGroup=all HTTP/1.1",
+                    "GET /api/me/history/v1/top?period=all&kind=tracks&timeZone=UTC&artistId=root HTTP/1.1",
                     "GET /api/library/albums/album HTTP/1.1",
                     "GET /api/library?kind=tracks&scope=all&availability=in-library&limit=20&offset=0&albumId=album HTTP/1.1",
                 ]

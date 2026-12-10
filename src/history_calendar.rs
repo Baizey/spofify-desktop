@@ -182,6 +182,7 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WireTop {
+    pub(crate) artist_id: Option<String>,
     period: String,
     kind: Kind,
     time_zone: String,

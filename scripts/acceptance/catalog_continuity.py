@@ -56,7 +56,7 @@ for index, item in enumerate(TRACKS, 1):
 
 QUERIES = {key: numbered("artist", key, f"Continuity {key} artist", count)
            for key, count in (("wheel", 62), ("keyboard", 25), ("race", 41),
-                              ("intermediate", 1), ("final", 1), ("permanent", 41), ("stuck", 41))}
+                              ("intermediate", 1), ("final", 1), ("expired", 41), ("permanent", 41), ("stuck", 41))}
 QUERIES["wheel"][0] = base.ARTIST
 QUERIES["keyboard"][PAGE] = base.GUEST
 # The keyboard journey leaves Guest Artist open. Following that same Artist
@@ -142,7 +142,7 @@ class CatalogWire:
             if not opened:
                 self.event(event="invalid", route=f"{key} response hold exceeded test deadline")
                 return handler.error(500)
-        if key == "permanent" and offset == PAGE:
+        if offset == PAGE and (key == "permanent" or key == "expired" and self.seen(key).count(0) == 1):
             self.event(event="response", route=key, offset=offset, status=410)
             return handler.reply({"error": "Synthetic search snapshot expired"}, 410)
         items = rows[offset:offset + PAGE]
@@ -485,7 +485,7 @@ def stale_journey(view, wire):
     print("PASS held response cannot overwrite a rapid edit, navigation, or its Back target", flush=True)
 
 
-def stops(view, wire, route, *, attempts, timeout):
+def stops(view, wire, route, *, expected, timeout):
     rows = QUERIES[route]
     query(view.window, route)
     view.visible(rows[0])
@@ -510,9 +510,9 @@ def stops(view, wire, route, *, attempts, timeout):
     view.accepted_results(PAGE)
     check(view.visible_terminal_notice(last), f"{route} lost its terminal notice after scrolling")
     view.no_pagers()
-    wire.expect(route, [0] + [PAGE] * attempts)
+    wire.expect(route, expected)
     view.frame(f"{route}-stopped-after-wheel")
-    print(f"PASS {route}: accepted rows remain, {attempts} continuation attempt(s), no manual or automatic restart", flush=True)
+    print(f"PASS {route}: accepted rows remain, bounded requests {expected}", flush=True)
 
 
 def main():
@@ -547,8 +547,14 @@ def main():
                 pointer_journey(view, wire)
                 keyboard_journey(view, wire)
                 stale_journey(view, wire)
-                stops(view, wire, "permanent", attempts=1, timeout=8)
-                stops(view, wire, "stuck", attempts=5, timeout=95)
+                query(window, "expired")
+                view.visible(QUERIES["expired"][0])
+                next_request(view, wire, "expired", PAGE)
+                next_request(view, wire, "expired", 2 * PAGE)
+                view.visible(QUERIES["expired"][-1])
+                wire.expect("expired", [0, PAGE, 0, PAGE, 2 * PAGE])
+                stops(view, wire, "permanent", expected=[0, PAGE, 0, PAGE], timeout=8)
+                stops(view, wire, "stuck", expected=[0] + [PAGE] * 5, timeout=95)
         finally:
             log = root / "desktop.log"
             if log.exists():

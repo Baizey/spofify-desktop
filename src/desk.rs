@@ -557,11 +557,16 @@ impl Desk {
         });
     }
 }
+enum CatalogProgress {
+    Append(pages::CatalogBatch),
+    Rebuilt(Page),
+}
+
 enum Update {
     Read(Result<Page, ApiError>, bool), // true when the task will retry
     ReadGap,
     OnlinePin(u64, playlist_pin_store::Target),
-    CatalogAppend(u64, Option<Result<pages::CatalogBatch, ApiError>>),
+    CatalogAppend(u64, Option<Result<CatalogProgress, ApiError>>),
     LocalRead(u64, Result<Page, ApiError>),
     Availability(u64, Result<Page, ApiError>),
     VerifyUnavailable(u64, Vec<String>),
@@ -1705,6 +1710,9 @@ impl Browser {
             generation: token,
             route: self.route.clone(),
             page: p.clone(),
+            window: 0..0,
+            ranked: None,
+            show_ranked: false,
         });
         self.scoped_ui(move |ui| {
             let replacing_playlist = models
@@ -1763,6 +1771,8 @@ impl Browser {
             ui.set_playlist_metadata(playlist_metadata.into());
             ui.set_playlist_description(playlist_description.into());
             ui.set_playlist_offline_state(playlist_offline_state);
+            ui.set_artist_play_rows(p.artist_play_rows as i32);
+            ui.set_artist_play_status(p.artist_play_status.as_str().into());
             ui.set_page_status(message.into());
             ui.set_page_busy(busy);
             ui.set_page_error(error);
@@ -1875,6 +1885,19 @@ impl Browser {
                 shown.store(token, Ordering::SeqCst);
                 ui.set_page_artwork(Default::default());
                 ui.set_browse_artwork(Default::default());
+            }
+            if models || append_from.is_some() {
+                let previous = art.borrow().clone();
+                let request = request.map(|mut next| {
+                    next.window = ui.get_artwork_start() as usize..ui.get_artwork_end() as usize;
+                    next.show_ranked = ui.get_history_show_top();
+                    if let Some(old) =
+                        previous.filter(|old| old.epoch == next.epoch && old.route == next.route)
+                    {
+                        next.ranked = old.ranked;
+                    }
+                    next
+                });
                 art.send_replace(request);
             }
             if let Some(order) = order {
@@ -2505,6 +2528,25 @@ impl Browser {
                     break;
                 }
                 let reply = pages::load_next(&access, &route, &prior).await;
+                if route.is_search() && reply.as_ref().is_err_and(|e| e.status == 410) {
+                    // Stage a fresh prefix. A second expiry ends this attempt and the accepted rows survive.
+                    let rebuilt = async {
+                        let mut fresh = pages::load(&access, &route).await?;
+                        while fresh.more && fresh.rows.len() <= prior.rows.len() {
+                            if *network.borrow() != mode || !access.usable() {
+                                return Ok(None);
+                            }
+                            pages::load_next(&access, &route, &fresh)
+                                .await?
+                                .commit(&mut fresh)?;
+                        }
+                        Ok(Some(CatalogProgress::Rebuilt(fresh)))
+                    }
+                    .await;
+                    result = rebuilt.transpose();
+                    break;
+                }
+                let reply = reply.map(CatalogProgress::Append);
                 if *network.borrow() != mode {
                     break;
                 }
@@ -3636,21 +3678,29 @@ impl Browser {
                     && *a.session.network_changes().borrow() == mode
             });
             let start = self.page.rows.len();
-            let failure = online && result.is_some();
-            if online
-                && let Some(Ok(batch)) = result
-                && batch.commit(Arc::make_mut(&mut self.page)).is_ok()
-            {
-                self.render_rows(false, Some(start));
-            } else {
-                // Never rebuild or reenter the observer on a failed or cancelled
-                // continuation. The accepted snapshot and its controls survive.
-                self.continuation.stopped = true;
-                if failure {
-                    self.continuation.status = "More results couldn’t be loaded.".into();
+            let result = result.filter(|_| online);
+            let failure = result.is_some();
+            match result {
+                Some(Ok(CatalogProgress::Rebuilt(fresh))) => {
+                    self.page = Arc::new(fresh);
+                    self.cache.put(self.route.clone(), self.page.clone());
+                    self.render(true);
+                    return;
                 }
-                self.render(false);
+                Some(Ok(CatalogProgress::Append(batch))) => {
+                    if batch.commit(Arc::make_mut(&mut self.page)).is_ok() {
+                        self.render_rows(false, Some(start));
+                        return;
+                    }
+                }
+                _ => {}
             }
+            // Keep the accepted snapshot after a failed continuation or rebuild.
+            self.continuation.stopped = true;
+            if failure {
+                self.continuation.status = "More results couldn’t be loaded.".into();
+            }
+            self.render(false);
             return;
         }
         if !matches!(&d.result, Update::Read(_, true) | Update::ReadGap) {
@@ -6228,8 +6278,23 @@ fn publish_top(
         message: view.message.into(),
     };
     let replacement = replace_rows.then(|| (showing.page.clone(), showing.ids.clone()));
+    let art = b.art.clone();
+    let epoch = b.access.as_ref().map(|a| a.epoch);
     b.scoped_ui(move |ui| {
         if let Some((page, ids)) = replacement {
+            art.send_if_modified(|request| {
+                let Some(r) = request
+                    .as_mut()
+                    .filter(|r| r.route == Route::History && Some(r.epoch) == epoch)
+                else {
+                    return false;
+                };
+                r.ranked = Some(page.clone());
+                if r.show_ranked {
+                    ui.set_browse_artwork(Default::default());
+                }
+                r.show_ranked
+            });
             let rows = page
                 .rows
                 .iter()

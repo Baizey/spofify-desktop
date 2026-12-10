@@ -46,6 +46,12 @@ component BrowseLine inherits MediaLine {
     in property <int> index;
     in property <string> page-kind;
     in property <bool> is-playlist;
+    callback first-artwork-row(int);
+    property <bool> at-viewport-start: self.play-viewport-height > 0px
+        && self.row-viewport-y + self.height + 2px > 0px
+        && (self.row-viewport-y <= 32px || self.index == 0);
+    changed at-viewport-start => { if self.at-viewport-start { self.first-artwork-row(self.index); } }
+    init => { if self.at-viewport-start { self.first-artwork-row(self.index); } }
     track-id: entry.track-id; title: entry.title; subtitle: entry.subtitle; kind: entry.kind;
     playlist-list-row: page-kind == "playlists" && entry.kind == "playlist";
     playlist-list-offline: entry.playlist-list-offline;
@@ -146,6 +152,22 @@ export component AppWindow inherits Window {
     // Invalidates in-flight row gestures before an accepted model changes indices.
     in property <string> browse-model-key;
     in property <[image]> browse-artwork;
+    in property <int> artwork-offset;
+    in property <bool> artwork-ranked;
+    private property <int> artwork-first;
+    out property <int> artwork-start: max(0, floor(root.artwork-first / 8) * 8 - 2);
+    out property <int> artwork-end: root.artwork-start + ceil(root.height / 48px) + 12;
+    callback artwork-viewport(int, int, bool);
+    changed artwork-end => { root.artwork-viewport(root.artwork-start, root.artwork-end, root.history-show-top); }
+    changed history-show-top => {
+        root.artwork-first = 0;
+        root.artwork-viewport(root.artwork-start, root.artwork-end, root.history-show-top);
+    }
+    pure function row-cover(i: int, ranked: bool) -> image {
+        let slot = i - root.artwork-offset;
+        return ranked == root.artwork-ranked && slot >= 0 && slot < root.browse-artwork.length
+            ? root.browse-artwork[slot] : root.no-artwork;
+    }
     in property <image> page-artwork;
     in property <[ArtistCredit]> page-credits;
     in property <string> page-title;
@@ -164,6 +186,8 @@ export component AppWindow inherits Window {
     in property <int> title-return-serial;
     in property <string> page-subtitle;
     in property <string> page-kind: "search";
+    in property <int> artist-play-rows;
+    in property <string> artist-play-status;
     in property <string> page-status;
     in property <bool> page-busy;
     in property <bool> page-error;
@@ -301,7 +325,7 @@ export component AppWindow inherits Window {
     property <bool> show-search-add: root.signed-in && root.is-search && !root.editor-open;
     property <bool> is-history: page-kind == "history" || page-kind == "recent";
     in-out property <string> history-leaf: "recent";
-    property <bool> history-show-top: root.is-history && root.history-leaf != "recent";
+    out property <bool> history-show-top: root.is-history && root.history-leaf != "recent";
     out property <bool> history-top-visible: root.signed-in && root.history-show-top && !root.editor-open && !root.compact-queue-open;
     out property <string> history-ranked-leaf: root.history-top-visible ? root.history-leaf : "";
     property <bool> history-ranking-ready: root.history-leaf == root.history-top-controls.leaf;
@@ -862,6 +886,7 @@ export component AppWindow inherits Window {
                         property <length> scroll-position: self.content-y;
                         changed scroll-position => { root.catalog-scroll-y = self.content-y / 1px; }
                         changed scroll-key => {
+                            root.artwork-first = 0;
                             root.catalog-focused-row = -1;
                             root.catalog-anchor-row = -1;
                             shell.destination-scrolled();
@@ -990,6 +1015,8 @@ export component AppWindow inherits Window {
                                 accessible-orientation: vertical;
                                 for row[i] in root.history-top-rows: BrowseLine {
                                     entry: row; index: i; page-kind: "history-top";
+                                    artwork: root.row-cover(i, true);
+                                    first-artwork-row(index) => { root.artwork-first = index; }
                                     title-opens-album: self.entry.kind == "track";
                                     trailing-detail: true;
                                     trailing-detail-max: root.history-top-controls.local-audio && !self.entry.playable ? 186px : 110px;
@@ -1082,9 +1109,13 @@ export component AppWindow inherits Window {
                                     clicked => { root.query = root.catalog-title; shell.edited-search(); search.take-focus(); }
                                 }
                             }
+                            if root.page-kind == "artist" && root.artist-play-status != "": VerticalLayout {
+                                Eyebrow { text: "YOUR PLAYS"; }
+                                Caption { text: root.artist-play-status; }
+                            }
                             if !root.is-history && root.browse-rows.length > 0 && root.page-kind != "playlists" && !root.playlist-detail: Eyebrow {
                                 height: 30px; color: Theme.muted;
-                                text: root.is-search ? "RESULTS" : root.is-history ? "RECENTLY PLAYED" : root.page-kind == "artist" ? "DISCOGRAPHY"
+                                text: root.is-search ? "RESULTS" : root.is-history ? "RECENTLY PLAYED" : root.page-kind == "artist" ? (root.artist-play-rows > 0 ? "YOUR PLAYS" : "DISCOGRAPHY")
                                     : root.page-kind == "album" ? "TRACKS" : root.page-kind == "picker" ? "MANUAL PLAYLISTS"
                                     : root.saved-view ? "DOWNLOADED MUSIC" : "";
                             }
@@ -1194,7 +1225,8 @@ export component AppWindow inherits Window {
                                         entry: root.browse-rows[i]; index: i;
                                         page-kind: root.page-kind; is-playlist: root.is-playlist;
                                         paint-left: main.inset; paint-right: main.inset;
-                                        artwork: i < root.browse-artwork.length ? root.browse-artwork[i] : root.no-artwork;
+                                        artwork: root.row-cover(i, false);
+                                        first-artwork-row(index) => { root.artwork-first = index; }
                                         compact: main.width < 435px; window-height: root.height;
                                         menu-key: root.page-key + "|" + root.browse-model-key + "|" + i;
                                         playlist-track-row: true;
@@ -1267,7 +1299,8 @@ export component AppWindow inherits Window {
                                             entry: shelf-row.entry; index: i;
                                             page-kind: root.page-kind; is-playlist: false;
                                             paint-left: main.inset; paint-right: main.inset;
-                                            artwork: i < root.browse-artwork.length ? root.browse-artwork[i] : root.no-artwork;
+                                            artwork: root.row-cover(i, false);
+                                        first-artwork-row(index) => { root.artwork-first = index; }
                                             compact: main.width < 435px; window-height: root.height;
                                             menu-key: root.page-key + "|" + root.browse-model-key + "|" + i;
                                             property <length> row-y: catalog-list.top + other-rows.y + shelf-row.y + self.y;
@@ -1298,7 +1331,11 @@ export component AppWindow inherits Window {
                                 for i in (catalog-scroll.catalog-results-route ? root.browse-rows.length : 0): slot := Rectangle {
                                     property <BrowseRow> browse-entry: root.browse-rows[i];
                                     property <bool> album-line: Copy.show-browse-album(root.page-kind, browse-entry.kind, browse-entry.album-name);
-                                    height: Copy.row-height(browse-entry.credits.length > 0 || browse-entry.subtitle != "", self.album-line);
+                                    property <length> section-height: root.page-kind == "artist" && i > 0 && i == root.artist-play-rows ? 30px : 0px;
+                                    height: self.section-height + Copy.row-height(browse-entry.credits.length > 0 || browse-entry.subtitle != "", self.album-line);
+                                    if self.section-height > 0px: Eyebrow {
+                                        x: 0px; y: 0px; text: "DISCOGRAPHY"; height: slot.section-height; width: parent.width;
+                                    }
                                     property <length> row-y: catalog.y + catalog-results.y + self.y;
                                     property <length> visible-y: self.row-y + catalog-scroll.content-y;
                                     property <bool> near-viewport: self.visible-y + self.height >= -catalog-scroll.visible-height
@@ -1321,11 +1358,12 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     if slot.near-viewport || slot.near-focus || slot.restoring: BrowseLine {
-                                        width: parent.width; height: parent.height;
+                                        y: slot.section-height; width: parent.width; height: parent.height - self.y;
                                         entry: slot.browse-entry; index: i; page-kind: root.page-kind;
                                         align-credit-fallback: true;
                                         paint-left: main.inset; paint-right: main.inset;
-                                        artwork: self.index < root.browse-artwork.length ? root.browse-artwork[self.index] : root.no-artwork;
+                                        artwork: root.row-cover(self.index, false);
+                                        first-artwork-row(index) => { root.artwork-first = index; }
                                         compact: main.width < 435px;
                                         window-height: root.height;
                                         menu-key: root.page-key + "|" + root.browse-model-key + "|" + self.index;
@@ -1347,7 +1385,7 @@ export component AppWindow inherits Window {
                                         menu-scroll-window-width: root.is-search ? root.width : 0px;
                                         menu-scrolled(delta) => { catalog-scroll.set-scroll(catalog-scroll.content-y + delta); }
                                         // A retained Back anchor must not keep a clipped Play action active.
-                                        row-viewport-y: slot.visible-y;
+                                        row-viewport-y: slot.visible-y + self.y;
                                         play-viewport-height: history-pane.visible && catalog-scroll.visible && !catalog-scroll.restore-catalog
                                             ? catalog-scroll.visible-height : 0px;
                                         play-focus-evicted => { history-pane.focus(); root.catalog-focused-row = -1; }

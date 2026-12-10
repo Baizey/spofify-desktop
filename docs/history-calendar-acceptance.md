@@ -1,6 +1,6 @@
 # History calendar desktop checks
 
-Top uses only `GET /api/me/history/v1/top` with an explicit device `timeZone`, `period` (`all`, `YYYY`, or `YYYY-MM`), and `kind`. Recent still uses `GET /api/me/history/v1/recent`.
+Top uses only `GET /api/me/history/v1/top` with an explicit device `timeZone`, `period` (`all`, `YYYY`, or `YYYY-MM`), and `kind`. Artist detail adds `artistId` to an all-time tracks request for the listener’s five most-played tracks by that artist. Recent still uses `GET /api/me/history/v1/recent`.
 
 Build the desktop test executable with `cargo test --locked --bin spofify-desktop --no-run` and use the exact executable path Cargo prints as `TEST_BIN`.
 
