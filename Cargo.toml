@@ -11,15 +11,16 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 hyper = { version = "1", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
 time = { version = "0.3", features = ["formatting", "parsing"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
+base64 = "0.22"
 url = "2"
 cookie = "0.18"
 rodio = "=0.21.1"
 futures-util = { version = "0.3", features = ["sink"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 ring = "0.17"
-rustix = { version = "1.1", features = ["fs", "process", "system"] }
+rustix = { version = "1.1", features = ["event", "fs", "process", "system"] }
 uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "net", "io-util", "macros"] }
 chrono-tz = "0.10"

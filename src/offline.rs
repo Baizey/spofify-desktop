@@ -12,6 +12,7 @@ use std::{
     future::{Future, pending},
     io::{Read, Write},
     mem::MaybeUninit,
+    os::unix::fs::FileExt,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -22,7 +23,7 @@ use std::{
 use futures_util::{Stream, StreamExt, stream};
 use ring::digest::{Context, SHA256, digest};
 use rustix::{
-    fd::OwnedFd,
+    fd::{AsRawFd, OwnedFd},
     fs::{self, AtFlags, FileType, FlockOperation, Mode, OFlags, RawDir, RenameFlags, Stat},
     io::Errno,
     process::geteuid,
@@ -39,6 +40,7 @@ use crate::{
         },
     },
     audio_input::AudioInput,
+    media::saved::{self as extras, MAX_BUNDLE, SavedExtras},
     storage::{self as local_storage, DIR_FLAGS},
 };
 
@@ -59,6 +61,9 @@ pub(crate) struct SavedProof {
     root: Arc<OwnedFd>,
     name: String,
     stat: Stat,
+    track_id: String,
+    recording: Recording,
+    supplemental: Option<(u64, usize)>,
 }
 
 impl SavedProof {
@@ -67,10 +72,84 @@ impl SavedProof {
             .is_ok_and(|after| unchanged_entry(&self.stat, &after))
     }
 }
+
+/// Holds the same descriptor that supplied the verified audio. The private
+/// file's optional frame is never opened by track ID or exposed to the decoder.
+#[derive(Clone, Debug)]
+pub(crate) struct SavedContent {
+    pub(crate) file: Arc<File>,
+    pub(crate) proof: Arc<SavedProof>,
+}
+
+impl SavedContent {
+    pub(crate) fn matches(&self, id: &str, recording: Option<Recording>) -> bool {
+        self.proof.track_id == id && recording.is_none_or(|r| r == self.proof.recording)
+    }
+
+    /// Watch the exact open inode, not a later file at the same name. An
+    /// unlink (including rename-over) changes its link count, so ATTRIB is
+    /// needed even while the decoder keeps it open. Treat any event as final.
+    pub(crate) fn retirement_events(&self) -> rustix::io::Result<Option<OwnedFd>> {
+        use fs::inotify::{self, CreateFlags, WatchFlags};
+        if self.proof.supplemental.is_none() {
+            return Ok(None);
+        }
+        let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
+        inotify::add_watch(
+            &fd,
+            format!("/proc/self/fd/{}", self.file.as_raw_fd()),
+            WatchFlags::ATTRIB
+                | WatchFlags::MODIFY
+                | WatchFlags::MOVE_SELF
+                | WatchFlags::DELETE_SELF,
+        )?;
+        // Catch name changes that predate watch registration. Later changes
+        // leave a readiness event even if the caller has not begun waiting.
+        let proof = &self.proof;
+        match fs::statat(&proof.root, proof.name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(after) => Ok(unchanged_entry(&proof.stat, &after).then_some(fd)),
+            Err(Errno::NOENT) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn read(&self, api: &Api, session: &Session) -> SavedExtras {
+        let proof = &self.proof;
+        let scoped = || {
+            Scope::new(api, session)
+                .and_then(|scope| scope.name(&proof.track_id))
+                .as_ref()
+                == Ok(&proof.name)
+        };
+        let Some((offset, len)) = proof.supplemental.filter(|_| scoped() && proof.current()) else {
+            return SavedExtras::default();
+        };
+        let mut frame = vec![0; len];
+        if self.file.read_exact_at(&mut frame, offset).is_err() || !scoped() || !proof.current() {
+            return SavedExtras::default();
+        }
+        let (recording, rest) = frame.split_at(32);
+        let (integrity, body) = rest.split_at(32);
+        if recording != proof.recording.0
+            || integrity != supplemental_digest(&proof.name, proof.recording, body).as_ref()
+        {
+            return SavedExtras::default();
+        }
+        let decoded = extras::decode_extras(body, &proof.track_id);
+        if scoped() && proof.current() {
+            decoded
+        } else {
+            SavedExtras::default()
+        }
+    }
+}
+
 // Bound the existing display strings plus the 32 structured manual credits,
 // including JSON escaping. Old headers simply have no structured fields.
 const MAX_HEADER: usize = 128 * 1024;
 const MAGIC: &[u8; 8] = b"SPOFDL01";
+const MAGIC_WITH_EXTRAS: &[u8; 8] = b"SPOFDL02";
+const FRAME_PREFIX: usize = 64; // recording SHA-256, then content SHA-256
 const PREFIX_BYTES: usize = 12;
 const LOCK: &str = ".download-lock";
 const STAGE: &str = ".partial";
@@ -499,8 +578,22 @@ impl OfflineStore {
                 .admit_download(name, live.clone(), DOWNLOAD_DISK_STALL)
                 .await?;
             api.authenticated_account(session)?;
-            let body = api.offline_manifest(session, &track.id).await?;
-            let manifest = Manifest::parse(&body, &track.id)?;
+            let bundle = api.offline_bundle(session, &track.id).await?;
+            live()?;
+            // Fallback only for a missing or unusable bundle envelope. Once a
+            // descriptor is available, a bad recording identity fails closed.
+            let prepared = bundle
+                .as_deref()
+                .map(|body| Bundle::prepare(body, &track.id))
+                .transpose()?
+                .flatten();
+            let (manifest, supplemental) = match prepared {
+                Some(prepared) => prepared,
+                None => {
+                    let body = api.offline_manifest(session, &track.id).await?;
+                    (Manifest::parse(&body, &track.id)?, None)
+                }
+            };
             live()?;
             let audio = api
                 .offline_audio(
@@ -521,6 +614,7 @@ impl OfflineStore {
             self.transfer(
                 admission,
                 header,
+                supplemental,
                 stream::try_unfold(audio, |mut audio| async {
                     Ok(audio.chunk().await?.map(|bytes| (bytes, audio)))
                 }),
@@ -560,6 +654,7 @@ impl OfflineStore {
         &self,
         admission: impl Send + 'static,
         header: Header,
+        supplemental: Option<Vec<u8>>,
         chunks: impl Stream<Item = Result<B, Error>>,
         live: impl Fn() -> Result<(), Error> + Send + Sync + 'static,
         stall: Duration,
@@ -579,7 +674,7 @@ impl OfflineStore {
             let publish_progress = progress.clone();
             let live = move || download_checkpoint(&cancelled, &progress, &*live);
             live()?;
-            let mut stage = store.stage_live(header, &live)?;
+            let mut stage = store.stage_live(header, supplemental, &live)?;
             if ready.send(()).is_err() {
                 return Err(Error::Cancelled);
             }
@@ -666,6 +761,30 @@ impl OfflineStore {
         tests::install(self, &Scope::new(api, session).unwrap(), id, bytes).unwrap();
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_install_content(
+        &self,
+        api: &Api,
+        session: &Session,
+        id: &str,
+        bytes: &[u8],
+    ) {
+        let scope = Scope::new(api, session).unwrap();
+        let _admission = self.admit(&scope.name(id).unwrap()).unwrap();
+        let body = serde_json::to_vec(&extras::tests::content(id)).unwrap();
+        let supplemental = extras::retain_extras(&body, id).expect("synthetic content");
+        let mut stage = self
+            .stage_live(
+                tests::fixture_header(&scope, id, bytes),
+                Some(supplemental),
+                || Ok(()),
+            )
+            .unwrap();
+        stage.write(bytes, || Ok(())).unwrap();
+        let (partial, header) = stage.verify_and_sync(|| Ok(())).unwrap();
+        self.publish(partial, header, || Ok(()), || ()).unwrap();
+    }
+
     /// Read and verify one test record without a caller-owned cancellation fence.
     #[cfg(test)]
     pub fn read(
@@ -706,7 +825,13 @@ impl OfflineStore {
         check()?;
         let scope = Scope::new(api, session)?;
         let name = scope.name(track_id)?;
-        let (mut file, header, offset, stat) = {
+        let OpenedEntry {
+            mut file,
+            header,
+            offset,
+            stat,
+            supplemental,
+        } = {
             let dir = self.lock_dir(false)?;
             open_entry_stamped(&dir, &name, &scope)?
         }; // Only pin the name during open; the descriptor survives unlink.
@@ -731,8 +856,7 @@ impl OfflineStore {
             remaining -= chunk.len() as u64;
         }
         check()?;
-        if !matches!(file.read(&mut [0]), Ok(0)) || header.audio_hash != hex(hash.finish().as_ref())
-        {
+        if actual_recording.0.as_slice() != hash.finish().as_ref() {
             self.retire_damaged(&name, &stat, check);
             return Err(Error::Damaged);
         }
@@ -741,6 +865,9 @@ impl OfflineStore {
             root: self.root.clone(),
             name,
             stat,
+            track_id: track_id.to_owned(),
+            recording: actual_recording,
+            supplemental,
         };
         if !proof.current() {
             return Err(Error::RecordingChanged);
@@ -798,7 +925,7 @@ impl OfflineStore {
         let mut visit = |name: &str| -> Result<(), Error> {
             live()?;
             // A per-file error is not a failure of the scope or directory.
-            if let Ok((_, header, _, stat)) = open_entry_stamped(&dir, name, scope) {
+            if let Ok(OpenedEntry { header, stat, .. }) = open_entry_stamped(&dir, name, scope) {
                 opened.push((name.to_owned(), header.download(), stat));
             }
             Ok(())
@@ -963,13 +1090,14 @@ impl OfflineStore {
 
     #[cfg(test)]
     fn stage(&self, header: Header) -> Result<StagedDownload<'_>, Error> {
-        self.stage_live(header, || Ok(()))
+        self.stage_live(header, None, || Ok(()))
     }
 
     /// Must hold download admission, but not the directory publication lock.
     fn stage_live(
         &self,
         header: Header,
+        supplemental: Option<Vec<u8>>,
         live: impl Fn() -> Result<(), Error>,
     ) -> Result<StagedDownload<'_>, Error> {
         let json = serde_json::to_vec(&header).map_err(|_| Error::Storage)?;
@@ -997,7 +1125,12 @@ impl OfflineStore {
         }
         live()?;
         let mut file = File::from(fd);
-        file.write_all(MAGIC)
+        let magic = if supplemental.is_some() {
+            MAGIC_WITH_EXTRAS
+        } else {
+            MAGIC
+        };
+        file.write_all(magic)
             .and_then(|_| file.write_all(&(json.len() as u32).to_le_bytes()))
             .and_then(|_| file.write_all(&json))
             .map_err(write_error)?;
@@ -1007,6 +1140,7 @@ impl OfflineStore {
             offset,
             remaining: header.bytes,
             header,
+            supplemental,
             hash: Context::new(&SHA256),
         })
     }
@@ -1129,6 +1263,7 @@ struct StagedDownload<'a> {
     offset: u64,
     remaining: u64,
     header: Header,
+    supplemental: Option<Vec<u8>>,
     hash: Context,
 }
 
@@ -1147,7 +1282,7 @@ impl<'a> StagedDownload<'a> {
     }
 
     fn verify_and_sync(
-        self,
+        mut self,
         live: impl Fn() -> Result<(), Error> + Send + Sync + Clone + 'static,
     ) -> Result<(Stage<'a>, Header), Error> {
         if self.remaining != 0 || hex(self.hash.finish().as_ref()) != self.header.audio_hash {
@@ -1159,10 +1294,45 @@ impl<'a> StagedDownload<'a> {
             self.offset,
             self.header.bytes,
         );
-        probe_audio(&source, live)?;
+        probe_audio(&source, live.clone())?;
         self.file.sync_all().map_err(write_error)?;
+        if let Some(body) = self.supplemental.take() {
+            let recording = self.header.recording();
+            let name = Scope(self.header.scope.clone()).name(&self.header.track.id)?;
+            let integrity = supplemental_digest(&name, recording, &body);
+            let result = (|| {
+                for chunk in [recording.0.as_slice(), integrity.as_ref()]
+                    .into_iter()
+                    .chain(body.chunks(IO_CHUNK))
+                {
+                    live()?;
+                    self.file.write_all(chunk).map_err(write_error)?;
+                }
+                live()?;
+                self.file.sync_all().map_err(write_error)
+            })();
+            // Optional bytes must not consume the last space needed to save a
+            // valid, already synced audio payload. No partial frame is published.
+            live()?;
+            if result.is_err() {
+                self.file
+                    .set_len(self.offset + self.header.bytes)
+                    .map_err(write_error)?;
+                self.file.sync_all().map_err(write_error)?;
+            }
+        }
         Ok((self.partial, self.header))
     }
+}
+
+fn supplemental_digest(name: &str, recording: Recording, body: &[u8]) -> ring::digest::Digest {
+    // The fixed-width scoped key also binds artwork (which carries no track ID).
+    let mut hash = Context::new(&SHA256);
+    hash.update(b"spofify-download-extras-v1\0");
+    hash.update(name.as_bytes());
+    hash.update(&recording.0);
+    hash.update(body);
+    hash.finish()
 }
 
 fn probe_audio(
@@ -1231,6 +1401,37 @@ impl Scope {
     fn contains(&self, name: &str) -> bool {
         name.split_once('.')
             .is_some_and(|(scope, _)| scope == self.0)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bundle<'a> {
+    #[serde(borrow)]
+    media: &'a serde_json::value::RawValue,
+    #[serde(borrow)]
+    content: Option<&'a serde_json::value::RawValue>,
+}
+
+impl<'a> Bundle<'a> {
+    fn prepare(body: &'a [u8], id: &str) -> Result<Option<(Manifest, Option<Vec<u8>>)>, Error> {
+        if body.len() > MAX_BUNDLE
+            || body.iter().copied().find(|c| !c.is_ascii_whitespace()) != Some(b'{')
+        {
+            return Ok(None);
+        }
+        let Ok(bundle) = serde_json::from_slice::<Self>(body) else {
+            return Ok(None);
+        };
+        let raw_media = bundle.media.get().trim_start();
+        if !raw_media.starts_with('{') {
+            return Err(Error::InvalidMedia);
+        }
+        let manifest = Manifest::parse(raw_media.as_bytes(), id)?;
+        let supplemental = bundle
+            .content
+            .and_then(|body| extras::retain_extras(body.get().as_bytes(), id));
+        Ok(Some((manifest, supplemental)))
     }
 }
 
@@ -1404,15 +1605,24 @@ fn valid_artist_refs(
 }
 
 fn open_entry(dir: &OwnedFd, name: &str, scope: &Scope) -> Result<(File, Header, u64), Error> {
-    let (file, header, offset, _) = open_entry_stamped(dir, name, scope)?;
+    let OpenedEntry {
+        file,
+        header,
+        offset,
+        ..
+    } = open_entry_stamped(dir, name, scope)?;
     Ok((file, header, offset))
 }
 
-fn open_entry_stamped(
-    dir: &OwnedFd,
-    name: &str,
-    scope: &Scope,
-) -> Result<(File, Header, u64, Stat), Error> {
+struct OpenedEntry {
+    file: File,
+    header: Header,
+    offset: u64,
+    stat: Stat,
+    supplemental: Option<(u64, usize)>,
+}
+
+fn open_entry_stamped(dir: &OwnedFd, name: &str, scope: &Scope) -> Result<OpenedEntry, Error> {
     let fd = fs::openat(dir, name, FILE_FLAGS | OFlags::RDONLY, Mode::empty()).map_err(|e| {
         if e == Errno::NOENT {
             Error::NotDownloaded
@@ -1427,7 +1637,11 @@ fn open_entry_stamped(
     file.read_exact(&mut prefix).map_err(|_| Error::Damaged)?;
     let len = u32::from_le_bytes([prefix[8], prefix[9], prefix[10], prefix[11]]) as usize;
     let offset = PREFIX_BYTES as u64 + len as u64;
-    if &prefix[..8] != MAGIC || !(1..=MAX_HEADER).contains(&len) || actual <= offset {
+    let supports_extras = &prefix[..8] == MAGIC_WITH_EXTRAS;
+    if (!supports_extras && &prefix[..8] != MAGIC)
+        || !(1..=MAX_HEADER).contains(&len)
+        || actual <= offset
+    {
         return Err(Error::Damaged);
     }
     let mut json = vec![0; len];
@@ -1436,12 +1650,26 @@ fn open_entry_stamped(
     if header.scope != scope.0
         || !header.track.valid()
         || !hex_digest(&header.audio_hash)
-        || actual.checked_sub(offset) != Some(header.bytes)
+        || header.bytes == 0
         || scope.name(&header.track.id).map_err(|_| Error::Damaged)? != name
     {
         return Err(Error::Damaged);
     }
-    Ok((file, header, offset, stat))
+    let end = offset.checked_add(header.bytes).ok_or(Error::Damaged)?;
+    let trailing = actual.checked_sub(end).ok_or(Error::Damaged)?;
+    if !supports_extras && trailing != 0 {
+        return Err(Error::Damaged);
+    }
+    let supplemental = (supports_extras
+        && (FRAME_PREFIX as u64 + 1..=(FRAME_PREFIX + MAX_BUNDLE) as u64).contains(&trailing))
+    .then_some((end, trailing as usize));
+    Ok(OpenedEntry {
+        file,
+        header,
+        offset,
+        stat,
+        supplemental,
+    })
 }
 
 // Verify the name still refers to the same unchanged file, even if it was
@@ -1670,7 +1898,7 @@ mod tests {
         store.publish(stage.partial, stage.header, || Ok(()), || ())
     }
 
-    fn fixture_header(scope: &Scope, id: &str, data: &[u8]) -> Header {
+    pub(super) fn fixture_header(scope: &Scope, id: &str, data: &[u8]) -> Header {
         Header {
             scope: scope.0.clone(),
             track: track(id),
@@ -2375,6 +2603,7 @@ mod tests {
                     bytes: len,
                     audio_hash: digest.clone(),
                 },
+                None,
                 stream::iter(parts.map(Ok)),
                 || Ok(()),
                 DOWNLOAD_DISK_STALL,
@@ -2461,6 +2690,190 @@ mod tests {
         );
     }
 
+    #[test]
+    fn bundle_preparation_drops_bad_extras_without_replacing_a_bad_media_identity() {
+        let hash = "0".repeat(64);
+        let mut bundle = serde_json::json!({
+            "media": {"version":1,"trackId":"track","mediaVersion":format!("sha256:{hash}"),
+              "sha256":hash,"byteLength":100,"format":"wav","contentType":"audio/wav"},
+            "content": "not an object"
+        });
+        let prepared = |bundle: &serde_json::Value| {
+            Bundle::prepare(&serde_json::to_vec(bundle).unwrap(), "track")
+        };
+        let (media, supplemental) = prepared(&bundle).unwrap().unwrap();
+        assert_eq!(media.byte_length, 100);
+        assert!(supplemental.is_none());
+        bundle["content"] = crate::media::saved::tests::content("track");
+        assert!(prepared(&bundle).unwrap().unwrap().1.is_some());
+        bundle["media"]["sha256"] = serde_json::json!("1".repeat(64));
+        assert!(matches!(prepared(&bundle), Err(Error::InvalidMedia)));
+        bundle["media"] = serde_json::Value::Null;
+        assert!(matches!(prepared(&bundle), Err(Error::InvalidMedia)));
+        assert!(Bundle::prepare(b"not a bundle", "track").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn cold_saved_content_is_optional_and_bound_to_the_scoped_recording() {
+        let fixture = Fixture::new();
+        let api = api("https://one.invalid");
+        let session = api.test_session();
+        let scope = Scope::new(&api, &session).unwrap();
+        let store = fixture.store();
+        let id = "track";
+        let key = scope.name(id).unwrap();
+        let audio: Vec<_> = wav_header(16_000).into_iter().chain([0; 16_000]).collect();
+        let value = crate::media::saved::tests::content(id);
+        let body = extras::retain_extras(&serde_json::to_vec(&value).unwrap(), id).unwrap();
+        let result = store
+            .transfer(
+                store.admit(&key).unwrap(),
+                fixture_header(&scope, id, &audio),
+                Some(body.clone()),
+                stream::iter([Ok(audio.clone())]),
+                || Ok(()),
+                DOWNLOAD_DISK_STALL,
+            )
+            .await
+            .unwrap();
+        drop(store);
+        let path = fixture.root().join(&key);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..8], MAGIC_WITH_EXTRAS);
+        let header_len = u32::from_le_bytes(bytes[8..PREFIX_BYTES].try_into().unwrap()) as usize;
+        assert!(header_len < 1024);
+        let audio_end = PREFIX_BYTES + header_len + audio.len();
+        assert_eq!(&bytes[PREFIX_BYTES + header_len..audio_end], &audio);
+        let frame = &bytes[audio_end..];
+        assert_eq!(frame.len(), FRAME_PREFIX + body.len());
+
+        // Restart in explicit offline mode. Metadata remains available through
+        // the normal store and the codec receives exactly the audio extent.
+        session.set_offline(true);
+        let store = fixture.store();
+        assert_eq!(store.list(&api, &session).unwrap(), [result.clone()]);
+        let input = store.read(&api, &session, id).unwrap();
+        let content = input.source.saved_content().unwrap();
+        let decoded = content.read(&api, &session);
+        assert_eq!(decoded.lyrics.unwrap().lines[1].text, "Second verse");
+        assert_eq!(
+            decoded.waveform.unwrap().integrated_loudness_lufs,
+            Some(-19.4)
+        );
+        assert!(decoded.artwork.is_some());
+        assert_eq!(fixture_payload(input), audio);
+
+        let foreign = api.test_session_for(
+            "other-account",
+            std::time::Instant::now() + Duration::from_secs(60),
+        );
+        foreign.set_offline(true);
+        assert!(content.read(&api, &foreign).artwork.is_none());
+        assert!(store.list(&api, &foreign).unwrap().is_empty());
+
+        // Retiring the exact publication invalidates new content reads, even
+        // if a caller holds the verified descriptor or identical audio returns.
+        assert!(store.remove(&api, &session, id).unwrap());
+        install(&store, &scope, id, &audio).unwrap();
+        assert!(content.read(&api, &session).lyrics.is_none());
+        assert!(
+            store
+                .read(&api, &session, id)
+                .unwrap()
+                .source
+                .saved_content()
+                .unwrap()
+                .read(&api, &session)
+                .artwork
+                .is_none()
+        );
+        assert!(store.remove(&api, &session, id).unwrap());
+
+        let mut replacement = audio.clone();
+        *replacement.last_mut().unwrap() = 9; // exactly the same WAV duration
+        let saved = store
+            .transfer(
+                store.admit(&key).unwrap(),
+                fixture_header(&scope, id, &replacement),
+                Some(body),
+                stream::iter([Ok(replacement.clone())]),
+                || Ok(()),
+                DOWNLOAD_DISK_STALL,
+            )
+            .await
+            .unwrap();
+        assert_ne!(saved.recording, result.recording);
+        assert!(matches!(
+            store.read_live_recording(&api, &session, id, Some(result.recording), || Ok(())),
+            Err(Error::RecordingChanged)
+        ));
+        let write = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        write.write_all_at(frame, audio_end as u64).unwrap(); // stale frame from the first recording
+        let wrong = store.read(&api, &session, id).unwrap();
+        assert!(
+            wrong
+                .source
+                .saved_content()
+                .unwrap()
+                .read(&api, &session)
+                .artwork
+                .is_none()
+        );
+        assert_eq!(fixture_payload(wrong), replacement);
+
+        for trailing in [0, FRAME_PREFIX - 1, MAX_BUNDLE + FRAME_PREFIX + 1] {
+            write.set_len((audio_end + trailing) as u64).unwrap();
+            let input = store.read(&api, &session, id).unwrap();
+            assert!(
+                input
+                    .source
+                    .saved_content()
+                    .unwrap()
+                    .read(&api, &session)
+                    .waveform
+                    .is_none()
+            );
+            assert_eq!(fixture_payload(input), replacement);
+            assert_eq!(store.list(&api, &session).unwrap(), [saved.clone()]);
+        }
+        assert!(store.remove(&api, &session, id).unwrap());
+        assert!(!path.exists()); // no independently retained extra file
+    }
+
+    #[test]
+    fn cancelled_supplemental_write_never_publishes_already_verified_audio() {
+        let fixture = Fixture::new();
+        let api = api("https://one.invalid");
+        let session = api.test_session();
+        let scope = Scope::new(&api, &session).unwrap();
+        let store = fixture.store();
+        let key = scope.name("track").unwrap();
+        let audio: Vec<_> = wav_header(2).into_iter().chain([0; 2]).collect();
+        let _admission = store.admit(&key).unwrap();
+        let mut staged = store
+            .stage_live(
+                fixture_header(&scope, "track", &audio),
+                Some(vec![b'x'; 100]),
+                || Ok(()),
+            )
+            .unwrap();
+        staged.write(&audio, || Ok(())).unwrap();
+        let audio_end = staged.offset + staged.header.bytes;
+        let path = fixture.root().join(STAGE);
+        assert!(matches!(
+            staged.verify_and_sync(move || {
+                if std::fs::metadata(&path).unwrap().len() > audio_end {
+                    Err(Error::Cancelled)
+                } else {
+                    Ok(())
+                }
+            }),
+            Err(Error::Cancelled)
+        ));
+        assert!(!fixture.root().join(STAGE).exists());
+        assert!(store.list(&api, &session).unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn short_long_corrupt_and_unsupported_transfers_do_not_publish() {
         let fixture = Fixture::new();
@@ -2489,6 +2902,7 @@ mod tests {
                     .transfer(
                         store.admit(&key).unwrap(),
                         fixture_header(&scope, "track", body),
+                        None,
                         stream::iter([Ok(actual.to_vec())]),
                         || Ok(()),
                         DOWNLOAD_DISK_STALL,
@@ -2503,6 +2917,7 @@ mod tests {
             .transfer(
                 store.admit(&key).unwrap(),
                 fixture_header(&scope, "track", &audio),
+                None,
                 stream::iter([Ok(audio)]),
                 || Ok(()),
                 DOWNLOAD_DISK_STALL,
@@ -2551,6 +2966,7 @@ mod tests {
                     store.transfer(
                         admission,
                         header,
+                        None,
                         stream::repeat_with(move || {
                             producer_count.fetch_add(1, Ordering::Relaxed);
                             Ok(&b"partial"[..])

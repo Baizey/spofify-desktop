@@ -1,4 +1,5 @@
-//! Read-only media projections for the exact authenticated origin. Do not persist these.
+//! Media projections for the exact authenticated origin. Only validated bundle
+//! extras with explicit offline transfer permission may enter the saved store.
 //!
 //! API integration helpers (implemented in `api.rs`):
 //! ```ignore
@@ -21,7 +22,10 @@
 use std::{io::Cursor, time::Duration};
 
 use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+#[path = "media/saved.rs"]
+pub(crate) mod saved;
 use url::Url;
 
 use crate::api::{Api, ApiError, Session};
@@ -121,7 +125,7 @@ pub async fn artwork(
     Ok(Some(result))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LyricsState {
     Pending,
@@ -133,7 +137,7 @@ pub enum LyricsState {
     Error,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LyricsReason {
     SourceNotConfigured,
@@ -147,7 +151,7 @@ pub enum LyricsReason {
     AwaitingProcessing,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LyricsProvenance {
     LocalLrc,
@@ -155,14 +159,14 @@ pub enum LyricsProvenance {
     Provider,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttributionOwnership {
     Library,
     Provider,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Attribution {
     pub name: String,
     pub ownership: AttributionOwnership,
@@ -170,7 +174,7 @@ pub struct Attribution {
     pub url: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LyricLine {
     pub start_ms: u64,
@@ -235,7 +239,7 @@ fn displayed_millis(seconds: f32) -> u64 {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LyricsWire {
     version: u8,
@@ -252,6 +256,10 @@ struct LyricsWire {
 }
 
 fn parse_lyrics(body: &[u8], id: &str) -> Result<Lyrics, ApiError> {
+    parse_lyrics_wire(body, id, false).map(Lyrics::from)
+}
+
+fn parse_lyrics_wire(body: &[u8], id: &str, offline: bool) -> Result<LyricsWire, ApiError> {
     if body.len() > TrackResource::Lyrics.max_bytes() {
         return Err(INVALID);
     }
@@ -260,7 +268,8 @@ fn parse_lyrics(body: &[u8], id: &str) -> Result<Lyrics, ApiError> {
         || wire.track_id != id
         || !identity(&wire.recording_version)
         || !valid_lyric_generation(&wire.source_generation)
-        || wire.offline_transfer_allowed
+        || wire.offline_transfer_allowed != offline
+        || (offline && !matches!(wire.state, LyricsState::Plain | LyricsState::Timed))
         || wire.lines.len() > 2048
     {
         return Err(INVALID);
@@ -322,17 +331,23 @@ fn parse_lyrics(body: &[u8], id: &str) -> Result<Lyrics, ApiError> {
     ) {
         return Err(INVALID);
     }
-    Ok(Lyrics {
-        track_id: wire.track_id,
-        recording_version: wire.recording_version,
-        source_generation: wire.source_generation,
-        state: wire.state,
-        plain_text: wire.plain_text.filter(|text| !text.is_empty()),
-        lines: wire.lines,
-        reason: wire.reason,
-        provenance: wire.provenance,
-        attribution: wire.attribution,
-    })
+    Ok(wire)
+}
+
+impl From<LyricsWire> for Lyrics {
+    fn from(wire: LyricsWire) -> Self {
+        Self {
+            track_id: wire.track_id,
+            recording_version: wire.recording_version,
+            source_generation: wire.source_generation,
+            state: wire.state,
+            plain_text: wire.plain_text.filter(|text| !text.is_empty()),
+            lines: wire.lines,
+            reason: wire.reason,
+            provenance: wire.provenance,
+            attribution: wire.attribution,
+        }
+    }
 }
 
 // This is opaque response metadata, not a schema version or a source allowlist.
@@ -515,15 +530,20 @@ pub struct Artwork {
     pub rgba: Vec<u8>,
 }
 
+fn artwork_format(mime: &str) -> Option<ImageFormat> {
+    match mime {
+        "image/png" => Some(ImageFormat::Png),
+        "image/jpeg" => Some(ImageFormat::Jpeg),
+        "image/webp" => Some(ImageFormat::WebP),
+        _ => None,
+    }
+}
+
 fn decode_artwork(mime: &str, body: &[u8]) -> Result<Artwork, ApiError> {
     if body.is_empty() || body.len() > TrackResource::Artwork.max_bytes() {
         return Err(INVALID);
     }
-    let format = match mime {
-        "image/png" => ImageFormat::Png,
-        "image/jpeg" => ImageFormat::Jpeg,
-        _ => return Err(INVALID),
-    };
+    let format = artwork_format(mime).ok_or(INVALID)?;
     if image::guess_format(body).ok() != Some(format) {
         return Err(INVALID);
     }

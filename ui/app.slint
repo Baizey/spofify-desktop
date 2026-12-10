@@ -249,6 +249,7 @@ export component AppWindow inherits Window {
     in property <bool> account-actions-available: true;
     in property <bool> saved-queue-enabled: true;
     in property <bool> local-playback;
+    in property <bool> saved-playback;
     in property <string> music-storage;
     in property <bool> crossfade-enabled;
     in property <string> crossfade-status;
@@ -841,7 +842,7 @@ export component AppWindow inherits Window {
                         lyric-seek-before-ms: self.lyrics-current && root.can-seek-lyrics ? root.lyric-seek-before-ms : 0;
                         seek-lyric(index, room, snapshot) => { root.seek-lyric(index, room, snapshot); }
                         step-lyric-seek(lines, before, index, down) => { root.step-lyric-seek(lines, before, index, down) }
-                        offline: root.local-mode;
+                        offline: root.local-mode && !root.saved-playback;
                         lyric-position: !self.offline && self.lyrics-lines.length > 0
                             ? root.resolve-lyric-position(self.lyrics-lines, root.elapsed, root.duration) : { current: -1, played: -1 };
                         page-action(op, id) => { shell.entity(op, id, -1); }

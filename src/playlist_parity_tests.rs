@@ -47,6 +47,27 @@ struct Ready {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct OfflineContentReady {
+    origin: String,
+    #[serde(flatten)]
+    account: Account,
+    other_account: Account,
+    state_root: std::path::PathBuf,
+    offline_track_content: FixtureContent,
+    parity: Parity,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FixtureContent {
+    track_id: String,
+    plain_track_id: String,
+    audio_path: std::path::PathBuf,
+    replacement_path: std::path::PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SeedTarget {
     id: String,
     playlist_kind: Option<String>,
@@ -193,6 +214,210 @@ fn record(access: &Access, key: &str) -> Record {
         .get(access, key)
         .unwrap()
         .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires scripts/acceptance/offline_track_content.py and the real Go fixture"]
+async fn real_go_offline_track_content() {
+    use crate::{media::LyricsState, offline::OfflineStore};
+    use rodio::Source;
+
+    let fixture: OfflineContentReady =
+        serde_json::from_str(&std::env::var("SPOFIFY_TRACK_CONTENT_FIXTURE").unwrap()).unwrap();
+    assert!(
+        fixture
+            .origin
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|port| port.parse::<u16>().ok())
+            .is_some_and(|port| port > 0)
+    );
+    let private = std::env::current_dir().unwrap();
+    assert_eq!(
+        std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap()),
+        private.join("data")
+    );
+    assert_eq!(fixture.state_root, private.join("fixture/offline-fixture"));
+    let hub = PersonalHub::default();
+    let access = login(&fixture.origin, &fixture.account, &hub).await;
+    let other = login(
+        &fixture.origin,
+        &fixture.other_account,
+        &PersonalHub::default(),
+    )
+    .await;
+    let epoch = Arc::new(access.epoch.into());
+    hub.bind_cache(Some(&access), &epoch);
+    let content = &fixture.offline_track_content;
+    let pid = &fixture.parity.complete_playlist_id;
+    let descriptor = async |track: &str| {
+        let bundle = access
+            .api
+            .offline_bundle(&access.session, track)
+            .await
+            .unwrap()
+            .expect("Go bundle");
+        serde_json::from_slice::<Value>(&bundle).unwrap()
+    };
+    for (id, state) in [
+        (&content.track_id, "timed"),
+        (&content.plain_track_id, "plain"),
+    ] {
+        let bundle = descriptor(id).await;
+        let media = access
+            .api
+            .offline_manifest(&access.session, id)
+            .await
+            .unwrap();
+        assert_eq!(
+            bundle["media"],
+            serde_json::from_slice::<Value>(&media).unwrap()
+        );
+        assert_eq!(bundle["content"]["lyrics"]["state"], state);
+        assert_eq!(bundle["content"]["lyrics"]["offlineTransferAllowed"], true);
+        assert!(bundle["content"]["waveform"]["integratedLoudnessLufs"].is_number());
+        assert!(bundle["content"]["artwork"]["base64"].is_string());
+    }
+
+    let (mut peer, generation, _) = connect(&access, &hub).await;
+    let part = playlist_part(&mut peer, generation, pid).await;
+    let target = Target {
+        id: pid.clone(),
+        title: part.summary.name,
+        kind: PlaylistKind::Manual,
+    };
+    let (_access_out, access_in) = watch::channel(Some(access.clone()));
+    let (controller, mut view) = playlist_pins::start(access_in, epoch);
+    controller.set(&access, target.clone(), true).await.unwrap();
+    let key = collections::playlist_key(&access, pid).unwrap();
+    timeout(
+        Duration::from_secs(15),
+        view.wait_for(|v| v.records.get(&key).is_some_and(|s| s.phase == Phase::Saved)),
+    )
+    .await
+    .expect("pin timed out")
+    .unwrap();
+    let route = Route::SavedCollection(key.clone());
+    let page = playlist_browser::detail(&access, &key).await.unwrap();
+    assert_eq!(page.rows.len(), 3); // two occurrences of the same download
+    saved::save(&access, &page.rows[0]).await.unwrap(); // shares that audio publication
+    drop(page);
+
+    access.session.set_offline(true);
+    other.session.set_offline(true);
+    let offline = Access {
+        offline: true,
+        ..access.clone()
+    };
+    let cold_page = playlist_browser::detail(&offline, &key).await.unwrap();
+    let Command::PlaySaved { input, .. } =
+        saved::play(&offline, &route, &cold_page, Some(1), false)
+            .await
+            .unwrap()
+    else {
+        panic!("expected offline playback")
+    };
+    let old_duration = rodio::Decoder::builder()
+        .with_data(input.source.reader())
+        .with_byte_len(input.source.len())
+        .build()
+        .unwrap()
+        .total_duration()
+        .unwrap();
+    let saved_content = input.source.saved_content().unwrap();
+    let timed = saved_content.read(&offline.api, &offline.session);
+    assert_eq!(timed.lyrics.unwrap().state, LyricsState::Timed);
+    assert!(timed.artwork.is_some() && timed.waveform.unwrap().integrated_loudness_lufs.is_some());
+    assert!(
+        saved_content
+            .read(&other.api, &other.session)
+            .lyrics
+            .is_none()
+    );
+    assert!(saved::page(&other).await.unwrap().rows.is_empty());
+    let Command::PlaySaved { input: plain, .. } =
+        saved::play(&offline, &route, &cold_page, Some(2), false)
+            .await
+            .unwrap()
+    else {
+        panic!("expected offline playback")
+    };
+    assert_eq!(
+        plain
+            .source
+            .saved_content()
+            .unwrap()
+            .read(&offline.api, &offline.session)
+            .lyrics
+            .unwrap()
+            .state,
+        LyricsState::Plain
+    );
+    let old_recording = input.recording;
+
+    for path in [&content.audio_path, &content.replacement_path] {
+        assert!(
+            path.canonicalize()
+                .unwrap()
+                .starts_with(&fixture.state_root)
+        );
+    }
+    std::fs::rename(&content.replacement_path, &content.audio_path).unwrap();
+    // Serve the original verified content until the user actually replaces it.
+    assert!(
+        saved_content
+            .read(&offline.api, &offline.session)
+            .waveform
+            .is_some()
+    );
+    saved::remove(&offline, &cold_page.rows[0]).await.unwrap();
+    assert!(
+        saved_content
+            .read(&offline.api, &offline.session)
+            .artwork
+            .is_none()
+    );
+
+    access.session.set_offline(false);
+    saved::save(&access, &cold_page.rows[0]).await.unwrap();
+    let store = OfflineStore::open_default().unwrap();
+    assert_eq!(store.list(&access.api, &access.session).unwrap().len(), 2);
+    let new = store
+        .read(&access.api, &access.session, &content.track_id)
+        .unwrap();
+    assert_ne!(new.recording, old_recording);
+    assert_eq!(
+        rodio::Decoder::builder()
+            .with_data(new.source.reader())
+            .with_byte_len(new.source.len())
+            .build()
+            .unwrap()
+            .total_duration(),
+        Some(old_duration)
+    );
+    let replacement = new
+        .source
+        .saved_content()
+        .unwrap()
+        .read(&access.api, &access.session);
+    assert!(
+        replacement.waveform.is_none()
+            && replacement.lyrics.is_none()
+            && replacement.artwork.is_none()
+    );
+    assert!(
+        saved::play(&access, &route, &cold_page, Some(0), false)
+            .await
+            .is_err(),
+        "old same-track selection played the new recording"
+    );
+    controller.set(&access, target, false).await.unwrap();
+    assert_eq!(
+        store.list(&access.api, &access.session).unwrap().len(),
+        2,
+        "unpin removed independently retained downloads"
+    );
+    saved::remove(&access, &cold_page.rows[2]).await.unwrap();
+    assert_eq!(store.list(&access.api, &access.session).unwrap().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

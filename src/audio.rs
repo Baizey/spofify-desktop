@@ -78,6 +78,7 @@ pub struct Audio {
 }
 struct Run {
     identity: u64,
+    saved_content: Option<crate::offline::SavedContent>,
     sink: Sink,
     authority: Authority,
     pcm: Arc<State>,
@@ -239,6 +240,25 @@ impl Audio {
     }
     pub(crate) fn run_identity(&self) -> Option<u64> {
         self.primary.as_ref().map(|run| run.identity)
+    }
+
+    pub(crate) fn saved_playback(
+        &self,
+        id: &str,
+        recording: Option<crate::offline::Recording>,
+    ) -> Option<crate::presentation::SavedPlayback> {
+        let run = self.primary.as_ref()?;
+        let content = run.saved_content.as_ref()?;
+        (self.current()
+            && run.authority.is_valid()
+            && !run.was_fenced()
+            && run.pcm.failure().is_none()
+            && content.matches(id, recording))
+        .then(|| crate::presentation::SavedPlayback {
+            run: run.identity,
+            content: content.clone(),
+            duration: run.duration(),
+        })
     }
 
     pub fn discard_cache(&mut self) {
@@ -418,6 +438,7 @@ impl Audio {
         static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
         let run = Run {
             identity: NEXT_RUN.fetch_add(1, Ordering::Relaxed),
+            saved_content: input.saved_content(),
             sink,
             authority,
             pcm: pcm.clone(),

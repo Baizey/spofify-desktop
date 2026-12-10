@@ -2421,6 +2421,7 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png",
@@ -4721,6 +4722,7 @@ dependencies = [
 name = "spofify-desktop"
 version = "3.0.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "chrono-tz",
  "cookie",

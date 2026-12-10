@@ -130,12 +130,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let epoch = Arc::new(AtomicU64::new(0));
     let (access_tx, access) = watch::channel(None);
+    let (saved_playback_tx, saved_playback) = watch::channel(Default::default());
     let mode = mode::ModeControl::default();
     let (auth_tx, auth_rx) = mpsc::unbounded_channel();
     let (tx, worker) = engine::start(
         ui.as_weak(),
         epoch.clone(),
         access_tx,
+        saved_playback_tx,
         mode.clone(),
         auth_rx,
         auth_tx.clone(),
@@ -145,7 +147,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _covers = artwork::install(&ui, access.clone(), pages);
     let (desk, browser) = desk::start(&ui, epoch.clone(), access.clone(), tx, art);
     desk.bind(&ui, mode, access.clone());
-    let _media = presentation::install(&ui, access, epoch.clone(), |_, _, _, _| {});
+    let _media = presentation::install(&ui, access, saved_playback, epoch.clone(), |_, _, _, _| {});
 
     let window = ui.as_weak();
     let login = auth_tx.clone();
