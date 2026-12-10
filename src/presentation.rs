@@ -2,7 +2,7 @@
 //! guard alive through `ui.run()`. Access owns the account and offline fence.
 
 use crate::{
-    AppWindow, DockWaveform, TimedLyricLine, TrackLoudness,
+    AppWindow, DockWaveform, TimedLyricLine,
     api::{Api, ApiError, Session},
     desk::Access,
     media,
@@ -333,7 +333,6 @@ pub(crate) fn clear(ui: &AppWindow) {
     ui.set_lyrics_attribution(Default::default());
     ui.set_lyrics_status(Default::default());
     ui.set_dock_waveform(Default::default());
-    ui.set_track_loudness(Default::default());
     ui.set_media_status(Default::default());
 }
 
@@ -1090,19 +1089,9 @@ impl MediaDelivery {
         let binding = self.request.loudness_binding.clone();
         self.apply(move |ui| {
             let samples = waveform_model(&track, &binding, waveform.envelope.as_ref());
-            let loudness = waveform
-                .integrated_loudness_lufs
-                .filter(|_| !binding.is_empty() && waveform.envelope.is_some())
-                .map(|level| TrackLoudness {
-                    binding: binding.into(),
-                    text: format_loudness(level).into(),
-                    min_seconds: samples.min_seconds,
-                    max_seconds: samples.max_seconds,
-                });
             // The dock checks identity and duration at paint time. Reports can
             // arrive after analysis, or become incompatible after it loads.
             ui.set_dock_waveform(samples);
-            ui.set_track_loudness(loudness.unwrap_or_default());
         });
     }
 
@@ -1125,7 +1114,6 @@ impl MediaDelivery {
             if live() {
                 ui.set_cover_art(art.unwrap_or_default());
                 ui.set_dock_waveform(samples);
-                ui.set_track_loudness(Default::default());
                 ui.set_media_status(data.status.into());
                 if let Some(lyrics) = data.lyrics {
                     apply_lyrics(&ui, track, lyrics);
@@ -1177,16 +1165,6 @@ fn apply_lyrics(ui: &AppWindow, track: String, lyrics: LyricProjection) {
     ui.set_lyrics_attribution(lyrics.attribution.into());
     ui.set_lyrics_status(lyrics.status.into());
     ui.set_lyrics_track_id(track.into());
-}
-
-fn format_loudness(value: f64) -> String {
-    // Use the real minus glyph; normalize signed zero at display precision.
-    let sign = if value <= -0.05 { "−" } else { "" };
-    if value.abs() >= 1e6 {
-        format!("{sign}{:.1e} LUFS", value.abs())
-    } else {
-        format!("{sign}{:.1} LUFS", value.abs())
-    }
 }
 
 #[cfg(test)]
