@@ -686,6 +686,7 @@ impl Api {
                 .header(header::CONNECTION, "Upgrade")
                 .header(header::UPGRADE, "websocket")
                 .header("X-Spofify-Device-Kind", "desktop")
+                .header("Spofify-Playback-Start", "1")
                 .header(header::SEC_WEBSOCKET_VERSION, "13")
                 .header(header::SEC_WEBSOCKET_KEY, key);
             let response = self
@@ -2909,6 +2910,8 @@ mod tests {
         assert_eq!(socket.header("upgrade"), Some("websocket"));
         assert!(socket.header("sec-websocket-protocol").is_none());
         assert_eq!(socket.header("sec-websocket-version"), Some("13"));
+        assert_eq!(socket.header("spofify-playback-start"), Some("1"));
+        assert!(ticket.header("spofify-playback-start").is_none());
         assert!(socket.body.is_empty());
         assert!(socket.header("x-csrf-token").is_none());
         assert!(

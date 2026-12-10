@@ -8,7 +8,8 @@ use std::{
 use crate::socket::{
     Action, Command, CommandBasis, CommandResult, Cursor, Device, Intent, MAX_SAFE_INTEGER,
     Observation, ObservationStatus, ObservationUpdate, Owner, Ownership, PlayerDelta,
-    QueueEditKind, ReattachBasis, Repeat, ResultStatus, Snapshot, State, StateUpdate, Track,
+    QueueEditKind, ReattachBasis, Repeat, ResultStatus, Selection, Snapshot, State, StateUpdate,
+    Track,
 };
 
 const MAX_PENDING: usize = 64;
@@ -114,6 +115,14 @@ impl Projection {
 
     pub(crate) fn can_submit(&self) -> bool {
         self.attached && !self.needs_sync && self.pending.len() < MAX_PENDING
+    }
+
+    pub(crate) fn permits_trial(&self, id: &str) -> bool {
+        self.can_submit()
+            && self
+                .pending
+                .iter()
+                .all(|p| p.reflected || p.id == id || !interrupts_play(&p.action))
     }
 
     pub(crate) fn basis(&self, action: &Action) -> Option<CommandBasis> {
@@ -602,6 +611,35 @@ pub(crate) fn successor_key(state: &State, natural: bool) -> u64 {
         .get(pos + 1)
         .or_else(|| (state.repeat == Repeat::All).then(|| &state.queue[0]))
         .map_or(0, |r| r.key)
+}
+
+/// A provisional source commits only to the exact selected occurrence, not
+/// merely another row that happens to refer to the same track.
+pub(crate) fn matches_play_selection(action: &Action, row: &Track) -> bool {
+    let Action::Play {
+        selection: Selection::Track { track, context, .. },
+        ..
+    } = action
+    else {
+        return false;
+    };
+    row.id == track.id
+        && row.entry_id == track.entry_id
+        && row.target_id == track.target_id
+        && row.occurrence_id == track.occurrence_id
+        && context.as_ref().is_none_or(|requested| {
+            row.playback_context.as_ref().is_some_and(|actual| {
+                actual.context.kind == requested.kind && actual.context.id == requested.id
+            })
+        })
+}
+
+/// Actions that must be addressed to confirmed playback, never a trial run.
+pub(crate) fn interrupts_play(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Play { .. } | Action::Jump { .. } | Action::Close | Action::Select { .. }
+    ) || transport_action(action)
 }
 
 fn transport_action(action: &Action) -> bool {
