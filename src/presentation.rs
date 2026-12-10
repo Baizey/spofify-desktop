@@ -1339,7 +1339,10 @@ mod tests {
         };
         let playing = project(Some(Duration::from_secs(1)), true);
         assert_eq!(playing.waveform.unwrap().duration, Duration::from_secs(1));
-        assert_eq!(playing.lyrics.unwrap().lines[1].start_ms, 500);
+        let lines = playing.lyrics.unwrap().lines;
+        assert_eq!(lines[1].start_ms, 500);
+        let position = displayed_lyric_position(lyric_model(lines), 0.6, 1.0);
+        assert_eq!((position.current, position.played), (1, 1));
         assert!(playing.art.is_some());
         for duration in [None, Some(Duration::from_millis(300))] {
             let wrong = project(duration, true);
