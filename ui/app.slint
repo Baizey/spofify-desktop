@@ -10,7 +10,8 @@ import { DockLayout, PlayerBar } from "playback.slint";
 import { PlaybackSeekStyle } from "seekbar-form.slint";
 export { PlaybackSeekStyle }
 import { DeviceRow } from "output-picker.slint";
-import { NowPlaying, TimedLyricLine } from "now-playing.slint";
+import { NowPlaying, TimedLyricLine, LyricPosition, LyricSeekScale } from "now-playing.slint";
+export { LyricSeekScale }
 import { Settings } from "settings.slint";
 import { WorkspaceRail } from "workspace-parts.slint";
 import { HistoryCalendar, HistoryTopControls } from "history-calendar.slint";
@@ -232,7 +233,7 @@ export component AppWindow inherits Window {
     callback renew-lyric-snapshot(bool);
     callback seek-lyric(int, string, string);
     pure callback step-lyric-seek([TimedLyricLine], int, int, bool) -> int;
-    pure callback resolve-active-lyric([TimedLyricLine], float, float) -> int;
+    pure callback resolve-lyric-position([TimedLyricLine], float, float) -> LyricPosition;
     in property <DockWaveform> dock-waveform;
     out property <[float]> waveform: root.dock-waveform.track-id == root.now-track-id
         && root.dock-waveform.binding == root.loudness-source-token
@@ -841,8 +842,8 @@ export component AppWindow inherits Window {
                         seek-lyric(index, room, snapshot) => { root.seek-lyric(index, room, snapshot); }
                         step-lyric-seek(lines, before, index, down) => { root.step-lyric-seek(lines, before, index, down) }
                         offline: root.local-mode;
-                        active-lyric-line: !self.offline && self.lyrics-lines.length > 0
-                            ? root.resolve-active-lyric(self.lyrics-lines, root.elapsed, root.duration) : -1;
+                        lyric-position: !self.offline && self.lyrics-lines.length > 0
+                            ? root.resolve-lyric-position(self.lyrics-lines, root.elapsed, root.duration) : { current: -1, played: -1 };
                         page-action(op, id) => { shell.entity(op, id, -1); }
                     }
                     catalog-scroll := ScrollView {
