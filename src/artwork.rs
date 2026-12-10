@@ -22,6 +22,7 @@ use crate::{
     presentation::{Account, Worker},
 };
 
+#[cfg(test)]
 const WINDOW: usize = 12;
 const MAX_IN_FLIGHT: usize = 3;
 const MAX_BODY: usize = 2 * 1024 * 1024;
@@ -39,6 +40,9 @@ pub(crate) struct Request {
     pub generation: u64,
     pub route: Route,
     pub page: Arc<Page>,
+    pub ranked: Option<Arc<Page>>,
+    pub show_ranked: bool,
+    pub window: std::ops::Range<usize>,
 }
 
 type Requests = watch::Receiver<Option<Request>>;
@@ -51,6 +55,14 @@ impl Request {
                 self.epoch == next.epoch
                     && self.generation == next.generation
                     && self.route == next.route
+                    && self.window == next.window
+                    && self.show_ranked == next.show_ranked
+                    && (!self.show_ranked
+                        || match (&self.ranked, &next.ranked) {
+                            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                            (None, None) => true,
+                            _ => false,
+                        })
                     && Arc::ptr_eq(&self.page, &next.page)
             })
     }
@@ -154,13 +166,20 @@ impl Targets {
     fn new(request: &Request) -> Self {
         Self {
             hero: Key::for_route(&request.route),
-            rows: request
-                .page
-                .rows
-                .iter()
-                .take(WINDOW)
-                .map(Key::for_row)
-                .collect(),
+            rows: (if request.show_ranked {
+                request
+                    .ranked
+                    .as_ref()
+                    .map(|p| p.rows.as_slice())
+                    .unwrap_or_default()
+            } else {
+                &request.page.rows
+            })
+            .iter()
+            .skip(request.window.start)
+            .take(request.window.len())
+            .map(Key::for_row)
+            .collect(),
         }
     }
 
@@ -393,6 +412,8 @@ impl Publisher {
                         .collect::<Vec<_>>();
                     // Recheck after materializing UI buffers, just before publishing.
                     if delivery.current(&access, &requests) {
+                        ui.set_artwork_offset(delivery.request.window.start as i32);
+                        ui.set_artwork_ranked(delivery.request.show_ranked);
                         ui.set_page_artwork(hero);
                         ui.set_browse_artwork(ModelRc::new(VecModel::from(rows)));
                     }
@@ -549,6 +570,9 @@ mod tests {
             epoch,
             generation,
             route,
+            window: 0..WINDOW,
+            ranked: None,
+            show_ranked: false,
             page: Arc::new(Page {
                 rows,
                 ..Page::default()
@@ -568,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn plans_typed_targets_and_only_the_first_twelve_row_slots() {
+    fn plans_typed_targets_within_the_requested_viewport() {
         let mut rows = vec![
             Row {
                 key: RowKey::Album("shared".into()),
@@ -595,7 +619,14 @@ mod tests {
             key: RowKey::Track("offscreen".into()),
             ..Row::default()
         });
-        let targets = Targets::new(&request(1, 1, Route::Album("shared".into()), rows));
+        let mut view = request(1, 1, Route::Album("shared".into()), rows);
+        view.window = WINDOW..WINDOW + 1;
+        assert_eq!(
+            Targets::new(&view).rows,
+            vec![Some(Key(CatalogKind::Track, "offscreen".into()))]
+        );
+        view.window = 0..WINDOW;
+        let targets = Targets::new(&view);
         assert_eq!(targets.rows.len(), WINDOW);
         let [album, artist, track] = targets.keys().try_into().unwrap();
         assert_eq!(album, Key(CatalogKind::Album, "shared".into()));

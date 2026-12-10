@@ -151,6 +151,19 @@ fn main() -> Result<(), slint::PlatformError> {
         output,
     );
     let (art, pages) = watch::channel(None);
+    let viewport = art.clone();
+    ui.on_artwork_viewport(move |start, end, ranked| {
+        viewport.send_if_modified(|request: &mut Option<artwork::Request>| {
+            let Some(request) = request else { return false };
+            let window = start.max(0) as usize..end.max(start) as usize;
+            if request.window == window && request.show_ranked == ranked {
+                return false;
+            }
+            request.window = window;
+            request.show_ranked = ranked;
+            true
+        });
+    });
     let _covers = artwork::install(&ui, access.clone(), pages);
     let (desk, browser) = desk::start(&ui, epoch.clone(), access.clone(), tx.clone(), art);
     desk.bind(&ui, mode.clone(), access.clone());

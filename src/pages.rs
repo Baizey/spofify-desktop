@@ -231,6 +231,9 @@ pub struct Page {
     pub title: String,
     pub subtitle: String,
     pub rows: Vec<Row>,
+    // Ranked tracks precede releases in the artist view. Catalog offsets still count releases only.
+    pub artist_play_rows: usize,
+    pub artist_play_status: String,
     pub more: bool,
     pub kind: String,
     pub description: String,
@@ -521,9 +524,29 @@ pub async fn load(access: &Access, route: &Route) -> Result<Page, ApiError> {
             page.playback = row.playback;
             // Detail and listing are separate transactions. Only the child
             // listing's revision fences subsequent offsets.
-            fetch_catalog(access, route, None, 0, &page.title)
-                .await?
-                .commit(&mut page)?;
+            let releases = fetch_catalog(access, route, None, 0, &page.title);
+            if album {
+                releases.await?.commit(&mut page)?;
+            } else {
+                let (releases, ranking) = tokio::join!(releases, api.artist_plays(session, id));
+                releases?.commit(&mut page)?;
+                match ranking {
+                    Ok(snapshot) => {
+                        let tracks: Vec<_> = snapshot
+                            .items
+                            .iter()
+                            .map(|rank| calendar_rank(rank, true))
+                            .collect();
+                        page.artist_play_rows = tracks.len();
+                        if tracks.is_empty() {
+                            page.artist_play_status = "No plays yet".into();
+                        }
+                        page.rows.splice(..0, tracks);
+                    }
+                    Err(error) if error.expired => return Err(error),
+                    Err(_) => page.artist_play_status = "Rankings unavailable".into(),
+                }
+            }
         }
         Route::History | Route::Playlists | Route::Playlist(_) | Route::Picker(_) => {
             // Only the account socket can supply these projections.
