@@ -4,6 +4,21 @@ import { ActionCopy, OverflowMenu } from "overflow-menu.slint";
 import { Glyph } from "icon.slint";
 import { PlaylistListIndicator, PlaylistListOffline, PlaylistOfflineMark } from "playlist-list-offline.slint";
 
+export global TrackPlayback {
+    in-out property <string> track-id;
+    in-out property <bool> playing;
+    in-out property <bool> motion-enabled;
+
+    public pure function matches(id: string) -> bool {
+        return id != "" && id == TrackPlayback.track-id;
+    }
+
+    public pure function description(id: string, marker: bool) -> string {
+        return !TrackPlayback.matches(id) ? "" : !marker ? "Same track as now playing"
+            : TrackPlayback.playing ? "Playing" : "Current track";
+    }
+}
+
 export global Copy {
     public pure function title(kind: string) -> string {
         return kind == "history" ? "History"
@@ -193,7 +208,7 @@ export component MediaLine inherits Rectangle {
     in property <bool> compact;
     in property <bool> queue-row;
     property <bool> leading-cover: root.sequence == 0 && (root.queue-row ? root.artwork.width > 0 : root.playlist-list-row || !root.compact);
-    property <bool> leading-state: root.queue-row && root.current-track && !root.leading-cover;
+    property <bool> leading-state: root.queue-row && root.marked && !root.leading-cover;
     property <bool> leading-marker: root.sequence == 0 && root.compact && !root.queue-row
         && (root.kind == "track" || root.type-mark != "");
     property <length> leading-slot: root.sequence > 0 ? (root.compact ? 26px : 33px)
@@ -202,7 +217,7 @@ export component MediaLine inherits Rectangle {
     property <bool> row-reveals-play: row-face.has-hover || (row-keys.has-focus && !root.row-pointer-focus);
     property <bool> row-pointer-focus;
     property <bool> play-focused;
-    property <bool> state-motion-visible: root.state-motion && root.current-track
+    property <bool> state-motion-visible: TrackPlayback.motion-enabled && root.marked
         && !(root.playable && !root.queue-row && (root.row-reveals-play || root.play-focused)
             && (!root.leading-cover || root.artwork.width == 0));
     // The scroll owner supplies the row's viewport position and receives
@@ -248,9 +263,12 @@ export component MediaLine inherits Rectangle {
     in property <length> paint-left;
     in property <length> paint-right;
     in property <color> paint-surface: transparent;
-    in property <bool> current-track;
-    in property <bool> playing-track;
-    in property <bool> state-motion;
+    in property <string> track-id;
+    property <bool> current-track: TrackPlayback.matches(root.track-id);
+    // Duplicate queue entries share the title highlight. The marker identifies the cursor.
+    in property <bool> show-playback-marker: true;
+    property <bool> marked: root.current-track && root.show-playback-marker;
+    property <bool> playing-track: root.marked && TrackPlayback.playing;
     in property <[string]> actions;
     in property <bool> quick-add-visible;
     // Empty hides the control; only ready can activate it.
@@ -322,7 +340,7 @@ export component MediaLine inherits Rectangle {
     in property <string> occurrence-description;
     property <string> track-state-label: !root.current-track ? root.occurrence-description
         : (root.occurrence-description == "" ? "" : root.occurrence-description + ", ")
-            + (root.playing-track ? "Playing" : "Current track");
+            + TrackPlayback.description(root.track-id, root.show-playback-marker);
     public function take-row-focus() { root.row-pointer-focus = false; row-keys.focus(); }
     property <string> resume-part;
     property <string> resume-credit;
@@ -381,7 +399,8 @@ export component MediaLine inherits Rectangle {
             accessible-role: button;
             accessible-label: root.can-open ? root.open-label : "Play track: " + root.title;
             accessible-description: root.playlist-list-row ? root.playlist-list-offline.description
-                : root.trailing-detail ? root.detail : root.track-state-label;
+                : root.trailing-detail && root.detail != "" ? root.detail
+                    + (root.track-state-label == "" ? "" : ", " + root.track-state-label) : root.track-state-label;
             accessible-action-default => { root.take-row-focus(); root.activate-row(); }
             forward-focus: row-keys;
         }
@@ -445,11 +464,11 @@ export component MediaLine inherits Rectangle {
             if root.sequence > 0: Rectangle {
                 width: root.leading-slot;
                 Caption {
-                    width: parent.width; height: parent.height; visible: !root.current-track;
+                    width: parent.width; height: parent.height; visible: !root.marked;
                     text: root.sequence; horizontal-alignment: center; font-family: "JetBrains Mono";
                 }
                 TrackState {
-                    visible: root.current-track; playing: root.playing-track;
+                    visible: root.marked; playing: root.playing-track;
                     motion-enabled: root.state-motion-visible;
                     viewport-y: root.row-viewport-y + (root.height - self.height) / 2;
                     viewport-height: root.play-viewport-height;
@@ -462,7 +481,7 @@ export component MediaLine inherits Rectangle {
                     y: (parent.height - self.height) / 2;
                     artwork: root.artwork; mark: Copy.mark(root.kind); circular: root.kind == "artist";
                     show-mark: !root.has-playlist-indicator;
-                    current-track: root.current-track; playing-track: root.playing-track;
+                    current-track: root.marked; playing-track: root.playing-track;
                     state-motion: root.state-motion-visible;
                     viewport-y: root.row-viewport-y + (root.height - self.height) / 2;
                     viewport-height: root.play-viewport-height;
@@ -481,7 +500,7 @@ export component MediaLine inherits Rectangle {
             if root.leading-marker: Rectangle {
                 width: 16px;
                 TrackState {
-                    y: (parent.height - self.height) / 2; visible: root.current-track; playing: root.playing-track;
+                    y: (parent.height - self.height) / 2; visible: root.marked; playing: root.playing-track;
                     motion-enabled: root.state-motion-visible;
                     viewport-y: root.row-viewport-y + (root.height - self.height) / 2;
                     viewport-height: root.play-viewport-height;

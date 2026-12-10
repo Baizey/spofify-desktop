@@ -16,6 +16,8 @@ This applies to every user-facing surface in Spofify, including admin tools, set
 
 - Build for direct understanding. Use hierarchy, grouping, familiar controls, clear labels, and visible state so users can tell what matters and what they can do without reading instructions. If prose is needed to explain the interface, improve the interface first.
 - Show the information itself: a heading, value, status, or action. Trust familiar terms. Delete redundant copy rather than shortening it. No default subtitles, tooltips, or filler.
+- Give each track row its recording ID and use the shared current-track presentation, including in history rankings and reorder views. All occurrences of that recording share the title highlight. Queue controls and position still follow the individual queue entry.
+- Render artist credits as plain names through the shared credit presentation. Preserve known artist links and show a credited name only once when it duplicates the album artist fallback.
 - Add short, specific context only when it changes a decision, makes a consequence clear, or helps someone recover. Put optional details on demand and implementation mechanics in docs. Preserve accessible names and states.
 - Review the whole surface before shipping. Remove anything the design or another label already communicates.
 - Keep lists continuously scrollable. Do not expose pagination, numbered windows, or manual “Load more” substitutes. Fetch in batches or virtualize rows internally when needed.

@@ -1,10 +1,11 @@
 //! Desktop browsing controller. A single owner accepts navigation and writes;
 //! cancellable reads populate bounded account-scoped snapshots off the UI thread.
 use crate::{
-    AppWindow, ArtistCredit, BrowseRow, HistoryTopControls, PlaylistActions, PlaylistListOffline,
+    AppWindow, BrowseRow, HistoryTopControls, PlaylistActions, PlaylistListOffline,
     PlaylistOfflineMark, PlaylistOfflineState, PlaylistSourceRestore, ReorderRow, SearchAddChoice,
     SearchAddRow, SearchAddSelection, actions,
     api::{Api, ApiError, Session, library::PlaylistKind},
+    credits::{artist_subtitle, catalog_credits, credit_model},
     engine::Command,
     history_calendar::{self, Calendar},
     pages::{self, Page, Route, RowKey},
@@ -803,6 +804,31 @@ fn track_album(row: &pages::Row) -> (&str, &str) {
     projected_music(row.music.album.as_ref(), false)
 }
 
+fn browse_row(row: &pages::Row, subtitle: slint::SharedString) -> BrowseRow {
+    let (album_id, album_name) = track_album(row);
+    let artist_label = row
+        .item
+        .as_ref()
+        .filter(|item| item.kind == "track")
+        .map_or("", |item| item.artists.as_str());
+    BrowseRow {
+        kind: row.kind.as_str().into(),
+        track_id: if row.kind == "track" {
+            row.display_only_track_id.as_deref().unwrap_or(&row.id)
+        } else {
+            ""
+        }
+        .into(),
+        title: row.title.as_str().into(),
+        subtitle,
+        detail: row.detail.as_str().into(),
+        credits: credit_model(catalog_credits(&row.music, artist_label)),
+        album_id: album_id.into(),
+        album_name: album_name.into(),
+        ..BrowseRow::default()
+    }
+}
+
 fn search_track_unavailable(route: &Route, row: &pages::Row) -> bool {
     // Search's catalog row uses hasAudio; local search only projects verified recordings.
     route.is_search() && row.kind == "track" && !row.playable
@@ -862,46 +888,6 @@ fn playlist_occurrence_key<'a>(row: &'a pages::Row, route: &Route) -> std::borro
     }
 }
 
-fn artist_credits(
-    music: &pages::MusicMetadata,
-    legacy_artist_label: &str,
-) -> ModelRc<ArtistCredit> {
-    let mut credits: Vec<_> = music
-        .credits
-        .iter()
-        .map(|credit| {
-            let (id, name) = projected_music(Some(credit), true);
-            ArtistCredit {
-                id: id.into(),
-                name: pages::artist_label(name).into(),
-                album_artist: false,
-            }
-        })
-        .collect();
-    if credits.is_empty() {
-        let name = pages::legacy_artist_label(legacy_artist_label);
-        if !name.is_empty() {
-            // Legacy track metadata has only one display string. Do not split
-            // on punctuation (which can also be part of a single artist name).
-            credits.push(ArtistCredit {
-                id: Default::default(),
-                name: name.into(),
-                album_artist: false,
-            });
-        }
-    }
-    if let Some((id, name)) = music.album_artist_action() {
-        credits.insert(
-            0,
-            ArtistCredit {
-                id: id.into(),
-                name: name.into(),
-                album_artist: true,
-            },
-        );
-    }
-    ModelRc::new(VecModel::from(credits))
-}
 fn repeat_navigation(current: &Route, next: &Route, reading: bool, failed: bool) -> bool {
     current == next && (reading || (next.is_search() && !failed))
 }
@@ -1435,8 +1421,10 @@ impl Browser {
                     .rows()
                     .map(|(key, row)| ReorderRow {
                         key: key.into(),
+                        track_id: row.id.as_str().into(),
                         title: row.title.as_str().into(),
-                        subtitle: row.subtitle.as_str().into(),
+                        subtitle: artist_subtitle(&catalog_credits(&row.music, &row.subtitle))
+                            .into(),
                         reorderable: true,
                         section: Default::default(),
                     })
@@ -1791,7 +1779,6 @@ impl Browser {
                     .iter()
                     .skip(append_from.unwrap_or(0))
                     .map(|r| {
-                        let (album_id, album_name) = track_album(r);
                         let status = if matches!(route, Route::Playlists | Route::Offline) {
                             pin.row(r)
                         } else {
@@ -1799,7 +1786,6 @@ impl Browser {
                         };
                         let (subtitle, playlist_list_offline) = pin_row_copy(&route, r, status);
                         BrowseRow {
-                            section: Default::default(),
                             actions: strings(row_actions(
                                 &p,
                                 r,
@@ -1807,14 +1793,9 @@ impl Browser {
                                 personal_actions,
                                 status.is_some(),
                             )),
-                            kind: r.kind.as_str().into(),
-                            track_id: if r.kind == "track" { r.id.as_str() } else { "" }.into(),
                             occurrence_key: playlist_occurrence_key(r, &route).as_ref().into(),
-                            title: r.title.as_str().into(),
-                            subtitle,
                             playlist_list_offline,
                             playlist_pinned: status.is_some(),
-                            detail: r.detail.as_str().into(),
                             can_open: if matches!(route, Route::Picker(_)) {
                                 !offline && personal_actions
                             } else {
@@ -1822,15 +1803,7 @@ impl Browser {
                             },
                             playable: r.playable && can_play_rows,
                             track_unavailable: search_track_unavailable(&route, r),
-                            credits: artist_credits(
-                                &r.music,
-                                r.item
-                                    .as_ref()
-                                    .filter(|item| item.kind == "track")
-                                    .map_or("", |item| item.artists.as_str()),
-                            ),
-                            album_id: album_id.into(),
-                            album_name: album_name.into(),
+                            ..browse_row(r, subtitle)
                         }
                     })
                     .collect::<Vec<_>>();
@@ -1851,7 +1824,7 @@ impl Browser {
                     });
                     ui.set_browse_model_key(token.to_string().into());
                     ui.set_browse_local_audio(p.local_audio);
-                    ui.set_page_credits(artist_credits(&p.music, ""));
+                    ui.set_page_credits(credit_model(catalog_credits(&p.music, "")));
                     ui.set_browse_rows(ModelRc::new(VecModel::from(rows)));
                     if let Some((y, before, after, control, occurrence)) = restore {
                         ui.set_playlist_source_restore(PlaylistSourceRestore {
@@ -4112,7 +4085,7 @@ mod tests {
                 let page = project_local_page(&route, page, &[], None, None);
                 let row = &page.rows[0];
                 assert_eq!(row.music.credits, [authored.clone()]);
-                assert_eq!(row.music.album_artist_action().map(|(id, _)| id), wanted);
+                assert_eq!(row.music.album_artist_target().map(|(id, _)| id), wanted);
                 assert_eq!(row.playable, recording == displayed.id);
                 assert_eq!(row.local_recording.is_some(), row.playable);
                 assert_eq!(row.item.as_ref(), Some(&displayed));
@@ -4948,6 +4921,38 @@ mod tests {
     }
 
     #[test]
+    fn ranked_rows_expose_only_recording_ids_for_the_playback_highlight() {
+        for (kind, expected) in [
+            (history_calendar::Kind::Tracks, "same"),
+            (history_calendar::Kind::Artists, ""),
+            (history_calendar::Kind::Albums, ""),
+        ] {
+            let view = ranked_view(&["same"], kind);
+            let mut showing = TopShowing::default();
+            showing.update(&view, Some((0, false, true)), None);
+            let row = &showing.page.rows[0];
+            assert_eq!(
+                browse_row(row, row.subtitle.as_str().into()).track_id,
+                expected
+            );
+        }
+        let missing = history_calendar::Rank {
+            id: "missing".into(),
+            name: "".into(),
+            plays: 1,
+            item: None,
+            metadata_missing: true,
+        };
+        let row = pages::calendar_rank(&missing, true);
+        assert!(!row.playable);
+        assert_eq!(browse_row(&row, Default::default()).track_id, "missing");
+        assert!(
+            row.id.is_empty(),
+            "missing metadata cannot enter playback order"
+        );
+    }
+
+    #[test]
     fn top_track_click_and_menu_use_showing_order_and_reject_a_refresh_race() {
         use serde_json::{json, to_value};
         let mut showing = TopShowing::default();
@@ -4986,9 +4991,28 @@ mod tests {
         showing.update(&albums, online, None);
         assert!(top_actions(&showing.page.rows[0]).is_empty());
         assert_eq!(
-            top_route(&albums, "open", "", "record"),
+            top_route(&showing.page.rows[0], "open", ""),
             Some(Route::Album("record".into()))
         );
+    }
+
+    #[test]
+    fn ranked_owner_credit_opens_the_displayed_artist_id() {
+        let row = pages::Row {
+            music: pages::MusicMetadata {
+                album_artist: Some(pages::Credit {
+                    name: "Astra Blue".into(),
+                    target: Some(Route::Artist("owner".into())),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            top_route(&row, "artist", "owner"),
+            Some(Route::Artist("owner".into()))
+        );
+        assert_eq!(top_route(&row, "artist", "another"), None);
     }
 
     #[test]
@@ -5841,20 +5865,16 @@ fn showing_action(
     })
 }
 
-fn top_route(view: &history_calendar::View, op: &str, value: &str, id: &str) -> Option<Route> {
-    if !matches!(op, "open" | "artist" | "album") {
-        return None;
-    }
-    let rank = view.data.as_ref()?.items.iter().find(|row| row.id == id)?;
-    let row = pages::calendar_row(rank);
+fn top_route(row: &pages::Row, op: &str, value: &str) -> Option<Route> {
     if op == "open" {
-        return row_open_target(&Route::History, &row).cloned();
+        return row_open_target(&Route::History, row).cloned();
     }
     let target = pages::music_route(op, value)?;
     row.music
         .credits
         .iter()
         .chain(row.music.album.iter())
+        .chain(row.music.album_artist.iter())
         .find(|credit| credit.target.as_ref() == Some(&target))?;
     Some(target)
 }
@@ -5977,6 +5997,7 @@ impl TopShowing {
                     .then(|| records.and_then(|rows| rows.get(&row.id)))
                     .flatten();
                 if let Some(record) = record {
+                    crate::local_catalog::attach_downloaded_album_artist(&mut row, &record.item);
                     row.local_recording = Some(record.recording);
                     row.item = Some(record.item.clone());
                     row.playable = true;
@@ -6213,22 +6234,12 @@ fn publish_top(
                 .rows
                 .iter()
                 .zip(&ids)
-                .map(|(row, id)| {
-                    let (album_id, album_name) = track_album(row);
-                    BrowseRow {
-                        occurrence_key: id.as_str().into(),
-                        playable: row.playable,
-                        actions: strings(top_actions(row)),
-                        can_open: row_open_target(&Route::History, row).is_some(),
-                        kind: row.kind.as_str().into(),
-                        title: row.title.as_str().into(),
-                        subtitle: row.subtitle.as_str().into(),
-                        detail: row.detail.as_str().into(),
-                        credits: artist_credits(&row.music, ""),
-                        album_id: album_id.into(),
-                        album_name: album_name.into(),
-                        ..BrowseRow::default()
-                    }
+                .map(|(row, id)| BrowseRow {
+                    occurrence_key: id.as_str().into(),
+                    playable: row.playable,
+                    actions: strings(top_actions(row)),
+                    can_open: row_open_target(&Route::History, row).is_some(),
+                    ..browse_row(row, row.subtitle.as_str().into())
                 })
                 .collect::<Vec<_>>();
             let shown = ui.get_history_top_rows();
@@ -6365,7 +6376,7 @@ pub fn start(
                                 } else if let Some(index) = top_showing.index(&scope, &row) {
                                     if matches!(op.as_str(), "play" | "queue") {
                                         top_play(&mut b, &mut top_local, a, &top_showing, index, op == "queue");
-                                    } else if let Some(target) = top_route(view, &op, &value, &row) {
+                                    } else if let Some(target) = top_route(&top_showing.page.rows[index], &op, &value) {
                                         b.visit(Navigation::Follow(target));
                                     }
                                 }

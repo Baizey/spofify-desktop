@@ -82,7 +82,6 @@ fn credits() -> ModelRc<ArtistCredit> {
     model(vec![ArtistCredit {
         id: "vera".into(),
         name: "Vera North".into(),
-        album_artist: false,
     }])
 }
 
@@ -289,12 +288,10 @@ fn long_queue() -> ModelRc<QueueRow> {
         ArtistCredit {
             id: "vera".into(),
             name: "Vera North".into(),
-            album_artist: false,
         },
         ArtistCredit {
             id: "marin".into(),
             name: "Marin James and the Harbourside Ensemble".into(),
-            album_artist: false,
         },
     ]);
     upcoming.album_name = "Glass Coast: Expanded Anniversary Edition".into();

@@ -131,6 +131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (0..124)
             .map(|i| ReorderRow {
                 key: format!("entry-{i:03}").into(),
+                track_id: ui.get_browse_rows().row_data(i).unwrap().track_id,
                 title: song(i),
                 subtitle: "Fixture artist".into(),
                 reorderable: true,
@@ -159,6 +160,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (0..13)
             .map(|i| ReorderRow {
                 key: format!("queue-{i:03}").into(),
+                track_id: ui.get_queue_rows().row_data(i).unwrap().track_id,
                 title: queue_song(i),
                 subtitle: "Fixture artist".into(),
                 reorderable: i > 0,

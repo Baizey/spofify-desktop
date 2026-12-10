@@ -1,8 +1,10 @@
 import { ListView, ScrollView } from "std-widgets.slint";
+import { TrackPlayback } from "catalog.slint";
 import { Eyebrow, Theme } from "theme.slint";
 
 export struct ReorderRow {
     key: string,
+    track-id: string,
     title: string,
     subtitle: string,
     reorderable: bool,
@@ -43,7 +45,7 @@ component ReorderCard inherits Rectangle {
         x: root.queue-style ? 4px : 11px; y: root.entry.subtitle == "" ? 0px : parent.height / 2 - self.height;
         width: max(0px, parent.width - self.x - (root.entry.reorderable && (!root.lifted || root.queue-style) ? 31px : 9px));
         height: root.entry.subtitle == "" ? parent.height : 20px * Theme.density;
-        text: root.entry.title; color: Theme.text;
+        text: root.entry.title; color: TrackPlayback.matches(root.entry.track-id) ? Theme.primary : Theme.text;
         font-size: 14px * Theme.density; font-weight: 650;
         vertical-alignment: center; overflow: elide;
         accessible-role: none;
@@ -546,7 +548,8 @@ export component ReorderList inherits Rectangle {
                         accessible-label: (self.entry.section == "" ? "" : self.entry.section + ": ") + self.entry.title
                             + (self.entry.subtitle == "" ? "" : ", " + self.entry.subtitle);
                         accessible-description: !root.lifted || self.index != (root.queue-style && root.grab == Grab.keyboard
-                            ? root.slot : root.source) ? ""
+                            ? root.slot : root.source) ? TrackPlayback.description(self.entry.track-id,
+                                !root.queue-style || self.entry.section == "NOW PLAYING")
                             : root.preceding-index() < 0 ? "Lifted, at start"
                             : "Lifted, after " + root.rows[root.preceding-index()].title;
                         accessible-action-default => { root.activate-row(self.index); }

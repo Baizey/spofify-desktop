@@ -1354,14 +1354,14 @@ mod tests {
         let music = known.track_music(&item);
         assert_eq!(music.credits[0].target, None);
         assert_eq!(
-            music.album_artist_action(),
+            music.album_artist_target(),
             Some(("actual-owner", "Fixture Duo"))
         );
-        assert_eq!(known.track_music(&other).album_artist_action(), None);
+        assert_eq!(known.track_music(&other).album_artist_target(), None);
 
         let label_only = accepted(&search, "Search", vec![live_track(None)]);
         let known = Known::new(&verified_tracks, &[(&search, &label_only)], None);
-        assert_eq!(known.track_music(&item).album_artist_action(), None);
+        assert_eq!(known.track_music(&item).album_artist_target(), None);
 
         let another_search = Route::Search("release".into());
         let conflicting = accepted(
@@ -1374,12 +1374,12 @@ mod tests {
             &[(&search, &live), (&another_search, &conflicting)],
             None,
         );
-        assert_eq!(known.track_music(&item).album_artist_action(), None);
+        assert_eq!(known.track_music(&item).album_artist_target(), None);
 
         item.album_id = "other-album".into();
         let different_album = verified([item.clone()]);
         let known = Known::new(&different_album, &authoritative, None);
-        assert_eq!(known.track_music(&item).album_artist_action(), None);
+        assert_eq!(known.track_music(&item).album_artist_target(), None);
 
         item.album_id = "exact-album".into();
         item.album_artist = Some(crate::api::catalog::ArtistCredit {
@@ -1389,7 +1389,7 @@ mod tests {
         let same_album = verified([item.clone()]);
         let known = Known::new(&same_album, &authoritative, None);
         assert_eq!(
-            known.track_music(&item).album_artist_action(),
+            known.track_music(&item).album_artist_target(),
             Some(("actual-owner", "Fixture Duo"))
         );
     }
@@ -1406,7 +1406,7 @@ mod tests {
         let verified_tracks = verified([item.clone()]);
         let known = Known::new(&verified_tracks, &[], None);
         assert_eq!(
-            known.track_music(&item).album_artist_action(),
+            known.track_music(&item).album_artist_target(),
             Some(("owner-a", "Owner A"))
         );
 

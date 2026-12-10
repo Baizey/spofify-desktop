@@ -7,6 +7,7 @@ mod audio_input;
 mod auth;
 mod build_version;
 mod collections;
+mod credits;
 mod desk;
 mod engine;
 mod history_calendar;
