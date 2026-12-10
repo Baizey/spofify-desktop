@@ -189,6 +189,11 @@ enum Reply {
         request: native::MediaRequest,
         source: Option<crate::audio_input::AudioInput>,
     },
+    PlayStartMedia {
+        epoch: u64,
+        token: u64,
+        source: Option<crate::audio_input::AudioInput>,
+    },
     OfflineMedia {
         epoch: u64,
         operation: u64,
@@ -1011,6 +1016,17 @@ impl Engine {
         }
     }
     fn scoped(&mut self, command: Command) {
+        // Park an exact provisional Pause before draining a queued Play echo.
+        // It cannot send or apply a transport command until that echo supplies
+        // the canonical visit; a different visit or demotion discards it.
+        if matches!(&command, Command::GuardedToggle(token) | Command::Guarded(token, Action::Pause)
+            if !token.is_empty() && self.room_token().as_deref() == Some(token))
+            && self.wants_pause()
+            && self.defer_online_trial_pause()
+        {
+            self.drain_online_events(None);
+            return;
+        }
         // A guarded local transport event was issued against the displayed
         // offline visit. Serialize it ahead of an opening snapshot queued
         // concurrently; any resulting cursor is eligible for claim repair,
@@ -1780,6 +1796,11 @@ impl Engine {
                 request,
                 source,
             } if self.epoch == epoch => self.complete_online(request, source),
+            Reply::PlayStartMedia {
+                epoch,
+                token,
+                source,
+            } if self.epoch == epoch => self.complete_play_start(token, source),
             _ => {}
         }
     }

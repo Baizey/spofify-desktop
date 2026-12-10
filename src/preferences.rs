@@ -1,16 +1,18 @@
-//! Density, crossfade and output volume are device-local preferences.
+//! Appearance, crossfade and output volume are device-local preferences.
 
-use crate::{AppWindow, audio::MasterGain};
+use crate::{AppWindow, PlaybackSeekStyle, audio::MasterGain};
 use serde::{
     Deserialize, Serialize,
     de::{DeserializeOwned, IgnoredAny},
 };
 use slint::ComponentHandle;
 use std::{
+    cell::Cell,
     env,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -24,34 +26,57 @@ const MAX_BYTES: usize = 4096;
 const MIN_SCALE: u8 = 85;
 const MAX_SCALE: u8 = 125;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-struct Density {
-    version: u8,
-    scale_percent: u8,
+#[derive(Deserialize, Serialize)]
+#[serde(remote = "PlaybackSeekStyle", rename_all = "kebab-case")]
+enum StoredSeekbarStyle {
+    Plain,
+    CapsuleBars,
+    Ribbon,
+    ThreadedRibbon,
+    Intensity,
+    SparsePeaks,
 }
 
-impl Default for Density {
+fn default_seekbar_style() -> PlaybackSeekStyle {
+    PlaybackSeekStyle::CapsuleBars
+}
+
+fn is_default_seekbar_style(style: &PlaybackSeekStyle) -> bool {
+    *style == default_seekbar_style()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+struct Appearance {
+    version: u8,
+    scale_percent: u8,
+    #[serde(
+        with = "StoredSeekbarStyle",
+        skip_serializing_if = "is_default_seekbar_style"
+    )]
+    seekbar_style: PlaybackSeekStyle,
+}
+
+impl Default for Appearance {
     fn default() -> Self {
         Self {
             version: VERSION,
             scale_percent: 100,
+            seekbar_style: default_seekbar_style(),
         }
     }
 }
 
-impl Density {
-    fn from_ui(scale: f32) -> Option<Self> {
-        if !(f32::from(MIN_SCALE) / 100.0..=f32::from(MAX_SCALE) / 100.0).contains(&scale) {
-            return None;
+impl Appearance {
+    fn with_scale(mut self, scale: f32) -> Self {
+        if (f32::from(MIN_SCALE) / 100.0..=f32::from(MAX_SCALE) / 100.0).contains(&scale) {
+            self.scale_percent = (scale * 100.0).round() as u8;
         }
-        Some(Self {
-            version: VERSION,
-            scale_percent: (scale * 100.0).round() as u8,
-        })
+        self
     }
 
     fn apply(self, ui: &AppWindow) {
         ui.set_density_scale(f32::from(self.scale_percent) / 100.0);
+        ui.set_seekbar_style(self.seekbar_style);
     }
 }
 
@@ -134,24 +159,28 @@ pub(crate) fn save_manual_mode_at(path: &Path, manual_offline: bool) -> io::Resu
     Ok(())
 }
 
-fn parse_density(bytes: &[u8]) -> Option<Density> {
+fn parse_appearance(bytes: &[u8]) -> Option<Appearance> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct StoredDensity {
+    struct StoredAppearance {
         version: u8,
         scale_percent: u8,
+        #[serde(default = "default_seekbar_style", with = "StoredSeekbarStyle")]
+        seekbar_style: PlaybackSeekStyle,
         // Read v1 appearance files without applying or writing their obsolete theme.
         #[serde(default, rename = "theme")]
         _legacy_theme: Option<IgnoredAny>,
     }
-    let StoredDensity {
+    let StoredAppearance {
         version,
         scale_percent,
+        seekbar_style,
         ..
     } = parse_config(bytes)?;
-    (version == VERSION && (MIN_SCALE..=MAX_SCALE).contains(&scale_percent)).then_some(Density {
+    (version == VERSION && (MIN_SCALE..=MAX_SCALE).contains(&scale_percent)).then_some(Appearance {
         version,
         scale_percent,
+        seekbar_style,
     })
 }
 
@@ -397,24 +426,36 @@ pub(crate) fn install_local_volume(ui: &AppWindow) -> (MasterGain, VolumeWriter)
     (gain, writer)
 }
 
-/// Read density before showing the window; update the file only on a user change.
-pub(crate) fn install_density(ui: &AppWindow) {
+/// Read appearance before showing the window; update the file only on a user change.
+pub(crate) fn install_appearance(ui: &AppWindow) {
     let path = config_path("appearance.json");
-    path.as_deref()
-        .and_then(|p| load(p, parse_density))
-        .unwrap_or_default()
-        .apply(ui);
+    let initial = path
+        .as_deref()
+        .and_then(|p| load(p, parse_appearance))
+        .unwrap_or_default();
+    initial.apply(ui);
+    let current = Rc::new(Cell::new(initial));
     let weak = ui.as_weak();
-    ui.on_density_changed(move |scale| {
-        if let (Some(ui), Some(next)) = (weak.upgrade(), Density::from_ui(scale)) {
-            if ui.get_density_scale() == f32::from(next.scale_percent) / 100.0 {
-                return;
-            }
-            next.apply(&ui);
-            if let Some(path) = path.as_deref() {
-                let _ = save(path, &next);
+    let apply = move |change: &dyn Fn(Appearance) -> Appearance| {
+        if let Some(ui) = weak.upgrade() {
+            let previous = current.get();
+            let next = change(previous);
+            if next != previous {
+                current.set(next);
+                next.apply(&ui);
+                if let Some(path) = path.as_deref() {
+                    let _ = save(path, &next);
+                }
             }
         }
+    };
+    let set_density = apply.clone();
+    ui.on_density_changed(move |scale| set_density(&|appearance| appearance.with_scale(scale)));
+    ui.on_seekbar_style_changed(move |seekbar_style| {
+        apply(&|appearance| Appearance {
+            seekbar_style,
+            ..appearance
+        })
     });
 }
 
@@ -425,12 +466,12 @@ mod tests {
     #[test]
     fn density_is_bounded_and_versioned() {
         for pct in [85, 100, 125] {
-            let density = Density {
-                version: VERSION,
+            let appearance = Appearance {
                 scale_percent: pct,
+                ..Appearance::default()
             };
-            let json = serde_json::to_vec(&density).unwrap();
-            assert_eq!(parse_density(&json), Some(density));
+            let json = serde_json::to_vec(&appearance).unwrap();
+            assert_eq!(parse_appearance(&json), Some(appearance));
         }
         for invalid in [
             br#"{"version":2,"theme":"dark","scale_percent":100}"#.as_slice(),
@@ -438,18 +479,21 @@ mod tests {
             br#"{"version":1,"scale_percent":126}"#,
             br#"{"version":1,"scale_percent":"100"}"#,
         ] {
-            assert!(parse_density(invalid).is_none());
+            assert!(parse_appearance(invalid).is_none());
         }
-        assert!(parse_density(&[b' '; MAX_BYTES + 1]).is_none());
+        assert!(parse_appearance(&[b' '; MAX_BYTES + 1]).is_none());
     }
 
     #[test]
     fn legacy_theme_is_ignored_without_losing_density_or_writing_theme() {
         for theme in ["dark", "light", "unsupported"] {
             let bytes = format!(r#"{{"version":1,"theme":"{theme}","scale_percent":115}}"#);
-            assert_eq!(parse_density(bytes.as_bytes()), Density::from_ui(1.15));
+            assert_eq!(
+                parse_appearance(bytes.as_bytes()),
+                Some(Appearance::default().with_scale(1.15))
+            );
         }
-        let stored = serde_json::to_value(Density::from_ui(1.15).unwrap()).unwrap();
+        let stored = serde_json::to_value(Appearance::default().with_scale(1.15)).unwrap();
         assert_eq!(stored, serde_json::json!({"version":1,"scale_percent":115}));
     }
 
@@ -471,13 +515,41 @@ mod tests {
     }
 
     #[test]
+    fn seekbar_style_round_trips_without_changing_density() {
+        let config = TestConfig::new();
+        let path = config.0.join("appearance.json");
+        for (seekbar_style, token) in [
+            (PlaybackSeekStyle::Plain, Some("plain")),
+            (PlaybackSeekStyle::CapsuleBars, None),
+            (PlaybackSeekStyle::Ribbon, Some("ribbon")),
+            (PlaybackSeekStyle::ThreadedRibbon, Some("threaded-ribbon")),
+            (PlaybackSeekStyle::Intensity, Some("intensity")),
+            (PlaybackSeekStyle::SparsePeaks, Some("sparse-peaks")),
+        ] {
+            let appearance = Appearance {
+                seekbar_style,
+                ..Appearance::default().with_scale(0.85)
+            };
+            save(&path, &appearance).unwrap();
+            let loaded = load(&path, parse_appearance).unwrap();
+            assert_eq!(loaded, appearance);
+            let stored = serde_json::to_value(loaded.with_scale(1.2)).unwrap();
+            assert_eq!(stored["scale_percent"], 120);
+            assert_eq!(stored["seekbar_style"].as_str(), token);
+        }
+    }
+
+    #[test]
     fn existing_appearance_without_playback_config_keeps_crossfade_off() {
         let config = TestConfig::new();
         let appearance = config.0.join("appearance.json");
         let playback = config.0.join("playback.json");
         let old_json = br#"{"version":1,"theme":"light","scale_percent":115}"#;
         fs::write(&appearance, old_json).unwrap();
-        assert_eq!(load(&appearance, parse_density), Density::from_ui(1.15));
+        assert_eq!(
+            load(&appearance, parse_appearance),
+            Some(Appearance::default().with_scale(1.15))
+        );
         assert!(!load_crossfade(Some(&playback)));
         assert!(!load_crossfade(None));
         assert_eq!(fs::read(&appearance).unwrap(), old_json.as_slice());
@@ -497,19 +569,22 @@ mod tests {
         let config = TestConfig::new();
         let appearance = config.0.join("appearance.json");
         let playback = config.0.join("playback.json");
-        let custom = Density::from_ui(1.15).unwrap();
+        let custom = Appearance::default().with_scale(1.15);
         save(&appearance, &custom).unwrap();
         let live = AtomicBool::new(load_crossfade(Some(&playback)));
         save_crossfade(Some(&playback), &live, true).unwrap();
         assert!(live.load(Ordering::Relaxed));
         assert!(load_crossfade(Some(&playback)));
-        assert_eq!(load(&appearance, parse_density), Some(custom));
-        save(&appearance, &Density::default()).unwrap();
+        assert_eq!(load(&appearance, parse_appearance), Some(custom));
+        save(&appearance, &Appearance::default()).unwrap();
         assert!(load_crossfade(Some(&playback)));
         save_crossfade(Some(&playback), &live, false).unwrap();
         assert!(!live.load(Ordering::Relaxed));
         assert!(!load(&playback, parse_playback).unwrap().crossfade);
-        assert_eq!(load(&appearance, parse_density), Some(Density::default()));
+        assert_eq!(
+            load(&appearance, parse_appearance),
+            Some(Appearance::default())
+        );
     }
 
     #[test]

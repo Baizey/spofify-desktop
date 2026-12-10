@@ -60,6 +60,7 @@ struct Desktop {
     replies: mpsc::Receiver<Reply>,
     ticks: time::Interval,
     pcm: MixerSource,
+    memory_fixture: bool,
 }
 
 impl Desktop {
@@ -69,7 +70,7 @@ impl Desktop {
             _ = self.ticks.tick() => e.tick(),
             event = socket_signal(e.socket.as_mut()) => e.tick_with_event(event),
             Some(reply) = self.replies.recv() => match reply {
-                Reply::Media { epoch, request, source } => {
+                Reply::Media { epoch, request, source } if self.memory_fixture => {
                     let source = source.expect("Go fixture media load failed");
                     let source = in_memory_wav(source).await;
                     e.reply(Reply::Media { epoch, request, source: Some(source) });
@@ -126,6 +127,172 @@ impl Desktop {
 }
 
 #[tokio::test]
+#[ignore = "requires the disposable Go offline-fixture --fast-play-start"]
+async fn desktop_plays_manual_playlist_audio_before_go_commits_the_queue() {
+    use crate::player::{Action, Context, Selection, TrackRef};
+    use serde::Deserialize;
+    use std::{fs, path::PathBuf};
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Fixture {
+        origin: String,
+        username: String,
+        password: String,
+        state_root: PathBuf,
+        fast_play_start: Pick,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Pick {
+        playlist_id: String,
+        entry_id: String,
+        track_id: String,
+        release_file: PathBuf,
+    }
+    async fn desktop(fixture: &Fixture, device: &str) -> Desktop {
+        let api = Arc::new(connection(&fixture.origin).expect("fixture API"));
+        let session = api
+            .login(&fixture.username, &fixture.password)
+            .await
+            .expect("fixture login");
+        let mut engine = tests::engine();
+        let (results, replies) = mpsc::channel(16);
+        engine.results = results;
+        engine.device_id = device.into();
+        let (mixer, pcm) = mixer(1, RATE);
+        let mut audio = Audio::new_account_scoped(
+            session.clone(),
+            engine.shared_epoch.clone(),
+            engine.epoch,
+            engine.master_gain.clone(),
+        );
+        audio.use_test_streaming_output(mixer, 1, RATE);
+        engine.audio = Some(audio);
+        engine.account = Some(Account { api, session });
+        engine.connect();
+        let mut ticks = time::interval(TICK);
+        ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        Desktop {
+            engine,
+            replies,
+            ticks,
+            pcm,
+            memory_fixture: false,
+        }
+    }
+
+    let fixture: Fixture =
+        serde_json::from_slice(&fs::read(fixture_env("SPOFIFY_FAST_START_FIXTURE")).unwrap())
+            .unwrap();
+    assert!(matches!(
+        fixture
+            .origin
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|v| v.parse::<u16>().ok()),
+        Some(1..=65535)
+    ));
+    let pick = &fixture.fast_play_start;
+    assert_eq!(
+        pick.release_file,
+        fixture.state_root.join("release-fast-play-resolution")
+    );
+    assert!(!pick.release_file.exists());
+    let mut owner = desktop(&fixture, "fast-rust-owner").await;
+    owner
+        .until(15, "first Desktop owns output", |d| {
+            d.engine
+                .online_generation()
+                .and_then(|_| d.engine.online.is_owner("fast-rust-owner").then_some(()))
+        })
+        .await;
+    let mut remote = desktop(&fixture, "fast-rust-controller").await;
+    remote
+        .until(15, "second Desktop joined as controller", |d| {
+            d.engine
+                .online_generation()
+                .and_then(|_| d.engine.online.is_owner("fast-rust-owner").then_some(()))
+        })
+        .await;
+    remote.assert_silent();
+    remote.engine.online_action(Action::Play {
+        selection: Selection::Track {
+            track: TrackRef {
+                id: pick.track_id.clone(),
+                entry_id: Some(pick.entry_id.clone()),
+                ..Default::default()
+            },
+            context: Some(Context {
+                kind: "playlist".into(),
+                id: pick.playlist_id.clone(),
+                name: "Fixture".into(),
+                revision: None,
+                fence: None,
+            }),
+            ordered_track_ids: None,
+        },
+        shuffle: false,
+    });
+    let first = owner
+        .until(
+            4,
+            "audible provisional PCM from the gated Go playlist",
+            |d| {
+                assert!(
+                    d.engine
+                        .online
+                        .projection
+                        .confirmed()
+                        .unwrap()
+                        .queue
+                        .is_empty()
+                );
+                d.engine.online.native.trial_id()?;
+                let run = d.engine.audio.as_ref()?.run_identity()?;
+                d.pcm
+                    .by_ref()
+                    .take(PCM_BLOCK)
+                    .any(|s| s.abs() > 0.001)
+                    .then_some(run)
+            },
+        )
+        .await;
+
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&pick.release_file)
+        .unwrap();
+    owner
+        .until(
+            8,
+            "the exact occurrence and full queue commit without restarting PCM",
+            |d| {
+                let state = d.engine.online.projection.confirmed()?;
+                let current = state.current()?;
+                assert_eq!(current.entry_id.as_ref(), Some(&pick.entry_id));
+                assert_eq!(current.id, pick.track_id);
+                assert!(state.queue.len() > 2);
+                assert_eq!(d.engine.audio.as_ref()?.run_identity(), Some(first));
+                assert!(d.engine.online.native.trial_id().is_none());
+                Some(())
+            },
+        )
+        .await;
+    remote
+        .until(8, "the controller receives the full queue", |d| {
+            d.engine
+                .online
+                .projection
+                .confirmed()?
+                .current()
+                .map(|_| ())
+        })
+        .await;
+    remote.assert_silent();
+}
+
+#[tokio::test]
 #[ignore = "requires the disposable Go fixture and paired Android runner via pair.py"]
 async fn desktop_cross_native_play_and_handoff() {
     let origin = fixture_env("SPOFIFY_V3_FIXTURE_URL");
@@ -175,6 +342,7 @@ async fn desktop_cross_native_play_and_handoff() {
         replies,
         ticks,
         pcm,
+        memory_fixture: true,
     };
 
     let (binding, room, initial_owner) = desktop
@@ -508,6 +676,7 @@ mod seek {
             replies,
             ticks,
             pcm,
+            memory_fixture: true,
         };
         let binding = owner
             .until(15, "Seek owner snapshot", |d| {

@@ -179,10 +179,10 @@ fn authored_timed(image: &RgbaImage, reader: Rect) -> Vec<Rect> {
 
 fn dock_timeline(ui: &AppWindow, base: &Path) {
     ui.set_elapsed(60.0);
-    let samples = ui.get_waveform();
-    ui.set_waveform(Default::default());
+    let waveform = ui.get_dock_waveform();
+    ui.set_dock_waveform(Default::default());
     let fallback = frame(ui);
-    ui.set_waveform(samples.clone());
+    ui.set_dock_waveform(waveform.clone());
     let resting = frame(ui);
     let in_timeline =
         |x, y| (TIMELINE[0]..TIMELINE[2]).contains(&x) && (TIMELINE[1]..TIMELINE[3]).contains(&y);
@@ -212,9 +212,9 @@ fn dock_timeline(ui: &AppWindow, base: &Path) {
             (ui.get_elapsed() - 61.0).abs() < 0.01,
             "focused dock Right did not seek"
         );
-        ui.set_waveform(Default::default());
+        ui.set_dock_waveform(Default::default());
         press(ui, Key::RightArrow);
-        ui.set_waveform(samples);
+        ui.set_dock_waveform(waveform);
         press(ui, Key::RightArrow);
         assert!(
             (ui.get_elapsed() - 63.0).abs() < 0.01,

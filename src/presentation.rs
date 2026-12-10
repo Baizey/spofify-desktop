@@ -1,9 +1,8 @@
-//! On-demand Now Playing media. Keep the `install` guard alive through `ui.run()`.
-//! The UI owns the active track ID and visibility; Access owns the account and
-//! offline fence. The worker never infers a track ID from presentation text.
+//! Media for the current dock track and on-demand lyrics. Keep the `install`
+//! guard alive through `ui.run()`. Access owns the account and offline fence.
 
 use crate::{
-    AppWindow, LyricPosition, TimedLyricLine, TrackLoudness,
+    AppWindow, DockWaveform, LyricPosition, TimedLyricLine, TrackLoudness,
     api::{Api, ApiError, Session},
     desk::Access,
     media,
@@ -13,7 +12,7 @@ use std::{
     future::Future,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     thread,
     time::Duration,
@@ -199,7 +198,6 @@ pub(crate) struct Presentation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Demand {
     track: String,
-    visible: bool,
     display_revision: u64,
     loudness_binding: String,
 }
@@ -207,6 +205,7 @@ struct Demand {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LyricDemand {
     view: Demand,
+    visible: bool,
     occurrence: String,
     open_generation: i32,
     available: bool,
@@ -218,6 +217,7 @@ impl LyricDemand {
             && (!ui.get_lyrics_text().is_empty() || ui.get_lyrics_lines().row_count() != 0);
         Self {
             view,
+            visible: ui.get_page_kind() == "now",
             occurrence: ui.get_media_track_token().to_string(),
             open_generation: ui.get_lyrics_open_generation(),
             available,
@@ -225,7 +225,7 @@ impl LyricDemand {
     }
 
     fn needs_read(&self) -> bool {
-        self.view.visible && !self.view.track.is_empty() && !self.available
+        self.visible && !self.view.track.is_empty() && !self.available
     }
 
     fn matches(&self, ui: &AppWindow) -> bool {
@@ -239,7 +239,6 @@ impl LyricDemand {
 fn demand(ui: &AppWindow, display_revision: u64) -> Demand {
     Demand {
         track: ui.get_now_track_id().to_string(),
-        visible: ui.get_page_kind() == "now",
         display_revision,
         loudness_binding: ui.get_loudness_source_token().to_string(),
     }
@@ -263,7 +262,7 @@ pub(crate) fn clear(ui: &AppWindow) {
     ui.set_lyrics_lines(Default::default());
     ui.set_lyrics_attribution(Default::default());
     ui.set_lyrics_status(Default::default());
-    ui.set_waveform(Default::default());
+    ui.set_dock_waveform(Default::default());
     ui.set_track_loudness(Default::default());
     ui.set_media_status(Default::default());
 }
@@ -413,65 +412,53 @@ fn bind_display(
     revision
 }
 
-struct Projection {
-    art: Option<media::Artwork>,
-    waveform: Option<(media::Envelope, Option<f64>)>,
-    status: &'static str,
-    settled: bool,
-}
-
-async fn load_media(account: &Account, id: &str, expanded: bool) -> Projection {
-    if !expanded {
-        let art = read_with_backoff(
-            async || media::artwork(&account.api, &account.session, id).await,
-            retry_artwork_or_waveform,
-        )
-        .await;
-        return Projection {
-            settled: art.is_ok(),
-            art: art.ok().flatten(),
-            waveform: None,
-            status: "",
-        };
-    }
+async fn load_media(media: &MediaDelivery) -> &'static str {
+    let account = &media.delivery.account;
+    let id = media.request.track.as_str();
+    // Publish either result as soon as it arrives; a delayed artwork request
+    // must not stall the dock waveform, and a delayed waveform must not hide art.
     let (art, waveform) = tokio::join!(
-        read_with_backoff(
-            async || media::artwork(&account.api, &account.session, id).await,
-            retry_artwork_or_waveform,
-        ),
-        read_with_backoff(
-            async || media::waveform(&account.api, &account.session, id).await,
-            retry_artwork_or_waveform,
-        ),
-    );
-    let settled = art.is_ok()
-        && waveform.as_ref().is_ok_and(|v| {
-            !matches!(
-                v.state,
-                media::WaveformState::Queued
-                    | media::WaveformState::Running
-                    | media::WaveformState::Stale
-                    | media::WaveformState::Error
-                    | media::WaveformState::Timeout
-                    | media::WaveformState::Cancelled
+        async {
+            read_with_backoff(
+                async || media::artwork(&account.api, &account.session, id).await,
+                retry_artwork_or_waveform,
             )
-        });
-    let art = art.ok().flatten();
-    let waveform = waveform.ok().and_then(|v| {
-        v.envelope
-            .map(|envelope| (envelope, v.integrated_loudness_lufs))
-    });
-    let usable = art.is_some() as usize + waveform.is_some() as usize;
-    Projection {
-        art,
-        waveform,
-        status: match usable {
-            2 => "",
-            0 if settled => "No cover art or waveform is available.",
-            0 => "Now Playing media is unavailable.",
-            _ => "Some Now Playing media is unavailable.",
+            .await
+            .map(|art| {
+                let available = art.is_some();
+                if let Some(art) = art {
+                    media.artwork(art);
+                }
+                available
+            })
         },
-        settled,
+        async {
+            read_with_backoff(
+                async || media::waveform(&account.api, &account.session, id).await,
+                retry_artwork_or_waveform,
+            )
+            .await
+            .map(|waveform| {
+                let available = waveform.envelope.is_some();
+                let settled = !matches!(
+                    waveform.state,
+                    media::WaveformState::Queued
+                        | media::WaveformState::Running
+                        | media::WaveformState::Stale
+                        | media::WaveformState::Error
+                        | media::WaveformState::Timeout
+                        | media::WaveformState::Cancelled
+                );
+                media.waveform(waveform);
+                (available, settled)
+            })
+        },
+    );
+    match (art, waveform) {
+        (Ok(true), Ok((true, _))) => "",
+        (Ok(false), Ok((false, true))) => "No cover art or waveform is available.",
+        (Ok(true), _) | (_, Ok((true, _))) => "Some Now Playing media is unavailable.",
+        _ => "Now Playing media is unavailable.",
     }
 }
 
@@ -665,52 +652,37 @@ async fn run_media(
     mut wanted: watch::Receiver<Demand>,
     shown: DisplayBinding,
 ) {
-    // Keep the last complete artwork/waveform response for the current display.
-    // Lyrics have their own demand and can publish or retry independently.
-    let mut satisfied: Option<(Account, Demand, &'static str, Arc<AtomicBool>)> = None;
+    // A changed track/occurrence or access scope wakes this worker; page
+    // navigation is only a lyric demand and cannot cancel or repeat a dock read.
     loop {
         access.mark_unchanged();
         let account = Account::current(&access);
         let request = wanted.borrow_and_update().clone();
-        if !satisfied.as_ref().is_some_and(|(a, loaded, _, delivered)| {
-            account.as_ref().is_some_and(|b| a.same_network(b))
-                && loaded.track == request.track
-                && loaded.display_revision == request.display_revision
-                && loaded.loudness_binding == request.loudness_binding
-                && (loaded.visible || !request.visible)
-                && delivered.load(Ordering::Acquire)
-        }) {
-            satisfied = None;
-        }
         if let Some(account) = account
             .as_ref()
             .filter(|a| !request.track.is_empty() && demand_is_bound(&shown, &request, a))
         {
-            let delivery = Delivery {
-                ui: ui.clone(),
-                access: access.clone(),
-                account: account.clone(),
-                shown: shown.clone(),
+            let media = MediaDelivery {
+                delivery: Delivery {
+                    ui: ui.clone(),
+                    access: access.clone(),
+                    account: account.clone(),
+                    shown: shown.clone(),
+                },
+                request,
+                wanted: wanted.clone(),
             };
-            if account.offline {
-                delivery.media(request, wanted.clone(), None, "Offline", None);
-            } else if satisfied.is_none() {
-                // Bias invalidation before work, including an already queued access change.
-                let projected = tokio::select! {
+            let status = if account.offline {
+                "Offline"
+            } else {
+                tokio::select! {
                     biased;
                     change = scope_changed(&mut access, Some(account)) => { if !change { break } continue; }
                     change = wanted.changed() => { if change.is_err() { break } continue; }
-                    data = load_media(account, &request.track, request.visible) => data,
-                };
-                let status = projected.status;
-                let delivered = projected.settled.then(|| Arc::new(AtomicBool::new(false)));
-                if let Some(delivered) = &delivered {
-                    satisfied = Some((account.clone(), request.clone(), status, delivered.clone()));
+                    status = load_media(&media) => status,
                 }
-                delivery.media(request, wanted.clone(), Some(projected), status, delivered);
-            } else if let Some((_, _, status, _)) = &satisfied {
-                delivery.media(request, wanted.clone(), None, status, None);
-            }
+            };
+            media.apply(move |ui| ui.set_media_status(status.into()));
         }
         tokio::select! {
             change = scope_changed(&mut access, account.as_ref()) => { if !change { break } }
@@ -719,6 +691,7 @@ async fn run_media(
     }
 }
 
+#[derive(Clone)]
 struct Delivery {
     ui: slint::Weak<AppWindow>,
     access: AccessRx,
@@ -770,69 +743,69 @@ impl Delivery {
             },
         );
     }
+}
 
-    fn media(
-        self,
-        request: Demand,
-        wanted: watch::Receiver<Demand>,
-        projected: Option<Projection>,
-        status: &'static str,
-        delivered: Option<Arc<AtomicBool>>,
-    ) {
-        let visible = request.visible;
-        let binding = request.loudness_binding.clone();
-        let current_binding = binding.clone();
-        self.update(
-            request,
+struct MediaDelivery {
+    delivery: Delivery,
+    request: Demand,
+    wanted: watch::Receiver<Demand>,
+}
+
+impl MediaDelivery {
+    fn apply(&self, apply: impl FnOnce(AppWindow) + Send + 'static) {
+        let binding = self.request.loudness_binding.clone();
+        let wanted = self.wanted.clone();
+        self.delivery.clone().update(
+            self.request.clone(),
             move |ui| {
                 matches!(wanted.has_changed(), Ok(false))
-                    && (ui.get_page_kind() == "now") == visible
-                    && ui.get_loudness_source_token() == current_binding
+                    && ui.get_loudness_source_token() == binding
             },
-            move |ui, _| {
-                let mut complete = true;
-                if let Some(data) = projected {
-                    if let Some(art) = data.art {
-                        let buffer = SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-                            &art.rgba, art.width, art.height,
-                        );
-                        ui.set_cover_art(slint::Image::from_rgba8(buffer));
-                    }
-                    if visible {
-                        let loudness = data.waveform.as_ref().and_then(|(envelope, level)| {
-                            (!binding.is_empty()).then_some(())?;
-                            let duration = envelope.duration.as_secs_f32();
-                            let tolerance = 0.25_f32.max(duration / envelope.bins.len() as f32);
-                            Some(TrackLoudness {
-                                binding: binding.into(),
-                                text: format_loudness((*level)?).into(),
-                                min_seconds: duration - tolerance,
-                                max_seconds: duration + tolerance,
-                            })
-                        });
-                        ui.set_track_loudness(loudness.unwrap_or_default());
-                    }
-                    if let Some((envelope, _)) = data.waveform {
-                        let actual = Duration::try_from_secs_f32(ui.get_duration()).ok();
-                        if actual.is_some_and(|duration| envelope.matches_duration(duration)) {
-                            ui.set_waveform(ModelRc::new(VecModel::from(timeline_peaks(
-                                &envelope.bins,
-                            ))));
-                        } else {
-                            complete = false;
-                        }
-                    }
-                }
-                ui.set_media_status(if complete || !status.is_empty() {
-                    status.into()
-                } else {
-                    "Waveform unavailable for this playback duration.".into()
-                });
-                if let Some(delivered) = delivered {
-                    delivered.store(complete, Ordering::Release);
-                }
-            },
+            move |ui, _| apply(ui),
         );
+    }
+
+    fn artwork(&self, art: media::Artwork) {
+        self.apply(move |ui| {
+            let buffer = SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                &art.rgba, art.width, art.height,
+            );
+            ui.set_cover_art(slint::Image::from_rgba8(buffer));
+        });
+    }
+
+    fn waveform(&self, waveform: media::Waveform) {
+        let track = self.request.track.clone();
+        let binding = self.request.loudness_binding.clone();
+        self.apply(move |ui| {
+            let (mut samples, mut loudness) = (DockWaveform::default(), TrackLoudness::default());
+            if let Some(envelope) = waveform.envelope {
+                let duration = envelope.duration.as_secs_f32();
+                let tolerance = envelope.duration_tolerance().as_secs_f32();
+                samples = DockWaveform {
+                    track_id: track.into(),
+                    binding: binding.as_str().into(),
+                    min_seconds: duration - tolerance,
+                    max_seconds: duration + tolerance,
+                    samples: ModelRc::new(VecModel::from(timeline_peaks(&envelope.bins))),
+                };
+                if let Some(level) = waveform
+                    .integrated_loudness_lufs
+                    .filter(|_| !binding.is_empty())
+                {
+                    loudness = TrackLoudness {
+                        binding: binding.into(),
+                        text: format_loudness(level).into(),
+                        min_seconds: samples.min_seconds,
+                        max_seconds: samples.max_seconds,
+                    };
+                }
+            }
+            // The dock checks identity and duration at paint time. Reports can
+            // arrive after analysis, or become incompatible after it loads.
+            ui.set_dock_waveform(samples);
+            ui.set_track_loudness(loudness);
+        });
     }
 }
 
@@ -885,10 +858,10 @@ mod tests {
         let mut negative = LyricDemand {
             view: Demand {
                 track: "same-track".into(),
-                visible: true,
                 display_revision: 1,
                 loudness_binding: String::new(),
             },
+            visible: true,
             occurrence: "online:1:chain:1".into(),
             open_generation: 1,
             available: false,

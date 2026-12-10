@@ -799,6 +799,22 @@ pub(crate) struct Execute {
     pub(crate) command: Command,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PlayStart {
+    pub(crate) generation: u64,
+    pub(crate) revision: u64,
+    pub(crate) command_id: String,
+    pub(crate) track_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PlayStartCancel {
+    pub(crate) generation: u64,
+    pub(crate) command_id: String,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ObservationStatus {
@@ -972,6 +988,8 @@ pub(super) enum Incoming {
     Snapshot(Snapshot),
     State(StateUpdate),
     Execute(Execute),
+    PlayStart(PlayStart),
+    PlayStartCancel(PlayStartCancel),
     Observation(ObservationUpdate),
     Ownership(Ownership),
     Offer(Offer),
@@ -1013,6 +1031,13 @@ impl Incoming {
                     && e.command.valid()
                     && matches!(e.command.action, Action::Next | Action::Seek { .. })
             }
+            Self::PlayStart(s) => {
+                counter(s.generation)
+                    && counter(s.revision)
+                    && command_id(&s.command_id)
+                    && catalog_id(&s.track_id)
+            }
+            Self::PlayStartCancel(c) => counter(c.generation) && command_id(&c.command_id),
             Self::Observation(o) => {
                 counter(o.generation) && counter(o.revision) && o.observation.valid()
             }

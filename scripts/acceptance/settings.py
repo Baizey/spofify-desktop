@@ -24,10 +24,11 @@ from native import RETURN, bounds, desktop, element_id, element_type, verify, wa
 
 
 TYPICAL, WIDE, MINIMUM = (1280, 800), (1740, 920), (480, 440)
-PANELS = ("Listening", "Density", "Account")
+PANELS = ("Listening", "Density", "Seekbar style", "Account")
 LISTENING = ("Work offline", "Crossfade", "Manage downloads")
 DENSITIES = ("Compact", "Standard", "Large")
-ACTIONS = (*LISTENING, *DENSITIES, "Sign out")
+STYLES = ("Plain", "Capsule bars", "Ribbon", "Threaded ribbon", "Intensity", "Sparse peaks")
+ACTIONS = (*LISTENING, *DENSITIES, *STYLES, "Sign out")
 RETIRED_COPY = (r"Appearance on this device|Theme|Dark|Light|Reset display defaults|"
                 r".*\b(?:palette|colors)\b.*|Up to 5 seconds · This device")
 FOCUS_GOLD = bytes.fromhex("dfbd78")
@@ -148,15 +149,17 @@ class View:
         self.scroll(1600)
         check(not unexpected, f"unexpected Settings controls or copy: {sorted(unexpected)}")
         check(len(boxes) == len(roles), f"missing Settings groups or controls: {sorted(roles.keys() - boxes.keys())}")
-        listening, density, account = (boxes[name] for name in PANELS)
+        listening, density, style, account = (boxes[name] for name in PANELS)
         if compact:
             check(abs(listening[0] - density[0]) <= 1 and abs(listening[2] - density[2]) <= 1 and
                   listening[3] <= density[1], "panels did not stack")
         else:
             check(listening[2] <= density[0] and abs(listening[1] - density[1]) <= 1, "panels did not sit side by side")
-        check(abs(listening[0] - account[0]) <= 1 and abs(density[2] - account[2]) <= 1 and
-              account[1] >= max(listening[3], density[3]), "Account must span both panels and follow them")
-        for panel, names in zip(PANELS, (LISTENING, DENSITIES, ("Sign out",))):
+        check(abs(listening[0] - style[0]) <= 1 and abs(density[2] - style[2]) <= 1 and
+              style[1] >= max(listening[3], density[3]), "Seekbar style must span both panels and follow them")
+        check(abs(style[0] - account[0]) <= 1 and abs(style[2] - account[2]) <= 1 and
+              account[1] >= style[3], "Account must follow Seekbar style")
+        for panel, names in zip(PANELS, (LISTENING, DENSITIES, STYLES, ("Sign out",))):
             for name in names:
                 check(contained(boxes[panel], boxes[name]), f"{name} is outside the {panel} panel")
         left, _, right, _ = self.viewport()
@@ -275,10 +278,12 @@ def keyboard(view):
     window.pixels("04-minimum-large-focus", MINIMUM[0])
     before = bounds(view.root())[1]
     check(not view.fully_visible("Sign out"), "expected Sign out below the fold before Tab")
-    view.tab("Sign out")
+    for name in (*STYLES, "Sign out"):
+        view.tab(name)
     check(bounds(view.root())[1] < before, "Tab to Sign out did not scroll Settings")
     window.pixels("05-minimum-sign-out-focus", MINIMUM[0])
-    view.tab("Large", backwards=True)
+    for name in (*reversed(STYLES), "Large"):
+        view.tab(name, backwards=True)
     # Inspect every control at Large only after keyboard evidence: wheel
     # scanning before the next Tab could scroll focus completely out of view.
     view.geometry(compact=True)
@@ -294,7 +299,8 @@ def wheel(view):
     top = bounds(view.root())[1]
     view.click("Large")
     check(view.focused("Large"), "could not establish visible Large focus before wheel test")
-    view.tab("Sign out")
+    for name in (*STYLES, "Sign out"):
+        view.tab(name)
     before = bounds(view.root())[1]
     view.scroll(1600)
     after = bounds(view.root())[1]
@@ -320,6 +326,11 @@ def controls(view):
     view.state("Standard", checked=True)
     view.state("Compact")
     view.state("Crossfade", checked=True)
+    view.state("Capsule bars", checked=True)
+    for style in STYLES:
+        view.click(style)
+        for name in STYLES:
+            view.state(name, checked=name == style)
     view.click("Manage downloads")
     window.section("Downloads")
     window.click("Settings")
@@ -333,6 +344,7 @@ def controls(view):
     view.locate("Online", "Text")
     view.state("Standard", checked=True)
     view.state("Crossfade", checked=True)
+    view.state("Sparse peaks", checked=True)
     view.click("Sign out")
     window.find("Sign in", roles=("Button",))
     check(not view.root(), "Settings remained after sign-out")
