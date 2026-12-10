@@ -2,7 +2,7 @@
 //! guard alive through `ui.run()`. Access owns the account and offline fence.
 
 use crate::{
-    AppWindow, DockWaveform, TimedLyricLine,
+    AppWindow, DockWaveform, LyricPosition, TimedLyricLine,
     api::{Api, ApiError, Session},
     desk::Access,
     media,
@@ -27,6 +27,9 @@ use tokio::{
     io::{Interest, unix::AsyncFd},
     sync::{Semaphore, oneshot, watch},
 };
+
+#[path = "lyric_seek.rs"]
+mod lyric_seek;
 
 pub(crate) type AccessRx = watch::Receiver<Option<Access>>;
 type PlaybackRx = watch::Receiver<PlaybackSlot>;
@@ -380,7 +383,7 @@ pub(crate) fn install(
         else {
             return;
         };
-        if seekable_line(&line, ui.get_lyric_seek_before_ms()) {
+        if lyric_seek::seekable_line(&line, ui.get_lyric_seek_before_ms()) {
             seek(
                 &ui,
                 room.into(),
@@ -390,8 +393,8 @@ pub(crate) fn install(
         }
     });
     clear(ui);
-    ui.on_resolve_active_lyric(displayed_lyric_line);
-    ui.on_step_lyric_seek(step_lyric_seek);
+    lyric_seek::install(ui);
+    ui.on_resolve_lyric_position(displayed_lyric_position);
     let initial = demand(ui, 0, &playback);
     let (tx, rx) = watch::channel(initial.clone());
     let (lyrics_tx, lyrics_rx) = watch::channel(LyricDemand::from_ui(ui, initial.clone()));
@@ -806,49 +809,44 @@ impl LyricSnapshot {
     }
 }
 
-fn seekable_line(line: &TimedLyricLine, before_ms: i32) -> bool {
-    line.sung && (0..before_ms).contains(&line.start_ms)
-}
-
-fn step_lyric_seek(lines: ModelRc<TimedLyricLine>, before_ms: i32, index: i32, down: bool) -> i32 {
-    let count = lines.row_count() as i32;
-    let eligible = |i: &i32| {
-        lines
-            .row_data(*i as usize)
-            .is_some_and(|line| seekable_line(&line, before_ms))
-    };
-    if down {
-        (index + 1..count).find(eligible)
-    } else {
-        (0..if index < 0 { count } else { index })
-            .rev()
-            .find(eligible)
-    }
-    .unwrap_or(-1)
-}
-
 // Called from the reader's binding with the same projection as the seek bar.
 // The immutable row model is constructed only on delivery, not on clock ticks.
-fn displayed_lyric_line(lines: ModelRc<TimedLyricLine>, elapsed: f32, duration: f32) -> i32 {
+fn displayed_lyric_position(
+    lines: ModelRc<TimedLyricLine>,
+    elapsed: f32,
+    duration: f32,
+) -> LyricPosition {
+    let mut position = LyricPosition {
+        current: -1,
+        played: -1,
+    };
     let Some(last) = media::active_lyric_line(
         lines.row_count(),
         |i| u64::try_from(lines.row_data(i)?.start_ms).ok(),
         elapsed,
         duration,
     ) else {
-        return -1;
+        return position;
     };
     let Some(latest) = lines.row_data(last) else {
-        return -1;
+        return position;
     };
-    // A stanza break still ends the previous timestamp, but is never sung.
-    // Preserve a genuine lyric if the same timestamp also has an empty row.
+    // During a stanza break the played position stays at the last sung cue,
+    // but no row is highlighted. Keep real lyrics with a shared timestamp.
     let timestamp = latest.start_ms;
-    std::iter::once(latest)
+    for (offset, line) in std::iter::once(latest)
         .chain((0..last).rev().map_while(|i| lines.row_data(i)))
-        .take_while(|line| line.start_ms == timestamp)
-        .position(|line| line.sung)
-        .map_or(-1, |offset| (last - offset) as i32)
+        .enumerate()
+    {
+        if line.sung {
+            position.played = (last - offset) as i32;
+            if line.start_ms == timestamp {
+                position.current = position.played;
+            }
+            break;
+        }
+    }
+    position
 }
 
 async fn run_lyrics(
@@ -1519,16 +1517,17 @@ mod tests {
         assert!(timed.text.is_none());
         assert_eq!(timed.attribution, "Lyrics source: Fixture");
         let rows = lyric_model(timed.lines);
-        for (position, active) in [
-            (0.0, -1),
-            (0.5, 0),
-            (1.0, -1),
-            (1.25, -1),
-            (1.5, 2),
-            (0.75, 0),
-            (0.0, -1),
+        for (elapsed, expected) in [
+            (0.0, (-1, -1)),
+            (0.5, (0, 0)),
+            (1.0, (-1, 0)),
+            (1.25, (-1, 0)),
+            (1.5, (2, 2)),
+            (0.75, (0, 0)),
+            (0.0, (-1, -1)),
         ] {
-            assert_eq!(displayed_lyric_line(rows.clone(), position, 2.0), active);
+            let position = displayed_lyric_position(rows.clone(), elapsed, 2.0);
+            assert_eq!((position.current, position.played), expected);
         }
         assert_eq!(rows.row_data(0).unwrap().text, "First");
         assert_eq!(rows.row_data(1).unwrap().text, "");
@@ -1543,7 +1542,8 @@ mod tests {
             Some("Plain verse\n\n  Second stanza\n")
         );
         assert_eq!(plain.attribution, "Lyrics source: Fixture");
-        assert_eq!(displayed_lyric_line(lyric_model(plain.lines), 1.5, 2.0), -1);
+        let position = displayed_lyric_position(lyric_model(plain.lines), 1.5, 2.0);
+        assert_eq!((position.current, position.played), (-1, -1));
     }
 
     #[test]

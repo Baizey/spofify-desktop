@@ -16,6 +16,8 @@
 //! `--check-lyrics` exercises the lyric reader only. Add `--narrow` for the
 //! 480×440 minimum viewport at the largest text size (set the Cage mode to match).
 
+#[path = "../src/lyric_seek.rs"]
+mod lyric_seek;
 #[path = "support/lyrics_reader_checks.rs"]
 mod lyrics_reader_checks;
 #[path = "support/now_playing_checks.rs"]
@@ -264,14 +266,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     delivery(&ui, overflow);
 
-    // Whole seconds are enough for the fixture timeline; exact lyric selection,
-    // parsing, and automatic recovery are exercised by synced_lyrics.py.
-    ui.on_resolve_active_lyric(|lines, elapsed, _| {
-        lines
+    lyric_seek::install(&ui);
+    // Whole seconds are enough for the fixture clock; production cue selection
+    // is tested with fractional timestamps in presentation.rs and synced_lyrics.py.
+    ui.on_resolve_lyric_position(|lines, elapsed, _| {
+        let mut position = LyricPosition {
+            current: -1,
+            played: -1,
+        };
+        for (index, line) in lines
             .iter()
-            .take_while(|line| line.start_ms as f32 <= elapsed * 1000.0)
-            .count() as i32
-            - 1
+            .enumerate()
+            .take_while(|(_, line)| line.start_ms as f32 <= elapsed * 1000.0)
+        {
+            position.current = if line.sung { index as i32 } else { -1 };
+            if line.sung {
+                position.played = index as i32;
+            }
+        }
+        position
     });
     let weak = ui.as_weak();
     ui.on_navigate(move |route: SharedString| {

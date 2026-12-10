@@ -7,12 +7,14 @@ use slint::{
     platform::{Key, PointerEventButton, WindowEvent},
 };
 
-use crate::{AppWindow, click, delivery, frame, save_png, select};
+use crate::{AppWindow, TimedLyricLine, click, delivery, frame, save_png, select};
 
 const MINT: Rgba<u8> = Rgba([102, 227, 180, 255]);
 const GOLD: Rgba<u8> = Rgba([223, 189, 120, 255]);
 const HOVER: Rgba<u8> = Rgba([41, 48, 50, 255]);
-const MARKER: Rgba<u8> = Rgba([156, 169, 186, 255]);
+const TRACK: Rgba<u8> = Rgba([77, 85, 92, 255]);
+const MUTED: Rgba<u8> = Rgba([180, 189, 203, 255]);
+const RAIL_X: u32 = 302;
 
 fn key(ui: &AppWindow, text: slint::SharedString, pressed: bool) {
     ui.window().dispatch_event(if pressed {
@@ -65,11 +67,17 @@ fn region_has(
         .any(|y| xs.clone().any(|x| image[(x, y)] == ink))
 }
 
-fn first_marker(image: &RgbaImage) -> (u32, u32) {
-    (310..330)
-        .flat_map(|y| (315..370).map(move |x| (x, y)))
-        .find(|&(x, y)| image[(x, y)] == MARKER)
-        .expect("a sung row must have a marker in the visible timeline")
+// The track alone is only four pixels wide. Sampling the shoulders finds
+// the single thumb, not the played segment running up to its center.
+fn thumb_y(image: &RgbaImage, rail_x: u32, ys: std::ops::Range<u32>, color: Rgba<u8>) -> u32 {
+    let rows: Vec<_> = ys
+        .filter(|&y| image[(rail_x - 3, y)] == color && image[(rail_x + 3, y)] == color)
+        .collect();
+    assert!(
+        (4..=12).contains(&rows.len()),
+        "expected one round thumb, got {rows:?}"
+    );
+    (rows[0] + rows.last().unwrap()) / 2
 }
 
 pub(super) fn run(
@@ -82,22 +90,6 @@ pub(super) fn run(
     ui.set_media_track_token("visit-1".into());
     ui.set_lyrics_snapshot("snapshot-1".into());
     ui.set_lyric_seek_before_ms(248_000);
-    ui.on_step_lyric_seek(|lines, before, chosen, down| {
-        let count = lines.row_count() as i32;
-        let valid = |&i: &i32| {
-            lines
-                .row_data(i as usize)
-                .is_some_and(|line| line.sung && (0..before).contains(&line.start_ms))
-        };
-        if down {
-            (chosen + 1..count).find(valid)
-        } else {
-            (0..if chosen < 0 { count } else { chosen })
-                .rev()
-                .find(valid)
-        }
-        .unwrap_or(-1)
-    });
     let seeks = Rc::new(RefCell::new(Vec::new()));
     let observed = seeks.clone();
     ui.on_seek_lyric(move |index, room, snapshot| {
@@ -109,6 +101,9 @@ pub(super) fn run(
         save_png(&output.with_file_name(format!("{stem}-{name}.png")), png);
     };
     if narrow {
+        let mut lyrics: Vec<_> = ui.get_lyrics_lines().iter().collect();
+        lyrics[10].text = format!("{}\nAnd keep a light for me.", lyrics[10].text).into();
+        ui.set_lyrics_lines(ModelRc::new(VecModel::from(lyrics)));
         click(ui, 266., 317.);
         let weak = ui.as_weak();
         Timer::single_shot(Duration::from_millis(60), move || {
@@ -121,22 +116,20 @@ pub(super) fn run(
             ui.set_elapsed(33.);
             let start = frame(&ui);
             save("long-start", &start);
-            let marker_y = (120..280)
-                .find(|&y| start[(248, y)] == MINT)
+            let rail_x = (192..230)
+                .find(|&x| region_has(&start, x..x + 1, 120..280, GOLD))
                 .expect("long current cue was not revealed");
-            assert!(
-                region_has(&start, 20..450, 120..280, GOLD),
-                "keyboard selection was not revealed"
-            );
+            let rail_x = rail_x + 4; // left edge of the focused thumb to center
+            let center_y = thumb_y(&start, rail_x, 120..280, GOLD);
             for _ in 0..60 {
                 press(&ui, Key::RightArrow);
             }
             let end = frame(&ui);
             save("long-end", &end);
             assert_ne!(start, end, "long line did not pan at minimum width");
-            for y in marker_y - 4..marker_y + 12 {
-                for x in 191..255 {
-                    assert_eq!(start[(x, y)], end[(x, y)], "pan moved the left timeline");
+            for y in center_y - 8..center_y + 12 {
+                for x in rail_x - 8..rail_x + 8 {
+                    assert_eq!(start[(x, y)], end[(x, y)], "pan moved the seek lane");
                 }
             }
             assert!(
@@ -150,8 +143,7 @@ pub(super) fn run(
                 "keyboard selection lost the long cue after panning"
             );
             seeks.borrow_mut().clear();
-            let verse = LogicalPosition::new(285., marker_y as f32 + 3.);
-            let reference = frame(&ui);
+            let verse = LogicalPosition::new(285., center_y as f32 + 3.);
             move_pointer(&ui, verse);
             button(&ui, verse, true);
             // Shift-Tab reveals the linked playback source above the visible
@@ -162,7 +154,12 @@ pub(super) fn run(
             let shifted = frame(&ui);
             save("outer-shifted", &shifted);
             assert!(
-                !region_has(&shifted, 191..280, marker_y - 4..marker_y + 12, MINT),
+                !region_has(
+                    &shifted,
+                    rail_x - 4..rail_x + 5,
+                    center_y - 4..center_y + 12,
+                    GOLD
+                ),
                 "revealing the source link did not scroll the outer deck"
             );
             let weak = ui.as_weak();
@@ -170,15 +167,11 @@ pub(super) fn run(
                 let ui = weak.unwrap();
                 press(&ui, Key::Tab); // Returns focus to the lyric reader and reveals it again.
                 let restored = frame(&ui);
-                for y in marker_y..marker_y + 6 {
-                    for x in 197..255 {
-                        assert_eq!(
-                            restored[(x, y)],
-                            reference[(x, y)],
-                            "outer scroll did not restore the hit geometry"
-                        );
-                    }
-                }
+                assert_eq!(
+                    thumb_y(&restored, rail_x, 120..280, GOLD),
+                    center_y,
+                    "outer scroll did not restore the hit geometry"
+                );
                 button(&ui, verse, false);
                 assert!(
                     seeks.borrow().is_empty(),
@@ -269,22 +262,24 @@ pub(super) fn run(
     );
 
     let active = frame(ui);
-    let (rail_x, first_y) = first_marker(&active);
     let pitch = 36;
-    assert!(region_has(
-        &active,
-        rail_x - 4..rail_x + 5,
-        first_y + pitch - 5..first_y + pitch + 6,
-        MINT
-    ));
-    assert!(
-        !region_has(
-            &active,
-            rail_x - 4..rail_x + 5,
-            first_y + 4 * pitch - 5..first_y + 4 * pitch + 6,
-            MARKER
-        ),
-        "authored blank cue acquired a marker"
+    let first_y = 319;
+    let rail_x = RAIL_X;
+    assert!(thumb_y(&active, rail_x, 306..980, MINT).abs_diff(first_y + pitch) <= 1);
+    assert_eq!(
+        active[(rail_x, first_y + 12)],
+        MINT,
+        "played fill must start at the first row"
+    );
+    assert_eq!(
+        active[(rail_x, first_y + 4 * pitch)],
+        TRACK,
+        "muted track must remain continuous through a blank cue"
+    );
+    assert_eq!(
+        active[(rail_x + 4, first_y + 4 * pitch)],
+        active[(rail_x + 8, first_y + 4 * pitch)],
+        "blank acquired a thumb"
     );
     move_pointer(
         ui,
@@ -314,6 +309,35 @@ pub(super) fn run(
     button(ui, first, false);
     assert!(seeks.borrow().is_empty(), "scroll did not cancel the press");
 
+    // A real drag previews the nearest row center and commits exactly once.
+    click(ui, 1382., 1121.);
+    press(ui, Key::Home);
+    let rail = |y| LogicalPosition::new(rail_x as f32, y as f32);
+    let from = rail(first_y + pitch);
+    let to = rail(first_y + 2 * pitch);
+    move_pointer(ui, from);
+    button(ui, from, true);
+    move_pointer(ui, to);
+    assert!(
+        seeks.borrow().is_empty(),
+        "the rail sought before releasing"
+    );
+    let preview = frame(ui);
+    assert!(thumb_y(&preview, rail_x, 306..980, GOLD).abs_diff(first_y + 2 * pitch) <= 1);
+    save("drag-preview", &preview);
+    button(ui, to, false);
+    assert_eq!(
+        &*seeks.borrow(),
+        &[(2, "fixture-room".into(), "snapshot-3".into())]
+    );
+    seeks.borrow_mut().clear();
+    button(ui, to, true);
+    ui.set_media_track_token("visit-rail".into());
+    button(ui, to, false);
+    assert!(
+        seeks.borrow().is_empty(),
+        "the rail accepted a stale occurrence"
+    );
     click(ui, 1382., 1121.);
     let weak = ui.as_weak();
     Timer::single_shot(Duration::from_millis(60), move || {
@@ -321,12 +345,11 @@ pub(super) fn run(
         press(&ui, Key::Home);
         press(&ui, Key::DownArrow);
         let focused = frame(&ui);
-        assert!(region_has(
-            &focused,
-            286..480,
-            first_y - 20..first_y + 15,
-            GOLD
-        ));
+        assert!(thumb_y(&focused, rail_x, 306..980, GOLD).abs_diff(first_y) <= 1);
+        assert!(
+            !region_has(&focused, 285..400, 250..300, GOLD),
+            "seek focus painted a ring around the heading"
+        );
         save("keyboard-focus", &focused);
         key(&ui, Key::Return.into(), true);
         ui.set_lyric_seek_before_ms(246_000); // Still eligible: no disabled-row side effect.
@@ -359,8 +382,13 @@ pub(super) fn run(
         press(&ui, Key::End);
         let scrolled = frame(&ui);
         assert!(
-            !region_has(&scrolled, 300..367, first_y..first_y + 2 * pitch, MINT),
-            "active dot remained pinned vertically"
+            !region_has(
+                &scrolled,
+                rail_x - 5..rail_x + 6,
+                first_y..first_y + 2 * pitch,
+                GOLD
+            ),
+            "seek thumb remained pinned vertically"
         );
         press(&ui, Key::Home);
         ui.set_lyric_seek_before_ms(0);
@@ -371,19 +399,78 @@ pub(super) fn run(
             first_y..first_y + 3 * pitch,
             HOVER
         ));
+        let read_only = frame(&ui);
+        assert!(thumb_y(&read_only, rail_x, 306..980, MUTED).abs_diff(first_y + pitch) <= 1);
+        save("read-only", &read_only);
         click(&ui, second.x, second.y);
+        click(&ui, rail_x as f32, second.y);
         press(&ui, Key::DownArrow);
         press(&ui, Key::Return);
         assert!(
             seeks.borrow().is_empty(),
             "clock-only timed text remained seekable"
         );
+        // Leave the read-only reader before replacing it with a seekable
+        // fixture; the native focus target otherwise follows authorization.
+        press(&ui, Key::Tab);
+        frame(&ui);
+        // Use very uneven times and mix hard breaks with an inert stanza
+        // gap. The seek endpoints must be the full first/last row centers.
+        ui.set_lyric_seek_before_ms(248_000);
+        ui.set_lyrics_snapshot("endpoints".into());
+        ui.set_lyrics_lines(ModelRc::new(VecModel::from(vec![
+            TimedLyricLine {
+                text: "First cue\nwith a second line".into(),
+                start_ms: 3_000,
+                sung: true,
+            },
+            TimedLyricLine {
+                text: "".into(),
+                start_ms: 10_000,
+                sung: false,
+            },
+            TimedLyricLine {
+                text: "Last cue\ncontinues\none more time".into(),
+                start_ms: 200_000,
+                sung: true,
+            },
+        ])));
+        let first_center = first_y + 13;
+        let last_center = first_y + 62 + 36 + 26;
+        ui.set_elapsed(3.);
+        let first_cue = frame(&ui);
+        assert!(thumb_y(&first_cue, rail_x, 306..980, MINT).abs_diff(first_center) <= 1);
+        assert_eq!(
+            first_cue[(rail_x, first_center - 8)],
+            first_cue[(rail_x + 8, first_center - 8)]
+        );
+        save("multiline-first", &first_cue);
+        ui.set_elapsed(200.);
+        let last_cue = frame(&ui);
+        assert!(thumb_y(&last_cue, rail_x, 306..980, MINT).abs_diff(last_center) <= 1);
+        assert_eq!(
+            last_cue[(rail_x, last_center + 8)],
+            last_cue[(rail_x + 8, last_center + 8)]
+        );
+        save("multiline-last", &last_cue);
+        click(&ui, rail_x as f32, first_center as f32);
+        click(&ui, rail_x as f32, last_center as f32);
+        assert_eq!(
+            seeks.borrow().iter().map(|seek| seek.0).collect::<Vec<_>>(),
+            [0, 2]
+        );
+        seeks.borrow_mut().clear();
         for (index, label) in [(1, "plain"), (2, "missing")] {
             select(&ui, index);
             delivery(&ui, true);
             move_pointer(&ui, first);
             let shown = frame(&ui);
-            assert!(!region_has(&shown, 300..367, 310..1030, MINT));
+            assert!(!region_has(
+                &shown,
+                rail_x - 5..rail_x + 6,
+                310..1030,
+                TRACK
+            ));
             assert!(!region_has(&shown, 1350..1550, 310..1030, HOVER));
             click(&ui, first.x, first.y);
             press(&ui, Key::Return);
