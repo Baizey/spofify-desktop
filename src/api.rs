@@ -402,22 +402,43 @@ impl SessionLifetime {
     }
 }
 
-struct NetworkFence {
+/// Captures an online generation so even an offline-to-online transition
+/// invalidates previously admitted work.
+#[derive(Clone)]
+pub(crate) struct NetworkFence {
     changes: watch::Receiver<u64>,
     generation: u64,
+    offline_error: ApiError,
 }
 
 impl NetworkFence {
     fn new(session: &Session) -> Result<Self, ApiError> {
+        Self::with_error(session, OFFLINE)
+    }
+
+    pub(crate) fn with_error(session: &Session, offline_error: ApiError) -> Result<Self, ApiError> {
         let mut changes = session.network_changes();
         let generation = *changes.borrow_and_update();
         if generation & 1 != 0 {
-            return Err(OFFLINE);
+            return Err(offline_error);
         }
         Ok(Self {
             changes,
             generation,
+            offline_error,
         })
+    }
+
+    pub(crate) fn check(&self) -> Result<(), ApiError> {
+        if *self.changes.borrow() == self.generation {
+            Ok(())
+        } else {
+            Err(self.offline_error)
+        }
+    }
+
+    pub(crate) async fn changed(&mut self) {
+        let _ = self.changes.changed().await;
     }
 
     async fn run<T>(
@@ -426,13 +447,10 @@ impl NetworkFence {
     ) -> Result<T, ApiError> {
         tokio::select! {
             biased;
-            _ = self.changes.changed() => Err(OFFLINE),
+            _ = self.changed() => Err(self.offline_error),
             result = operation => {
-                if *self.changes.borrow() == self.generation {
-                    result
-                } else {
-                    Err(OFFLINE)
-                }
+                self.check()?;
+                result
             }
         }
     }
@@ -2475,6 +2493,26 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("Unexpected API success"),
         }
+    }
+
+    #[tokio::test]
+    async fn network_fence_preserves_operation_error_across_offline_round_trip() {
+        let wire = Wire::new(vec![]);
+        let api = wire.api();
+        let session = api.test_session();
+        let offline = error("Collection operation interrupted.");
+        let mut fence = NetworkFence::with_error(&session, offline).unwrap();
+        let copy = fence.clone();
+        assert_eq!(fence.check(), Ok(()));
+        session.set_offline(true);
+        assert_eq!(failure(NetworkFence::with_error(&session, offline)), offline);
+        session.set_offline(false);
+        assert_eq!(fence.check(), Err(offline));
+        assert_eq!(copy.check(), Err(offline));
+        tokio::time::timeout(Duration::from_secs(1), fence.changed())
+            .await
+            .expect("a completed mode round trip still invalidates the old fence");
+        assert!(NetworkFence::with_error(&session, offline).is_ok());
     }
 
     #[tokio::test]

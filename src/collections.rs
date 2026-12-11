@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     api::{
-        ApiError, Item, PAGE_SIZE,
+        ApiError, Item, NetworkFence, PAGE_SIZE,
         catalog::{
             ArtistCredit, saved_artist_credits, segment_id, valid_album_artist, valid_artist_credit,
         },
@@ -326,11 +326,7 @@ pub async fn save(access: &Access, route: &Route, page: &Page) -> Result<SaveSum
     if access.offline {
         return Err(OFFLINE);
     }
-    let mut network = access.session.network_changes();
-    let generation = *network.borrow_and_update();
-    if generation & 1 != 0 {
-        return Err(OFFLINE);
-    }
+    let mut network = NetworkFence::with_error(&access.session, OFFLINE)?;
     check_live(access)?;
     let target = Target::new(route, page)?;
     let open = {
@@ -345,6 +341,7 @@ pub async fn save(access: &Access, route: &Route, page: &Page) -> Result<SaveSum
     };
     let cancel = Cancellation::new();
     let cancelled = cancel.0.clone();
+    let fence = network.clone();
     tokio::select! {
         biased;
         _ = network.changed() => Err(OFFLINE),
@@ -370,7 +367,6 @@ pub async fn save(access: &Access, route: &Route, page: &Page) -> Result<SaveSum
                 tracks: tracks.into_iter().map(|t| t.id).collect(),
             };
             let access = access.clone();
-            let changes = access.session.network_changes();
             blocking(move || {
                 let _admission = admission;
                 // Count existing downloads as well, and don't count an earlier
@@ -381,8 +377,7 @@ pub async fn save(access: &Access, route: &Route, page: &Page) -> Result<SaveSum
                 dir.commit(&index, || {
                     check_cancelled(&cancelled)?;
                     check_live(&access)?;
-                    if *changes.borrow() != generation { return Err(OFFLINE); }
-                    Ok(())
+                    fence.check()
                 })?;
                 Ok(summary)
             }).await
@@ -404,17 +399,11 @@ pub(crate) async fn complete_playlist(
     if !valid_id(&target.id) {
         return Err(UNSUPPORTED);
     }
-    let mut network = access.session.network_changes();
-    let generation = *network.borrow_and_update();
-    if generation & 1 != 0 {
-        return Err(OFFLINE);
-    }
+    let mut network = NetworkFence::with_error(&access.session, OFFLINE)?;
     let fence = network.clone();
     let live = || {
         live()?;
-        if *fence.borrow() != generation {
-            return Err(OFFLINE);
-        }
+        fence.check()?;
         check_live(access)
     };
     let target = Target::Playlist {
@@ -635,19 +624,16 @@ pub(crate) async fn spool_search_source(
         ("artist", true) => Target::Artist(id),
         _ => return Err(INVALID),
     };
-    let mut network = access.session.network_changes();
-    let generation = *network.borrow_and_update();
-    if access.offline || generation & 1 != 0 {
+    if access.offline {
         return Err(SEARCH_OFFLINE);
     }
+    let mut network = NetworkFence::with_error(&access.session, SEARCH_OFFLINE)?;
     let fence = network.clone();
     let check = || {
         if !live() {
             return Err(SEARCH_CANCELLED);
         }
-        if *fence.borrow() != generation {
-            return Err(SEARCH_OFFLINE);
-        }
+        fence.check()?;
         check_live(access)
     };
     check()?;
