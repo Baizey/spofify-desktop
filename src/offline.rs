@@ -41,7 +41,7 @@ use crate::{
     },
     audio_input::AudioInput,
     media::saved::{self as extras, MAX_BUNDLE, SavedExtras},
-    storage::{self as local_storage, DIR_FLAGS},
+    storage::{self as local_storage, DIR_FLAGS, FILE_FLAGS, PRIVATE_FILE, hex, hex_digest},
 };
 
 const IO_CHUNK: usize = 64 * 1024;
@@ -154,10 +154,6 @@ const PREFIX_BYTES: usize = 12;
 const LOCK: &str = ".download-lock";
 const STAGE: &str = ".partial";
 const ROOT_DIR: &str = "spofify-downloads-v2";
-const PRIVATE_FILE: Mode = Mode::RUSR.union(Mode::WUSR);
-const FILE_FLAGS: OFlags = OFlags::NOFOLLOW
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NONBLOCK);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -1778,18 +1774,6 @@ fn valid_text(text: &str, cap: usize) -> bool {
 fn valid_key(name: &str) -> bool {
     name.split_once('.')
         .is_some_and(|(a, b)| hex_digest(a) && hex_digest(b))
-}
-fn hex_digest(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-fn hex(bytes: &[u8]) -> String {
-    const HEX: &[u8] = b"0123456789abcdef";
-    let mut result = String::with_capacity(2 * bytes.len());
-    for &byte in bytes {
-        result.push(HEX[(byte >> 4) as usize] as char);
-        result.push(HEX[(byte & 15) as usize] as char);
-    }
-    result
 }
 
 #[cfg(test)]

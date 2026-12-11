@@ -37,7 +37,7 @@ use crate::{
     offline::{self, Download, OfflineStore},
     pages::{self, Credit, MusicMetadata, Page, Route, Row, RowKey},
     playlist_pin_store::{Membership, Provenance, Target as PinTarget},
-    storage as local_storage,
+    storage::{self as local_storage, FILE_FLAGS, PRIVATE_FILE, hex, hex_digest},
 };
 
 // Bound each response, not the total number of membership occurrences. Audio
@@ -47,10 +47,6 @@ const ROOT: &str = "spofify-collections-v2";
 const INDEX: &str = "index.json";
 const STAGE: &str = ".partial";
 const ADMISSION: &str = ".save-lock";
-const PRIVATE_FILE: Mode = Mode::RUSR.union(Mode::WUSR);
-const FILE_FLAGS: OFlags = OFlags::NOFOLLOW
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NONBLOCK);
 
 const fn error(message: &'static str) -> ApiError {
     ApiError {
@@ -1711,24 +1707,13 @@ fn collection_key(scope: &str, domain: &str, id: &str) -> String {
 }
 
 fn hash_fields(domain: &[u8], parts: &[&str]) -> String {
-    use std::fmt::Write as _;
     let mut hash = Context::new(&SHA256);
     hash.update(domain);
     for part in parts {
         hash.update(&(part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
     }
-    let mut hex = String::with_capacity(64);
-    for byte in hash.finish().as_ref() {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
-}
-fn hex_digest(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    hex(hash.finish().as_ref())
 }
 fn opaque(value: &str) -> bool {
     !value.is_empty() && value.len() <= 4096 && value.bytes().all(|b| b.is_ascii_graphic())
