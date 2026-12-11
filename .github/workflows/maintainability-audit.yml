@@ -1,0 +1,105 @@
+name: Disposable maintainability audit
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  scan:
+    if: github.repository == 'Baizey/spofify-desktop' && github.event.pull_request.head.repo.full_name == 'Baizey/spofify-desktop' && github.head_ref == 'audit/maintainability-scan-20261211'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Scan tracked source without modifying repository
+        run: |
+          python3 - <<'PY'
+          from collections import defaultdict, Counter
+          from pathlib import Path
+          import hashlib, re, subprocess
+          
+          extensions = {".go", ".rs", ".kt", ".kts", ".js", ".cjs", ".ts", ".slint", ".html", ".css", ".py", ".sh"}
+          paths = [Path(p) for p in subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0") if p]
+          source = [p for p in paths if p.suffix in extensions]
+          def test_or_reference(p):
+              s = str(p)
+              return bool(re.search(r'(^|/)(docs|testdata|tests?|androidTest|testRelease|examples|fixtures|acceptance)(/|$)|_test\.go$|Test\.kt$|_tests?\.rs$|\.test\.[^.]+$|(^|/)test_[^/]+\.py$', s, re.I))
+          metrics = Counter()
+          duplicates = defaultdict(list)
+          windows = defaultdict(list)
+          records = {}
+          markers = []
+          totals = defaultdict(lambda: [0, 0])
+          for p in source:
+              try:
+                  raw = p.read_bytes()
+                  lines = raw.decode("utf-8").splitlines()
+              except (OSError, UnicodeError):
+                  metrics["unreadable"] += 1
+                  continue
+              is_test = test_or_reference(p)
+              metrics["test/reference" if is_test else "production candidates"] += 1
+              totals[(p.suffix, "test/reference" if is_test else "production")][0] += 1
+              totals[(p.suffix, "test/reference" if is_test else "production")][1] += len(lines)
+              if is_test:
+                  continue
+              duplicates[hashlib.sha256(raw).hexdigest()].append(str(p))
+              records[str(p)] = (len(lines), [])
+              normalized = records[str(p)][1]
+              inline_test = False
+              for n, line in enumerate(lines, 1):
+                  s = line.strip()
+                  if p.suffix == ".rs" and re.match(r'^#\[cfg\(test\)\]', s) and n < len(lines) and re.match(r'^\s*mod\s+', lines[n]):
+                      inline_test = True
+                  if inline_test:
+                      continue
+                  if re.search(r'\b(TODO|FIXME|HACK|XXX)\b|allow\(dead_code\)|@Suppress\("unused"\)', s):
+                      markers.append((str(p), n))
+                  if not s or s.startswith(("//", "#", "/*", "*", "*/", "import ", "use ", "package ")):
+                      continue
+                  if p.suffix in (".html", ".css"):
+                      continue
+                  normalized.append((n, re.sub(r'\s+', ' ', s)))
+              width = 8
+              for i in range(len(normalized)-width+1):
+                  chunk = tuple(s for _,s in normalized[i:i+width])
+                  words = re.findall(r'\b[A-Za-z_][A-Za-z_0-9]*\b', ' '.join(chunk))
+                  if len(set(words)) < 15 or sum(map(len,chunk)) < 220:
+                      continue
+                  windows[(p.suffix,chunk)].append((str(p),i))
+          print("AUDIT tracked", len(paths), "source", len(source), "classification", dict(metrics))
+          for k,v in sorted(totals.items()):
+              print("AUDIT language", k, "files", v[0], "lines", v[1])
+          for path, (n, _) in sorted(records.items(), key=lambda x:-x[1][0])[:20]:
+              print("AUDIT largest", n, path)
+          for group in duplicates.values():
+              if len(group) > 1:
+                  print("AUDIT exact-file-clone", " | ".join(group))
+          # Report each maximal line-normalized run once. Exclude overlapping self matches
+          # and high-frequency boilerplate, but include intra-file repetitions.
+          runs = []
+          for positions in windows.values():
+              if not 2 <= len(positions) <= 12:
+                  continue
+              for j,(a,ia) in enumerate(positions):
+                  for b,ib in positions[j+1:]:
+                      if a == b and abs(ia-ib) < 8:
+                          continue
+                      la, lb = records[a][1], records[b][1]
+                      if ia and ib and la[ia-1][1] == lb[ib-1][1]:
+                          continue
+                      n = 8
+                      while ia+n < len(la) and ib+n < len(lb) and la[ia+n][1] == lb[ib+n][1] and (a != b or n < abs(ia-ib)):
+                          n += 1
+                      runs.append((n,a,la[ia][0],b,lb[ib][0]))
+          print("AUDIT duplicate-run-candidates",len(runs),"minimum 8 normalized lines")
+          for n,a,ia,b,ib in sorted(set(runs),reverse=True)[:45]:
+              print("AUDIT duplicate", n, a+":"+str(ia), b+":"+str(ib))
+          print("AUDIT marker-count",len(markers))
+          for p,n in markers[:50]:
+              print("AUDIT marker",p+":"+str(n))
+          print("AUDIT COMPLETE; heuristic clone candidates require semantic review")
+          PY
