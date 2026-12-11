@@ -850,22 +850,10 @@ impl Api {
     ) -> Result<Vec<library::HistoryEntry>, ApiError> {
         self.with_authenticated_network(session, async {
             let request = self.history_recent_request(session)?;
-            let transport = api_auth::auth_probe_transport;
-            let response = self
-                .send_inner(request, Some(session), false, false, transport, None)
+            let envelope = self
+                .history_send::<crate::history_recent::Envelope>(session, request)
                 .await?;
-            if response.status() != 200 {
-                return Err(INVALID_RESPONSE);
-            }
-            tokio::time::timeout(
-                BODY_STALL,
-                decode_with(response, catalog::CATALOG_BODY, transport),
-            )
-            .await
-            .map_err(|_| api_auth::TRANSIENT_NETWORK)?
-            .and_then(|envelope: crate::history_recent::Envelope| {
-                envelope.project(INVALID_RESPONSE)
-            })
+            envelope.project(INVALID_RESPONSE)
         })
         .await
     }
@@ -887,7 +875,7 @@ impl Api {
         use crate::history_calendar::WireTop;
         self.with_authenticated_network(session, async {
             let request = self.history_top_request(session, period, kind, zone)?;
-            let wire = self.calendar_send::<WireTop>(session, request).await?;
+            let wire = self.history_send::<WireTop>(session, request).await?;
             if wire.artist_id.is_some() {
                 return Err(INVALID_RESPONSE);
             }
@@ -907,7 +895,7 @@ impl Api {
             let request = self
                 .history_top_request(session, "all", Kind::Tracks, &zone)?
                 .query(&[("artistId", artist)]);
-            let wire = self.calendar_send::<WireTop>(session, request).await?;
+            let wire = self.history_send::<WireTop>(session, request).await?;
             if wire.artist_id.as_deref() != Some(artist) {
                 return Err(INVALID_RESPONSE);
             }
@@ -940,7 +928,7 @@ impl Api {
             ]))
     }
 
-    async fn calendar_send<T: serde::de::DeserializeOwned>(
+    async fn history_send<T: serde::de::DeserializeOwned>(
         &self,
         session: &Session,
         request: RequestBuilder,

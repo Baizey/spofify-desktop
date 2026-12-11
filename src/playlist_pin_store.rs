@@ -24,7 +24,7 @@ use crate::{
     api::{ApiError, library::PlaylistKind},
     collections::playlist_key,
     desk::Access,
-    storage::{self, DIR_FLAGS},
+    storage::{self, DIR_FLAGS, FILE_FLAGS, PRIVATE_FILE, hex, hex_id},
 };
 
 /// Serializes the final publication check and rename with external epoch/network changes.
@@ -33,10 +33,6 @@ pub(crate) static PUBLICATION_GATE: std::sync::Mutex<()> = std::sync::Mutex::new
 const ROOT: &str = "spofify-playlist-pins-v2";
 const STAGE: &str = ".partial";
 const VERSION: u8 = 1;
-const PRIVATE_FILE: Mode = Mode::RUSR.union(Mode::WUSR);
-const FILE_FLAGS: OFlags = OFlags::NOFOLLOW
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NONBLOCK);
 
 const fn error(message: &'static str) -> ApiError {
     ApiError {
@@ -563,23 +559,6 @@ fn record_name(key: &str) -> Result<String, ApiError> {
         return Err(INVALID);
     }
     Ok(format!("{key}.json"))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    const HEX: &[u8] = b"0123456789abcdef";
-    let mut result = String::with_capacity(2 * bytes.len());
-    for &byte in bytes {
-        result.push(HEX[(byte >> 4) as usize] as char);
-        result.push(HEX[(byte & 15) as usize] as char);
-    }
-    result
-}
-
-fn hex_id(value: &str, len: usize) -> bool {
-    value.len() == len
-        && value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn valid_target(target: &Target) -> bool {
