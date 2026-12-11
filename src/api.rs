@@ -2505,7 +2505,10 @@ mod tests {
         let copy = fence.clone();
         assert_eq!(fence.check(), Ok(()));
         session.set_offline(true);
-        assert_eq!(failure(NetworkFence::with_error(&session, offline)), offline);
+        assert_eq!(
+            failure(NetworkFence::with_error(&session, offline)),
+            offline
+        );
         session.set_offline(false);
         assert_eq!(fence.check(), Err(offline));
         assert_eq!(copy.check(), Err(offline));
