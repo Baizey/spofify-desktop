@@ -1,5 +1,7 @@
 //! Opt-in acceptance against the disposable Go fixture and native peers.
-use super::{Account, Engine, PlayerView, Reply, TICK, connection, socket_signal, tests};
+use super::{
+    Account, Engine, PlayerView, Reply, TICK, connection, native::MediaLoad, socket_signal, tests,
+};
 use crate::{audio::Audio, audio_input::AudioInput};
 use rodio::mixer::{MixerSource, mixer};
 use std::{
@@ -71,9 +73,9 @@ impl Desktop {
             event = socket_signal(e.socket.as_mut()) => e.tick_with_event(event),
             Some(reply) = self.replies.recv() => match reply {
                 Reply::Media { epoch, request, source } if self.memory_fixture => {
-                    let source = source.expect("Go fixture media load failed");
+                    let MediaLoad::Ready(source) = source else { panic!("Go fixture media load failed") };
                     let source = in_memory_wav(source).await;
-                    e.reply(Reply::Media { epoch, request, source: Some(source) });
+                    e.reply(Reply::Media { epoch, request, source: MediaLoad::Ready(source) });
                 }
                 other => e.reply(other),
             },
@@ -290,6 +292,153 @@ async fn desktop_plays_manual_playlist_audio_before_go_commits_the_queue() {
         })
         .await;
     remote.assert_silent();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable Go offline-fixture with output-loss recovery"]
+async fn desktop_recovers_the_exact_queue_row_after_go_output_loss() {
+    use crate::player::{Action, Selection, TrackRef};
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Fixture {
+        origin: String,
+        username: String,
+        password: String,
+        track_ids: Vec<String>,
+    }
+
+    async fn desktop(fixture: &Fixture, device: &str) -> Desktop {
+        let api = Arc::new(connection(&fixture.origin).expect("fixture API"));
+        let session = api
+            .login(&fixture.username, &fixture.password)
+            .await
+            .expect("fixture login");
+        let mut engine = tests::engine();
+        let (results, replies) = mpsc::channel(16);
+        engine.results = results;
+        engine.device_id = device.into();
+        let (mixer, pcm) = mixer(1, RATE);
+        let mut audio = Audio::new_account_scoped(
+            session.clone(),
+            engine.shared_epoch.clone(),
+            engine.epoch,
+            engine.master_gain.clone(),
+        );
+        audio.use_test_streaming_output(mixer, 1, RATE);
+        engine.audio = Some(audio);
+        engine.account = Some(Account { api, session });
+        engine.connect();
+        let mut ticks = time::interval(TICK);
+        ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        Desktop {
+            engine,
+            replies,
+            ticks,
+            pcm,
+            memory_fixture: false,
+        }
+    }
+
+    const OWNER: &str = "recovery-rust-owner";
+    const CONTROLLER: &str = "recovery-rust-controller";
+    let fixture: Fixture = serde_json::from_slice(
+        &std::fs::read(fixture_env("SPOFIFY_DEVICE_RECOVERY_FIXTURE")).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        fixture
+            .origin
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|v| v.parse::<u16>().ok()),
+        Some(1..=65535)
+    ));
+    let mut owner = desktop(&fixture, OWNER).await;
+    owner
+        .until(12, "first Desktop owns output", |d| {
+            (d.engine.online_generation().is_some() && d.engine.online.owns_output(OWNER))
+                .then_some(())
+        })
+        .await;
+    let track_id = &fixture.track_ids[0];
+    let selection = || Selection::Track {
+        track: TrackRef {
+            id: track_id.clone(),
+            ..Default::default()
+        },
+        context: None,
+        ordered_track_ids: None,
+    };
+    owner.engine.online_action(Action::Play {
+        selection: selection(),
+        shuffle: false,
+    });
+    owner
+        .until(12, "Go commits the first row", |d| {
+            d.engine
+                .online
+                .projection
+                .confirmed()?
+                .current()
+                .map(|_| ())
+        })
+        .await;
+    owner.engine.online_action(Action::Enqueue {
+        selection: selection(),
+    });
+    let keys = owner
+        .until(12, "Go creates a second row for the same recording", |d| {
+            let state = d.engine.online.projection.confirmed()?;
+            let [first, second] = state.queue.as_slice() else {
+                return None;
+            };
+            assert_eq!((&first.id, &second.id), (track_id, track_id));
+            assert_ne!(first.key, second.key);
+            Some([first.key, second.key])
+        })
+        .await;
+    let mut controller = desktop(&fixture, CONTROLLER).await;
+    controller
+        .until(12, "second Desktop sees the active remote owner", |d| {
+            (d.engine.online_generation().is_some() && d.engine.online.owns_output(OWNER))
+                .then_some(())
+        })
+        .await;
+    controller.assert_silent();
+    drop(owner); // Retire the actual socket, not just the UI or the mock PCM.
+    controller
+        .until(12, "Go publishes the old owner's disconnection", |d| {
+            (d.engine.online_generation().is_some() && !d.engine.online.owns_output(OWNER))
+                .then_some(())
+        })
+        .await;
+    controller.assert_silent();
+    let token = controller.engine.room_token().unwrap();
+    let epoch = controller.engine.epoch;
+    controller
+        .engine
+        .command(super::Command::Guarded(token, Action::Jump(keys[1])).scoped(epoch));
+    controller
+        .until(12, "Go grants the exact Jump and Desktop renders it", |d| {
+            let state = d.engine.online.projection.confirmed()?;
+            if !d.engine.online.owns_output(CONTROLLER) || state.cursor.key != keys[1] {
+                return None;
+            }
+            assert_eq!(
+                state.queue.iter().map(|row| row.key).collect::<Vec<_>>(),
+                keys
+            );
+            assert_eq!(state.current().map(|row| &row.id), Some(track_id));
+            assert_eq!(d.engine.online.native.cursor()?.key, keys[1]);
+            d.pcm
+                .by_ref()
+                .take(PCM_BLOCK)
+                .any(|s| s.abs() > 0.001)
+                .then_some(())
+        })
+        .await;
+    assert!(controller.view().status.is_empty());
 }
 
 #[tokio::test]

@@ -63,13 +63,46 @@ pub(crate) enum Work {
     Report(Report),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoadFailure {
+    Output,
+    Media,
+    Offline,
+    Interrupted,
+    Playback,
+}
+
+impl LoadFailure {
+    fn from_audio(status: crate::player::Status) -> Self {
+        use crate::player::Status;
+        match status {
+            Status::Blocked => Self::Output,
+            Status::Media => Self::Media,
+            Status::Rejected => Self::Interrupted,
+            Status::Load | Status::Ok => Self::Playback,
+        }
+    }
+}
+
+pub(crate) enum MediaLoad {
+    Ready(AudioInput),
+    Failed(LoadFailure),
+}
+
+#[cfg(test)]
+impl From<Option<AudioInput>> for MediaLoad {
+    fn from(source: Option<AudioInput>) -> Self {
+        source.map_or(Self::Failed(LoadFailure::Playback), Self::Ready)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Waiting,
     Running,
     Anchored,
     Exhausted,
-    Failed,
+    Failed(LoadFailure),
 }
 
 struct Active {
@@ -83,7 +116,7 @@ struct Media {
     track_id: String,
     source: Option<AudioInput>,
     request: Option<MediaRequest>,
-    failed: Option<bool>, // whether the failed request was portable-only
+    failed: Option<(bool, LoadFailure)>, // whether the failed request was portable-only
 }
 
 struct Pending {
@@ -517,7 +550,7 @@ impl NativeV3 {
                 && self
                     .active
                     .as_ref()
-                    .is_some_and(|a| a.phase == Phase::Failed);
+                    .is_some_and(|a| matches!(a.phase, Phase::Failed(_)));
             if !retained || retry {
                 self.finish_waiting(SettlementStatus::Stale);
                 let mut anchor = current.position_ms;
@@ -702,13 +735,25 @@ impl NativeV3 {
         work
     }
 
+    #[cfg(test)]
     pub(crate) fn complete(
+        &mut self,
+        state: &State,
+        cx: Context<'_>,
+        audio: &mut Audio,
+        request: &MediaRequest,
+        source: Option<AudioInput>,
+    ) -> Vec<Work> {
+        self.complete_load(state, cx, audio, request, source.into())
+    }
+
+    pub(crate) fn complete_load(
         &mut self,
         _state: &State,
         cx: Context<'_>,
         audio: &mut Audio,
         request: &MediaRequest,
-        source: Option<AudioInput>,
+        load: MediaLoad,
     ) -> Vec<Work> {
         let mut work = Vec::new();
         if !self.enter(cx, audio, &mut work)
@@ -718,7 +763,12 @@ impl NativeV3 {
             return work;
         }
         let detached = matches!(cx.mode, Mode::Detached);
-        let source = source.filter(|s| !s.is_failed() && (!detached || !s.is_stream()));
+        let (source, failure) = match load {
+            MediaLoad::Ready(s) if s.is_failed() => (None, LoadFailure::Interrupted),
+            MediaLoad::Ready(s) if !detached || !s.is_stream() => (Some(s), LoadFailure::Playback),
+            MediaLoad::Ready(_) => (None, LoadFailure::Interrupted),
+            MediaLoad::Failed(reason) => (None, reason),
+        };
         if detached {
             self.natural(cx, audio, &mut work);
         }
@@ -729,23 +779,26 @@ impl NativeV3 {
         {
             if self.stream_handoff && request.portable_only && !request.preview {
                 self.stream_handoff = false;
-                if let Some(input) = source.as_ref().and_then(AudioInput::isolated)
-                    && let Some(active) = self.active.as_mut().filter(|a| {
-                        a.track_id.as_deref() == Some(request.id.as_str())
-                            && a.cursor.desired_playing
-                    })
-                {
-                    let facts = audio.facts();
-                    if audio.play(
-                        request.id.clone(),
-                        input,
-                        facts.elapsed,
-                        facts.duration,
-                        Authority::offline(),
-                    ) == crate::player::Status::Ok
-                    {
-                        active.phase = Phase::Running;
-                        active.run = audio.run_identity();
+                if let Some(active) = self.active.as_mut().filter(|a| {
+                    a.track_id.as_deref() == Some(request.id.as_str()) && a.cursor.desired_playing
+                }) {
+                    if let Some(input) = source.as_ref().and_then(AudioInput::isolated) {
+                        let facts = audio.facts();
+                        let result = audio.play(
+                            request.id.clone(),
+                            input,
+                            facts.elapsed,
+                            facts.duration,
+                            Authority::offline(),
+                        );
+                        if result == crate::player::Status::Ok {
+                            active.phase = Phase::Running;
+                            active.run = audio.run_identity();
+                        } else {
+                            active.phase = Phase::Failed(LoadFailure::from_audio(result));
+                        }
+                    } else if matches!(active.phase, Phase::Failed(LoadFailure::Interrupted)) {
+                        active.phase = Phase::Failed(failure);
                     }
                 }
             }
@@ -754,7 +807,10 @@ impl NativeV3 {
             if request.portable_only || matches!(cx.mode, Mode::Detached) {
                 slot.source = slot.source.take().and_then(|s| s.isolated());
             }
-            slot.failed = slot.source.is_none().then_some(request.portable_only);
+            slot.failed = slot
+                .source
+                .is_none()
+                .then_some((request.portable_only, failure));
         }
         if self.trial.is_some() {
             return work;
@@ -797,10 +853,22 @@ impl NativeV3 {
         })
     }
 
-    pub(crate) fn failed(&self) -> bool {
-        self.active
+    pub(crate) fn failure(&self, cursor: &Cursor) -> Option<LoadFailure> {
+        let active = self
+            .active
             .as_ref()
-            .is_some_and(|a| a.phase == Phase::Failed)
+            .filter(|a| a.cursor == *cursor && self.trial.is_none())?;
+        match active.phase {
+            Phase::Failed(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failed(&self) -> bool {
+        self.cursor()
+            .and_then(|cursor| self.failure(cursor))
+            .is_some()
     }
 
     /// Nothing private would be lost by returning the controls to this paused
@@ -810,7 +878,7 @@ impl NativeV3 {
             && self.active.as_ref().is_some_and(|active| {
                 active.track_id.is_some()
                     && active.cursor == shared.cursor
-                    && matches!(active.phase, Phase::Anchored | Phase::Failed)
+                    && matches!(active.phase, Phase::Anchored | Phase::Failed(_))
             })
             && audio.run_identity().is_none()
             && self.stable_primary(audio).is_none()
@@ -912,11 +980,13 @@ impl NativeV3 {
                 position_ms: elapsed,
                 ..base
             },
-            Action::Resume if !base.desired_playing || a.phase == Phase::Failed => Cursor {
-                desired_playing: true,
-                position_ms: elapsed,
-                ..base
-            },
+            Action::Resume if !base.desired_playing || matches!(a.phase, Phase::Failed(_)) => {
+                Cursor {
+                    desired_playing: true,
+                    position_ms: elapsed,
+                    ..base
+                }
+            }
             Action::Seek { position_ms } => Cursor {
                 position_ms,
                 ..base
@@ -1238,7 +1308,7 @@ impl NativeV3 {
             if row.is_some() {
                 Phase::Waiting
             } else {
-                Phase::Failed
+                Phase::Failed(LoadFailure::Playback)
             }
         } else {
             Phase::Anchored
@@ -1383,7 +1453,7 @@ impl NativeV3 {
             };
             if slot.source.as_ref().is_some_and(AudioInput::is_failed) {
                 slot.source = None;
-                slot.failed = Some(detached);
+                slot.failed = Some((detached, LoadFailure::Interrupted));
             }
             if (a.phase == Phase::Waiting && is_current || !is_current)
                 && slot
@@ -1393,7 +1463,10 @@ impl NativeV3 {
             {
                 slot.source = None;
             }
-            if slot.failed == Some(true) && !detached {
+            if slot
+                .failed
+                .is_some_and(|(portable, _)| portable && !detached)
+            {
                 slot.failed = None;
             }
             if slot.source.is_none() && slot.request.is_none() && slot.failed.is_none() {
@@ -1441,20 +1514,37 @@ impl NativeV3 {
                     a.phase = Phase::Running;
                     a.run = audio.run_identity();
                 } else {
-                    a.phase = Phase::Failed;
+                    a.phase = Phase::Failed(LoadFailure::from_audio(result));
                 }
-            } else if slot.is_none_or(|slot| slot.failed.is_some()) {
-                a.phase = Phase::Failed;
+            } else if let Some(reason) = slot.map_or(Some(LoadFailure::Playback), |s| {
+                s.failed.map(|(_, reason)| reason)
+            }) {
+                a.phase = Phase::Failed(reason);
             }
         }
-        if a.phase == Phase::Running
-            && (a.run != audio.run_identity() || audio.failure().is_some() || audio.was_fenced())
-        {
-            a.phase = Phase::Failed;
-            audio.cancel_crossfade();
-            self.fade = None;
+        if a.phase == Phase::Running {
+            let failure = if a.run != audio.run_identity() || audio.was_fenced() {
+                Some(LoadFailure::Interrupted)
+            } else {
+                audio.failure().map(|status| {
+                    let source_failure = slot.and_then(|s| s.failed).map(|(_, reason)| reason);
+                    if self.stream_handoff {
+                        LoadFailure::Interrupted
+                    } else {
+                        source_failure.unwrap_or_else(|| LoadFailure::from_audio(status))
+                    }
+                })
+            };
+            if let Some(reason) = failure {
+                a.phase = Phase::Failed(reason);
+                audio.cancel_crossfade();
+                self.fade = None;
+            }
         }
-        if detached && a.phase == Phase::Failed && a.cursor.desired_playing && !self.stream_handoff
+        if detached
+            && matches!(a.phase, Phase::Failed(_))
+            && a.cursor.desired_playing
+            && !self.stream_handoff
         {
             if self.skip_remaining > 0
                 && let Some(key) = successor(state, a.cursor.key, false).filter(|&key| key != 0)
@@ -1506,7 +1596,8 @@ impl NativeV3 {
         match a.phase {
             Phase::Waiting => {}
             Phase::Running if !audio.has_started() => {}
-            Phase::Failed => self.finish_waiting(SettlementStatus::Failed),
+            Phase::Failed(LoadFailure::Interrupted) => {}
+            Phase::Failed(_) => self.finish_waiting(SettlementStatus::Failed),
             _ => self.finish_waiting(SettlementStatus::Applied),
         }
     }
@@ -1562,7 +1653,8 @@ impl NativeV3 {
             },
             sampled_at_ms: cx.sampled_at_ms,
             status: match a.phase {
-                Phase::Failed => ObservationStatus::Failed,
+                Phase::Failed(LoadFailure::Interrupted) => ObservationStatus::Buffering,
+                Phase::Failed(_) => ObservationStatus::Failed,
                 Phase::Exhausted => ObservationStatus::Stopped,
                 Phase::Anchored if a.cursor.key == 0 => ObservationStatus::Stopped,
                 Phase::Anchored => ObservationStatus::Paused,
@@ -1743,6 +1835,21 @@ fn successor(state: &State, key: u64, natural: bool) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_output_block_is_not_a_recording_or_transport_failure() {
+        use crate::player::Status;
+        assert_eq!(
+            LoadFailure::from_audio(Status::Blocked),
+            LoadFailure::Output
+        );
+        assert_eq!(LoadFailure::from_audio(Status::Media), LoadFailure::Media);
+        assert_eq!(LoadFailure::from_audio(Status::Load), LoadFailure::Playback);
+        assert_eq!(
+            LoadFailure::from_audio(Status::Rejected),
+            LoadFailure::Interrupted
+        );
+    }
     use crate::socket::CommandBasis;
     use rodio::mixer::{MixerSource, mixer};
     use serde_json::json;

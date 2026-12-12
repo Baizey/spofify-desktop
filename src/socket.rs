@@ -241,7 +241,8 @@ impl Binding {
             self.play_start_authority.send_replace(());
         }
         if owner_changed {
-            self.report_sequence = 0;
+            // Keep the connection's report sequence monotonic even if a
+            // roster refresh temporarily removes this same owner generation.
             self.reconcile_basis = None;
             self.owner_generation = owner_generation;
         }
@@ -1178,32 +1179,43 @@ impl Signals {
         first: bool,
     ) -> Result<(), End> {
         let mut gate = self.order_gate.lock().expect("socket order admission gate");
-        if let EventKind::Snapshot(snapshot) = &kind {
-            let own_generation = owner_generation(&snapshot.owner, device);
+        if matches!(&kind, EventKind::Snapshot(_) | EventKind::Ownership(_)) {
             let mut binding = self.binding.lock();
-            if first
-                || binding
-                    .current
-                    .as_ref()
-                    .is_some_and(|b| b.transport == generation)
-            {
+            let bound = binding
+                .current
+                .as_ref()
+                .filter(|b| b.transport == generation);
+            let update = match &kind {
+                EventKind::Snapshot(s) if first || bound.is_some() => Some((
+                    s.session_id.clone(),
+                    owner_generation(&s.owner, &s.devices, device),
+                    Some(s.ordered_track_play),
+                )),
+                EventKind::Ownership(o) => bound.map(|b| {
+                    (
+                        b.session_id.clone(),
+                        owner_generation(&o.owner, &o.devices, device),
+                        None,
+                    )
+                }),
+                _ => None,
+            };
+            if let Some((room, own_generation, ordered_track_play)) = update {
                 self.binding
-                    .observe_owner(&mut binding, &snapshot.session_id, own_generation);
+                    .observe_owner(&mut binding, &room, own_generation);
                 if !first && let Some(b) = &mut binding.current {
-                    let session_rebound = b.session_id != snapshot.session_id;
+                    let session_rebound = b.session_id != room;
                     b.publish_owner(own_generation, session_rebound);
-                    if session_rebound {
-                        b.session_id.clone_from(&snapshot.session_id);
+                    b.session_id = room;
+                    if let Some(supported) = ordered_track_play {
+                        b.ordered_track_play = supported;
                     }
-                    b.ordered_track_play = snapshot.ordered_track_play;
                 }
+                // Publish authority before enqueueing its display projection.
+                // Retirement leaves the witness intact for a detached visit.
+                self.last_owner
+                    .send_replace(Some((generation, own_generation.is_some())));
             }
-            drop(binding);
-            // Publish authority before attempting to enqueue its display projection.
-            // Retirement leaves last_owner intact. A fresh hello must obtain the
-            // engine's claim before a new transport can replace it.
-            self.last_owner
-                .send_replace(Some((generation, own_generation.is_some())));
         }
         let permit = match self.events.try_reserve() {
             Ok(permit) => permit,
@@ -1222,7 +1234,7 @@ impl Signals {
             binding.current = Some(Binding::opening(
                 generation,
                 s,
-                owner_generation(&s.owner, device).is_some(),
+                owner_generation(&s.owner, &s.devices, device).is_some(),
             ));
             self.link.send_replace(Link::Connected(generation));
         }
@@ -1246,8 +1258,15 @@ impl Signals {
     }
 }
 
-fn owner_generation(owner: &Owner, device: &str) -> Option<u64> {
-    (owner.device_id.as_deref() == Some(device)).then_some(owner.generation)
+fn owner_generation(owner: &Owner, roster: &[Device], device: &str) -> Option<u64> {
+    (owner.device_id.as_deref() == Some(device) && playable_device(roster, device).is_some())
+        .then_some(owner.generation)
+}
+
+pub(crate) fn playable_device<'a>(roster: &'a [Device], id: &str) -> Option<&'a Device> {
+    let mut rows = roster.iter().filter(|row| row.device_id == id);
+    rows.next()
+        .filter(|row| row.can_play && rows.next().is_none())
 }
 
 impl Drop for Signals {
@@ -1936,7 +1955,7 @@ impl Connection {
         let result = Self {
             generation,
             id: snapshot.connection_id.clone(),
-            owner_generation: owner_generation(&snapshot.owner, device),
+            owner_generation: owner_generation(&snapshot.owner, &snapshot.devices, device),
             wire_outputs: WireOutputs::snapshot(&snapshot),
             ordered_track_play: snapshot.ordered_track_play,
             clock: Clock::default(),
@@ -1954,7 +1973,7 @@ impl Connection {
                 if !self.wire_outputs.observe_snapshot(&s) {
                     return Ok(());
                 }
-                self.owner_generation = owner_generation(&s.owner, device);
+                self.owner_generation = owner_generation(&s.owner, &s.devices, device);
                 self.ordered_track_play = s.ordered_track_play;
                 EventKind::Snapshot(s)
             }
@@ -1962,6 +1981,7 @@ impl Connection {
                 if !self.wire_outputs.observe_ownership(&o) {
                     return Ok(());
                 }
+                self.owner_generation = owner_generation(&o.owner, &o.devices, device);
                 EventKind::Ownership(o)
             }
             Incoming::State(s) => {
@@ -2188,6 +2208,15 @@ mod play_start_tests {
     }
 
     fn snapshot(generation: u64, device_id: Option<String>) -> Snapshot {
+        let devices = device_id
+            .iter()
+            .map(|id| Device {
+                device_id: id.clone(),
+                name: id.clone(),
+                can_play: true,
+                device_kind: DeviceKind::Desktop,
+            })
+            .collect();
         Snapshot {
             session_id: "session".into(),
             connection_id: "conn".into(),
@@ -2197,7 +2226,7 @@ mod play_start_tests {
                 generation,
                 device_id,
             },
-            devices: Vec::new(),
+            devices,
             player: State::default(),
             observation: None,
             server_time_ms: 0,
@@ -2257,6 +2286,37 @@ mod play_start_tests {
         assert!(!socket.play_start_live(transport, 3)());
         receive.signals.retire(Link::Disconnected);
         assert!(!current());
+    }
+
+    #[tokio::test]
+    async fn roster_loss_fences_authority_before_the_actor_and_does_not_revive_old_runs() {
+        let api = Api::new(crate::api::Origin::parse("http://127.0.0.1:1").unwrap()).unwrap();
+        let (socket, peer) = Socket::test_peer(api.test_session(), 0);
+        let opening = snapshot(3, Some("desk".into()));
+        let mut receive = peer.begin_receive(&socket, opening.clone(), "desk");
+        let transport = receive.generation();
+        let live = socket.play_start_live(transport, 3);
+        let owner_live = socket.play_start_owner_live(transport, 3);
+        assert!(live() && owner_live());
+        let mut blocked = opening.devices.clone();
+        blocked[0].can_play = false;
+        for (devices, expected) in [(blocked, false), (opening.devices, true)] {
+            receive
+                .connection
+                .receive(
+                    Incoming::Ownership(Ownership {
+                        owner: opening.owner.clone(),
+                        devices,
+                    }),
+                    "desk",
+                    &receive.signals,
+                )
+                .unwrap();
+            assert_eq!(socket.last_owner(transport), Some(expected));
+            assert_eq!(socket.play_start_live(transport, 3)(), expected);
+            assert!(!live() && !owner_live());
+        }
+        assert_eq!(socket.events.len(), 3); // None of these has reached the actor.
     }
 
     #[tokio::test]

@@ -181,9 +181,10 @@ impl State {
         struct OnExit<'a>(&'a State);
         impl Drop for OnExit<'_> {
             fn drop(&mut self) {
-                // A decoder panic must not leave the consumer loading forever.
+                // An internal decoder panic is a playback failure, not
+                // evidence that the source recording was bad.
                 if thread::panicking() {
-                    self.0.publish(MEDIA);
+                    self.0.publish(LOAD);
                 }
                 #[cfg(test)]
                 self.0.worker_exited.store(true, Ordering::Release);

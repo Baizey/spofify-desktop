@@ -191,12 +191,12 @@ enum Reply {
     Media {
         epoch: u64,
         request: native::MediaRequest,
-        source: Option<crate::audio_input::AudioInput>,
+        source: native::MediaLoad,
     },
     PlayStartMedia {
         epoch: u64,
         token: u64,
-        source: Option<crate::audio_input::AudioInput>,
+        source: native::MediaLoad,
     },
     OfflineMedia {
         epoch: u64,
@@ -297,7 +297,7 @@ impl Engine {
             return 0;
         };
         let mut cap = lyric_seek_before_ms(state.current().map_or(0.0, |row| row.duration));
-        if self.online.is_owner(&self.device_id)
+        if self.online.owns_output(&self.device_id)
             && let Some(audio) = &self.audio
         {
             let decoded = lyric_seek_before_ms(audio.facts().duration);
@@ -751,6 +751,9 @@ impl Engine {
     }
     fn set_offline(&mut self, offline: bool) {
         self.offline = offline;
+        if offline {
+            self.abandon_interrupted_route();
+        }
         if self.audio.is_none()
             && let Some(a) = &self.account
         {
@@ -1955,7 +1958,7 @@ impl Engine {
                 p.playing = facts.playing;
             }
             p.status = match self.local_status {
-                Status::Load => "Saved audio could not be loaded.",
+                Status::Load => "Saved playback could not start.",
                 Status::Media => "This desktop could not decode or seek the saved audio.",
                 Status::Blocked => "Audio output is unavailable on this desktop.",
                 _ => p.status,
