@@ -86,6 +86,14 @@ impl ApiError {
         // 429 can mean Retry-After exceeded its budget; don't start it again.
         !self.expired && self.can_retry_restore()
     }
+
+    pub(crate) fn interrupts_media(self) -> bool {
+        self.expired || self == OFFLINE || self == NETWORK || self.can_retry_restore()
+    }
+
+    pub(crate) fn identifies_unavailable_audio(self) -> bool {
+        matches!(self.status, 404 | 410)
+    }
 }
 
 const INVALID_ORIGIN: ApiError =

@@ -25,6 +25,63 @@ use std::{
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const EVENT_DRAIN_LIMIT: usize = 16;
 const PLAY_START_LIMIT: Duration = Duration::from_secs(5);
+const MEDIA_READ_BACKOFF: Duration = Duration::from_millis(250);
+
+fn online_load_failure(err: crate::api::ApiError) -> native::LoadFailure {
+    use native::LoadFailure;
+    if err.interrupts_media() {
+        LoadFailure::Interrupted
+    } else if err.identifies_unavailable_audio() {
+        LoadFailure::Media
+    } else {
+        LoadFailure::Playback
+    }
+}
+
+async fn load_media(
+    api: &Arc<crate::api::Api>,
+    session: &crate::api::Session,
+    verify_slot: Arc<tokio::sync::Semaphore>,
+    track_id: &str,
+    portable_only: bool,
+) -> native::MediaLoad {
+    use native::{LoadFailure, MediaLoad};
+    if portable_only {
+        return match offline::read_verified(
+            api.clone(),
+            session.clone(),
+            verify_slot,
+            track_id.into(),
+            || OfflineStore::open_existing()?.ok_or(offline::Error::NotDownloaded),
+        )
+        .await
+        {
+            Ok((_, input)) => MediaLoad::Ready(input.source),
+            Err(offline::Error::NotDownloaded) => MediaLoad::Failed(LoadFailure::Offline),
+            Err(offline::Error::Cancelled | offline::Error::Offline) => {
+                MediaLoad::Failed(LoadFailure::Interrupted)
+            }
+            Err(offline::Error::UnsupportedAudio | offline::Error::InvalidMedia) => {
+                MediaLoad::Failed(LoadFailure::Media)
+            }
+            Err(_) => MediaLoad::Failed(LoadFailure::Playback),
+        };
+    }
+    let mode = session.network_changes();
+    let stamp = *mode.borrow();
+    let mut result = offline::online_media(api, session, verify_slot.clone(), track_id).await;
+    if result.as_ref().is_err_and(|e| e.can_retry_offline_read()) {
+        tokio::time::sleep(MEDIA_READ_BACKOFF).await;
+        if *mode.borrow() != stamp {
+            return MediaLoad::Failed(LoadFailure::Interrupted);
+        }
+        result = offline::online_media(api, session, verify_slot, track_id).await;
+    }
+    match result {
+        Ok(media) => MediaLoad::Ready(media.source),
+        Err(err) => MediaLoad::Failed(online_load_failure(err)),
+    }
+}
 
 fn device_kind_glyph(kind: socket::DeviceKind) -> &'static str {
     match kind {
@@ -76,6 +133,7 @@ pub(super) struct Online {
     connection_id: String,
     pub detached: bool,
     pub(super) detached_owner: bool,
+    interrupted_route: Option<socket::ReattachBasis>,
     pub superseded: bool,
     gap: bool,
     repair_sent: bool,
@@ -87,7 +145,7 @@ pub(super) struct Online {
     pub native: native::NativeV3,
     primary: Option<(native::MediaRequest, tokio::task::JoinHandle<()>)>,
     preview: Option<(native::MediaRequest, tokio::task::JoinHandle<()>)>,
-    claim_media: [Option<(native::MediaRequest, Option<AudioInput>)>; 2],
+    completed_media: [Option<(native::MediaRequest, native::MediaLoad)>; 2],
     start_load: Option<PlayStartLoad>,
     start_load_adopted: Option<(u64, native::MediaRequest)>,
 }
@@ -190,10 +248,11 @@ impl Online {
     }
     fn reachable_output(&self) -> Option<&socket::Device> {
         let owner = self.projection.owner()?.device_id.as_deref()?;
-        self.projection
-            .devices()
-            .iter()
-            .find(|device| device.device_id == owner && device.can_play)
+        socket::playable_device(self.projection.devices(), owner)
+    }
+    pub(super) fn owns_output(&self, device: &str) -> bool {
+        self.reachable_output()
+            .is_some_and(|row| row.device_id == device)
     }
     pub fn wants_pause(&self) -> bool {
         // A disconnected owner can retain its lease and cursor for reattachment.
@@ -208,7 +267,8 @@ impl Online {
             )
     }
     pub fn cancel_loads(&mut self) {
-        self.claim_media = Default::default();
+        self.interrupted_route = None;
+        self.completed_media = Default::default();
         self.start_load_adopted = None;
         self.cancel_start_load(None);
         for (_, task) in self.primary.take().into_iter().chain(self.preview.take()) {
@@ -393,20 +453,53 @@ impl Engine {
             self.apply_event(event);
         }
         self.finish_picker_transfer();
-        self.restore_paused_shared_transport();
+        self.restore_shared_transport();
+        self.apply_completed_media();
     }
 
-    fn restore_paused_shared_transport(&mut self) {
-        // A live room alone doesn't retire independent playback. Rejoin only
-        // when there is no private playback to preserve, and going back to the
-        // confirmed room changes neither the queue nor its paused cursor. The
-        // next Play is a new intent; nothing from the detached queue is sent.
+    pub(super) fn abandon_interrupted_route(&mut self) {
+        self.online.interrupted_route = None;
+    }
+
+    fn can_restore_interrupted_route(&self, shared: &State) -> bool {
+        let online = &self.online;
+        let (Some(basis), Some(cursor), Some(owner), Some(local)) = (
+            &online.interrupted_route,
+            online.native.cursor(),
+            online.projection.owner(),
+            online.native.state(),
+        ) else {
+            return false;
+        };
+        let same_tenure = owner.generation == basis.generation
+            && online.projection.revision() == basis.revision
+            && online.owns_output(&self.device_id);
+        let follows_handoff = owner.generation > basis.generation
+            && online.reachable_output().is_some()
+            && !online.owns_output(&self.device_id);
+        online.projection.session_id() == Some(basis.session_id.as_str())
+            && (same_tenure || follows_handoff)
+            && shared.cursor.occurrence == basis.occurrence
+            && cursor.key == shared.cursor.key
+            && cursor.occurrence == shared.cursor.occurrence
+            && local.queue == shared.queue
+            && online.native.failure(cursor) == Some(native::LoadFailure::Offline)
+    }
+
+    fn restore_shared_transport(&mut self) {
+        // Rejoin when private state is an identical pause, or an untouched
+        // shared visit was interrupted and has no portable source. The latter
+        // follows the confirmed output, never selecting or replaying a command.
         if self.online.detached_owner
             && self.online.picker_transfer.is_none()
             && self.local_store.is_none()
             && let Some(generation) = self.online_generation()
+            && (self.online.reachable_output().is_some()
+                || socket::playable_device(self.online.projection.devices(), &self.device_id)
+                    .is_some())
             && let (Some(shared), Some(audio)) = (self.online.projection.confirmed(), &self.audio)
-            && self.online.native.can_yield_paused(shared, audio)
+            && (self.online.native.can_yield_paused(shared, audio)
+                || self.can_restore_interrupted_route(shared))
             && let Some(socket) = &self.socket
             && socket.when_ingress_caught_up(generation, || {
                 // Commit the route change before releasing the ingress gate;
@@ -417,7 +510,7 @@ impl Engine {
         {
             self.retire_private_audio();
             // Clear the retired native failure and bind to confirmed intent,
-            // not the optimistic controller. A paused snapshot cannot start.
+            // never to the optimistic controller or detached cursor.
             self.drive_native(NativeEvent::Snapshot);
         }
     }
@@ -448,7 +541,7 @@ impl Engine {
             if eligible && !self.private_audio() {
                 self.online.detached_owner = !self.online.gap
                     && !demoted
-                    && self.online.is_owner(&self.device_id)
+                    && self.online.owns_output(&self.device_id)
                     && self
                         .online
                         .native
@@ -456,6 +549,19 @@ impl Engine {
                         .is_some_and(|state| !state.queue.is_empty());
                 self.online.detached = self.online.detached_owner;
                 if self.online.detached_owner {
+                    if !self.offline
+                        && let Some(cursor) = self
+                            .online
+                            .projection
+                            .confirmed()
+                            .map(|state| &state.cursor)
+                        && cursor.desired_playing
+                        && self.online.native.cursor().is_some_and(|local| {
+                            local.key == cursor.key && local.occurrence == cursor.occurrence
+                        })
+                    {
+                        self.online.interrupted_route = self.online.projection.reattach_basis();
+                    }
                     // The current run still owns its final PCM sample here.
                     // The very next detached tick (or a queued event) may
                     // advance at EOF and replace that occurrence.
@@ -537,7 +643,8 @@ impl Engine {
         match event.kind {
             EventKind::Snapshot(snapshot) => {
                 let fresh = self.online.transport != Some(generation);
-                let owns = snapshot.owner.device_id.as_deref() == Some(self.device_id.as_str());
+                let owns = snapshot.owner.device_id.as_deref() == Some(self.device_id.as_str())
+                    && socket::playable_device(&snapshot.devices, &self.device_id).is_some();
                 let offered = fresh.then(|| self.online.claim_offer.take()).flatten();
                 let resolving = self.online.claim_pending.take();
                 let newer_cursor = offered
@@ -631,7 +738,17 @@ impl Engine {
                             self.retire_saved_claim();
                             self.drive_native(NativeEvent::OpeningState(command.as_ref()));
                         } else {
-                            self.drive_native(NativeEvent::State(command.as_ref()));
+                            // Recovery can acknowledge a Play/Jump with a
+                            // metadata echo; only its generation snapshot
+                            // authorizes the new cursor or any native start.
+                            let executable = command.as_ref().filter(|command| {
+                                cursor_changed
+                                    || !matches!(
+                                        command.action,
+                                        socket::Action::Play { .. } | socket::Action::Jump { .. }
+                                    )
+                            });
+                            self.drive_native(NativeEvent::State(executable));
                         }
                         if self
                             .online
@@ -653,7 +770,7 @@ impl Engine {
                         .projection
                         .owner()
                         .is_some_and(|owner| owner.generation == execute.generation)
-                    && self.online.is_owner(&self.device_id)
+                    && self.online.owns_output(&self.device_id)
                 {
                     if self.online.claim_pending.take().is_some() {
                         self.retire_saved_claim();
@@ -687,12 +804,29 @@ impl Engine {
                 }
             }
             EventKind::Ownership(update) => {
-                if self.online.projection.apply_ownership(update).needs_sync() {
+                let owned = self.online.owns_output(&self.device_id);
+                let outcome = self.online.projection.apply_ownership(update);
+                if outcome.needs_sync() {
                     self.online.gap = true;
                     self.repair(generation);
                 }
-                self.update_bulk_device();
-                self.drive_native(NativeEvent::Tick);
+                if outcome.applied() {
+                    self.update_bulk_device();
+                    let owns = self.online.owns_output(&self.device_id);
+                    if owned && !owns {
+                        self.cancel_play_start(None);
+                        if self.online.claim_pending.take().is_some() {
+                            self.retire_saved_claim();
+                        }
+                    }
+                    // A same-tenure roster rebind has no new player snapshot.
+                    // Re-admit only the already-confirmed visit on that binding.
+                    self.drive_native(if owns && !owned {
+                        NativeEvent::Snapshot
+                    } else {
+                        NativeEvent::Tick
+                    });
+                }
             }
             EventKind::Offer(offer) => {
                 // Acceptance means we can assume the role, not that audio can
@@ -719,6 +853,10 @@ impl Engine {
                     // response. Do not publish or execute a terminal echo twice.
                     return;
                 }
+                let is_select = matches!(
+                    self.online.projection.pending_action(&result.id),
+                    Some(socket::Action::Select { .. })
+                );
                 let applied = self.online.projection.apply_result(result.clone());
                 if let Some(pending) = self.online.picker_transfer.as_mut()
                     && pending.id == result.id
@@ -739,8 +877,18 @@ impl Engine {
                 }
                 if applied {
                     self.action_status = match result.status {
+                        socket::ResultStatus::Failed | socket::ResultStatus::Unavailable
+                            if is_select =>
+                        {
+                            "Could not switch playback output."
+                        }
                         socket::ResultStatus::Failed => "Playback could not be changed.",
-                        socket::ResultStatus::Unavailable => "Playback is unavailable.",
+                        socket::ResultStatus::Unavailable
+                            if self.online.reachable_output().is_none() =>
+                        {
+                            "No playback output is connected."
+                        }
+                        socket::ResultStatus::Unavailable => "Playback could not be changed.",
                         _ => "",
                     };
                 }
@@ -954,14 +1102,6 @@ impl Engine {
                 self.drive_native(NativeEvent::Tick);
             }
         }
-        if self.online.claim_pending.is_none() {
-            for (request, source) in std::mem::take(&mut self.online.claim_media)
-                .into_iter()
-                .flatten()
-            {
-                self.apply_media(request, source);
-            }
-        }
         if let Some(generation) = self.transport_generation() {
             if self.personal.account_refresh_due(self.epoch, generation)
                 && let Some(socket) = &self.socket
@@ -978,7 +1118,7 @@ impl Engine {
             self.repair(generation);
         }
         if let Some(generation) = self.online_generation()
-            && self.online.is_owner(&self.device_id)
+            && self.online.owns_output(&self.device_id)
         {
             if self.online.refresh_at.is_none_or(|at| Instant::now() >= at)
                 && let Some(owner) = self.online.projection.owner()
@@ -994,7 +1134,7 @@ impl Engine {
     pub(super) fn current_claim(&mut self) -> Claim {
         let local = if self.local_store.is_some() {
             self.saved_claim()
-        } else if self.online.detached || self.online.is_owner(&self.device_id) {
+        } else if self.online.detached || self.online.owns_output(&self.device_id) {
             self.audio
                 .as_ref()
                 .and_then(|audio| self.online.native.detached_snapshot(audio))
@@ -1290,7 +1430,7 @@ impl Engine {
 
     pub(super) fn defer_online_trial_pause(&mut self) -> bool {
         if self.online_generation().is_some()
-            && self.online.is_owner(&self.device_id)
+            && self.online.owns_output(&self.device_id)
             && !self.private_audio()
             && let Some(audio) = &mut self.audio
             && self.online.native.defer_trial_pause(audio)
@@ -1309,7 +1449,7 @@ impl Engine {
         let projection = &self.online.projection;
         if self.online_generation() != Some(transport)
             || self.private_audio()
-            || !self.online.is_owner(&self.device_id)
+            || !self.online.owns_output(&self.device_id)
         {
             return;
         }
@@ -1337,7 +1477,7 @@ impl Engine {
 
     fn play_start_owner(&self, transport: Generation, start: &socket::PlayStart) -> bool {
         self.online_generation() == Some(transport)
-            && self.online.is_owner(&self.device_id)
+            && self.online.owns_output(&self.device_id)
             && self
                 .online
                 .projection
@@ -1382,22 +1522,7 @@ impl Engine {
         static TOKENS: AtomicU64 = AtomicU64::new(0);
         let token = TOKENS.fetch_add(1, Ordering::Relaxed);
         let task = tokio::spawn(async move {
-            let get = async {
-                if local_only {
-                    offline::read_verified(api, session, slot, track_id, || {
-                        OfflineStore::open_existing()?.ok_or(offline::Error::NotDownloaded)
-                    })
-                    .await
-                    .ok()
-                    .map(|(_, input)| input.source)
-                } else {
-                    offline::online_media(&api, &session, slot, &track_id)
-                        .await
-                        .ok()
-                        .map(|media| media.source)
-                }
-            };
-            let source = get.await;
+            let source = load_media(&api, &session, slot, &track_id, local_only).await;
             let _ = replies
                 .send(Reply::PlayStartMedia {
                     epoch,
@@ -1440,7 +1565,8 @@ impl Engine {
         }
     }
 
-    pub(super) fn complete_play_start(&mut self, token: u64, source: Option<AudioInput>) {
+    pub(super) fn complete_play_start(&mut self, token: u64, source: impl Into<native::MediaLoad>) {
+        let source = source.into();
         self.drain_online_events(None);
         if self
             .online
@@ -1458,7 +1584,7 @@ impl Engine {
             .as_ref()
             .is_some_and(|load| load.token == token)
             && let Some(load) = self.online.start_load.take()
-            && let Some(source) = source
+            && let native::MediaLoad::Ready(source) = source
         {
             self.render_play_start(load.transport, load.start, load.deadline, source);
         }
@@ -1515,33 +1641,58 @@ impl Engine {
             // A fresh private intent supersedes the visit's pending transfer,
             // including edits that leave the same occurrence and cursor key.
             self.online.picker_transfer = None;
+            self.abandon_interrupted_route();
             self.drive_native(NativeEvent::Detached(action));
         }
     }
     pub(super) fn complete_online(
         &mut self,
         request: native::MediaRequest,
-        source: Option<AudioInput>,
+        source: impl Into<native::MediaLoad>,
     ) {
         self.drain_online_events(None);
-        if self.online.claim_pending.is_some() {
-            let slot = if request.preview {
-                &self.online.preview
-            } else {
-                &self.online.primary
-            };
-            if slot
-                .as_ref()
-                .is_some_and(|(current, _)| *current == request)
-            {
-                let index = usize::from(request.preview);
-                self.online.claim_media[index] = Some((request, source));
-            }
+        let slot = if request.preview {
+            &self.online.preview
         } else {
-            self.apply_media(request, source);
+            &self.online.primary
+        };
+        if slot
+            .as_ref()
+            .is_some_and(|(current, _)| *current == request)
+        {
+            let index = usize::from(request.preview);
+            self.online.completed_media[index] = Some((request, source.into()));
+            self.apply_completed_media();
         }
     }
-    fn apply_media(&mut self, request: native::MediaRequest, source: Option<AudioInput>) {
+
+    fn apply_completed_media(&mut self) {
+        if self.online.claim_pending.is_some() || self.online.gap {
+            return;
+        }
+        for (index, completion) in std::mem::take(&mut self.online.completed_media)
+            .into_iter()
+            .enumerate()
+        {
+            let Some((request, source)) = completion else {
+                continue;
+            };
+            let mut ready = None;
+            if request.portable_only {
+                ready = Some((request, source));
+            } else if let (Some(generation), Some(socket)) = (self.online.transport, &self.socket) {
+                let mut pending = Some((request, source));
+                if !socket.when_ingress_caught_up(generation, || ready = pending.take()) {
+                    self.online.completed_media[index] = pending;
+                }
+            }
+            if let Some((request, source)) = ready {
+                self.apply_media(request, source);
+            }
+        }
+    }
+
+    fn apply_media(&mut self, request: native::MediaRequest, source: native::MediaLoad) {
         let slot = if request.preview {
             &mut self.online.preview
         } else {
@@ -1552,7 +1703,7 @@ impl Engine {
         }
         *slot = None;
         self.drive_native(NativeEvent::Media(&request, source));
-        self.restore_paused_shared_transport();
+        self.restore_shared_transport();
     }
     pub(super) fn drive_native(&mut self, event: NativeEvent<'_>) {
         if matches!(event, NativeEvent::Tick)
@@ -1583,20 +1734,20 @@ impl Engine {
         let known_demoted = connected
             .and_then(|generation| self.socket.as_ref()?.last_owner(generation))
             == Some(false);
-        let mode = if connected.is_some() && !known_demoted && self.online.is_owner(&self.device_id)
-        {
-            native::Mode::Owner {
-                connection_id: &self.online.connection_id,
-            }
-        } else if self.online.detached
-            && connected.is_none()
-            && !self.online.superseded
-            && !self.online.gap
-        {
-            native::Mode::Detached
-        } else {
-            native::Mode::Follower
-        };
+        let mode =
+            if connected.is_some() && !known_demoted && self.online.owns_output(&self.device_id) {
+                native::Mode::Owner {
+                    connection_id: &self.online.connection_id,
+                }
+            } else if self.online.detached
+                && connected.is_none()
+                && !self.online.superseded
+                && !self.online.gap
+            {
+                native::Mode::Detached
+            } else {
+                native::Mode::Follower
+            };
         let Some(state) = self.online.projection.confirmed() else {
             return;
         };
@@ -1631,7 +1782,7 @@ impl Engine {
             NativeEvent::Media(request, source) => self
                 .online
                 .native
-                .complete(state, cx, audio, request, source),
+                .complete_load(state, cx, audio, request, source),
             NativeEvent::Detached(action) => {
                 self.online.native.act_detached(action, state, cx, audio)
             }
@@ -1680,20 +1831,14 @@ impl Engine {
                     };
                     let request_for_task = request.clone();
                     let task = tokio::spawn(async move {
-                        let id = request_for_task.id.clone();
-                        let source = if connected {
-                            offline::online_media(&api, &session, verify_slot, &id)
-                                .await
-                                .ok()
-                                .map(|media| media.source)
-                        } else {
-                            offline::read_verified(api, session, verify_slot, id, || {
-                                OfflineStore::open_existing()?.ok_or(offline::Error::NotDownloaded)
-                            })
-                            .await
-                            .ok()
-                            .map(|(_, input)| input.source)
-                        };
+                        let source = load_media(
+                            &api,
+                            &session,
+                            verify_slot,
+                            &request_for_task.id,
+                            !connected,
+                        )
+                        .await;
                         let _ = replies
                             .send(Reply::Media {
                                 epoch,
@@ -1822,7 +1967,7 @@ impl Engine {
                 id: d.device_id.clone().into(),
                 name: d.name.clone().into(),
                 glyph: device_kind_glyph(d.device_kind).into(),
-                selected: Some(d.device_id.as_str()) == owner,
+                selected: active.is_some_and(|active| active.device_id == d.device_id),
                 available: true,
                 can_play: d.can_play,
             })
@@ -1892,16 +2037,14 @@ impl Engine {
                 }
             }
         }
-        if self.online.detached || self.online.is_owner(&self.device_id) {
-            if p.status.is_empty() && self.online.native.failed() {
-                p.status = if self.online.detached {
-                    if self.network_allowed() && matches!(self.link(), Link::Connected(_)) {
-                        "Audio unavailable for local playback."
-                    } else {
-                        "Audio unavailable offline."
-                    }
-                } else {
-                    "Audio could not start on this desktop."
+        if self.online.detached || self.online.owns_output(&self.device_id) {
+            if let Some(failure) = self.online.native.failure(cursor) {
+                p.status = match failure {
+                    native::LoadFailure::Output => "Audio output is unavailable on this desktop.",
+                    native::LoadFailure::Media => "Audio could not be loaded.",
+                    native::LoadFailure::Offline => "This track is not downloaded.",
+                    native::LoadFailure::Interrupted => "Playback was interrupted.",
+                    native::LoadFailure::Playback => "Playback could not start.",
                 };
             }
             if let Some(audio) = &self.audio
@@ -1932,7 +2075,7 @@ impl Engine {
                 p.playing = actual.playing();
                 p.elapsed = actual.position_ms as f64 / 1000.0;
                 if p.status.is_empty() && actual.status == Some(socket::ObservationStatus::Failed) {
-                    p.status = "Audio could not start on the selected device.";
+                    p.status = "Playback could not start on the selected device.";
                 }
             }
         }
@@ -1964,7 +2107,7 @@ pub(super) enum NativeEvent<'a> {
     State(Option<&'a socket::Command>),
     OpeningState(Option<&'a socket::Command>),
     Execute(&'a socket::Command),
-    Media(&'a native::MediaRequest, Option<AudioInput>),
+    Media(&'a native::MediaRequest, native::MediaLoad),
     Detached(socket::Action),
 }
 
@@ -2013,6 +2156,15 @@ mod tests {
         data.into()
     }
 
+    fn test_output(device: &str) -> socket::Device {
+        socket::Device {
+            device_id: device.into(),
+            name: device.into(),
+            can_play: true,
+            device_kind: socket::DeviceKind::Desktop,
+        }
+    }
+
     const START_TRANSPORT: Generation = 11;
 
     fn start_event(kind: EventKind) -> Event {
@@ -2041,7 +2193,11 @@ mod tests {
         );
         audio.use_test_output(mixer, "cached".into(), wav());
         e.audio = Some(audio);
-        let (socket, mut peer) = socket::Socket::test_peer(session, START_TRANSPORT);
+        let (socket, mut peer) = socket::Socket::test_peer_with_capacity(
+            session,
+            START_TRANSPORT,
+            EVENT_DRAIN_LIMIT + 1,
+        );
         e.socket = Some(socket);
         let snap = socket::Snapshot {
             session_id: "room".into(),
@@ -2113,6 +2269,295 @@ mod tests {
                 "basis":{"sessionId":"room", "generation":1, "revision":revision - 1},
                 "action":{"type":"play", "selection":{"kind":"track", "track":{"id":"cached"}}}}
         })).unwrap()
+    }
+
+    fn roster_snapshot(e: &Engine, owner: Option<&str>, generation: u64) -> socket::Snapshot {
+        socket::Snapshot {
+            session_id: "room".into(),
+            connection_id: "binding".into(),
+            ordered_track_play: false,
+            revision: 2,
+            owner: socket::Owner {
+                generation,
+                device_id: owner.map(str::to_owned),
+            },
+            devices: vec![
+                test_output(&e.device_id),
+                test_output("phone"),
+                test_output("laptop"),
+            ],
+            player: serde_json::from_value(serde_json::json!({
+                "queue":[{"id":"same", "key":1, "order":1, "intent":"low"},
+                         {"id":"same", "key":2, "order":2, "intent":"low"}],
+                "cursor":{"key":1, "occurrence":"original", "positionMs":0, "desiredPlaying":false},
+                "repeat":"off", "shuffle":false, "collectionFirst":0
+            }))
+            .unwrap(),
+            observation: None,
+            server_time_ms: 1,
+        }
+    }
+
+    fn next_command(peer: &mut socket::TestPeer) -> Option<serde_json::Value> {
+        std::iter::from_fn(|| peer.read()).find(|frame| frame["type"] == "command")
+    }
+
+    fn receipt(command: &serde_json::Value, revision: u64, status: socket::ResultStatus) -> Event {
+        start_event(EventKind::Result(socket::CommandResult {
+            id: command["id"].as_str().unwrap().into(),
+            revision,
+            status,
+        }))
+    }
+
+    #[tokio::test]
+    async fn exact_queue_jump_waits_for_the_recovery_grant_and_is_not_replayed() {
+        let (mut e, mut peer, mut pcm) = start_fixture();
+        e.local_read_slot = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut snapshot = roster_snapshot(&e, Some("phone"), 2);
+        snapshot
+            .devices
+            .retain(|device| device.device_id != "phone");
+        peer.set_opening_snapshot(&snapshot, false);
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(snapshot.clone()))));
+        e.online_action(Action::Jump(2));
+        let jump = next_command(&mut peer).unwrap();
+        assert_eq!(jump["action"], serde_json::json!({"type":"jump", "key":2}));
+        assert_eq!(e.online.visible().unwrap().cursor.key, 2);
+        assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+
+        let reflection = socket::StateUpdate {
+            generation: 2,
+            revision: 3,
+            delta: socket::PlayerDelta {
+                repeat: Some(snapshot.player.repeat),
+                ..Default::default()
+            },
+            command: Some(serde_json::from_value(jump.clone()).unwrap()),
+        };
+        e.tick_with_event(Some(start_event(EventKind::State(reflection.clone()))));
+        assert_eq!(e.online.projection.confirmed().unwrap().cursor.key, 1);
+        assert!(e.online.primary.is_none());
+        assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+
+        snapshot.owner = socket::Owner {
+            generation: 3,
+            device_id: Some(e.device_id.clone()),
+        };
+        snapshot.revision = 4;
+        snapshot.player.cursor = socket::Cursor {
+            key: 2,
+            occurrence: Some("recovered".into()),
+            desired_playing: true,
+            position_ms: 0,
+        };
+        peer.set_owner_generation(Some(3));
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(snapshot.clone()))));
+        let request = e.online.primary.as_ref().unwrap().0.clone();
+        e.complete_online(request, Some(wav().into()));
+        assert!(pcm.by_ref().take(80).any(|s| s != 0.0));
+        let run = e.audio.as_ref().unwrap().run_identity();
+        e.tick_with_event(Some(receipt(&jump, 4, socket::ResultStatus::Applied)));
+        e.tick_with_event(Some(start_event(EventKind::State(reflection))));
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(snapshot))));
+        e.tick_with_event(Some(receipt(&jump, 4, socket::ResultStatus::Applied)));
+        assert_eq!(e.online.native.cursor().unwrap().key, 2);
+        assert_eq!(e.audio.as_ref().unwrap().run_identity(), run);
+        assert!(next_command(&mut peer).is_none());
+        assert!(e.player_view().status.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ambiguous_unavailable_and_disconnect_do_not_replay_over_handoff() {
+        for status in [None, Some(socket::ResultStatus::Unavailable)] {
+            let (mut e, mut peer, mut pcm) = start_fixture();
+            let old = roster_snapshot(&e, Some("phone"), 2);
+            e.tick_with_event(Some(start_event(EventKind::Snapshot(old))));
+            e.online_action(Action::Jump(2));
+            let first = next_command(&mut peer).unwrap();
+            if let Some(status) = status {
+                e.tick_with_event(Some(receipt(&first, 2, status)));
+            } else {
+                peer.link.send_replace(Link::Disconnected);
+                e.tick();
+                peer.link.send_replace(Link::Connected(START_TRANSPORT));
+            }
+            let handoff = roster_snapshot(&e, Some("laptop"), 3);
+            e.tick_with_event(Some(start_event(EventKind::Snapshot(handoff))));
+            assert!(next_command(&mut peer).is_none());
+            assert!(!e.player_view().status.contains("Audio"));
+            assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+        }
+    }
+
+    #[tokio::test]
+    async fn roster_loss_revokes_local_output_and_same_tenure_rebind_restores_the_visit() {
+        let (mut e, mut peer, mut pcm) = start_fixture();
+        e.local_read_slot = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut snapshot = roster_snapshot(&e, Some("owner"), 1);
+        snapshot.player.cursor.desired_playing = true;
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(snapshot.clone()))));
+        let old = e.online.primary.as_ref().unwrap().0.clone();
+        for _ in 0..EVENT_DRAIN_LIMIT {
+            peer.events
+                .try_send(start_event(EventKind::SampleClock(Default::default())))
+                .unwrap();
+        }
+        let mut ineligible = test_output("owner");
+        ineligible.can_play = false;
+        peer.events
+            .try_send(start_event(EventKind::Ownership(socket::Ownership {
+                owner: snapshot.owner.clone(),
+                devices: vec![ineligible, test_output("phone")],
+            })))
+            .unwrap();
+        e.complete_online(
+            old.clone(),
+            native::MediaLoad::Failed(native::LoadFailure::Media),
+        );
+        assert_eq!(
+            e.online.primary.as_ref().unwrap().0,
+            old,
+            "completion waits behind socket ingress"
+        );
+        assert!(e.player_view().status.is_empty());
+        e.tick();
+        assert!(e.online.primary.is_none());
+        assert!(e.player_view().devices.iter().all(|row| !row.selected));
+        assert!(e.player_view().status.is_empty());
+        assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+        assert!(
+            next_command(&mut peer).is_none(),
+            "never auto-Select a different device"
+        );
+
+        e.tick_with_event(Some(start_event(EventKind::Ownership(socket::Ownership {
+            owner: snapshot.owner,
+            devices: snapshot.devices,
+        }))));
+        let fresh = e.online.primary.as_ref().unwrap().0.clone();
+        assert_ne!(fresh, old);
+        assert_eq!(
+            e.online.native.cursor().unwrap().occurrence.as_deref(),
+            Some("original")
+        );
+        e.complete_online(
+            old,
+            native::MediaLoad::Failed(native::LoadFailure::Interrupted),
+        );
+        e.complete_online(fresh, Some(wav().into()));
+        assert!(pcm.by_ref().take(80).any(|s| s != 0.0));
+        assert!(e.player_view().status.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reports_media_evidence_but_keeps_output_network_and_remote_failures_distinct() {
+        use native::{LoadFailure, MediaLoad};
+        let (mut e, mut peer, _) = start_fixture();
+        e.local_read_slot = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut remote = roster_snapshot(&e, Some("phone"), 2);
+        remote.observation = Some(socket::Observation {
+            key: remote.player.cursor.key,
+            occurrence: remote.player.cursor.occurrence.clone(),
+            position_ms: 0,
+            status: socket::ObservationStatus::Failed,
+            sampled_at_ms: now_ms(),
+        });
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(remote.clone()))));
+        e.tick_with_event(Some(start_event(EventKind::SampleClock(
+            socket::SampleClock {
+                offset_ms: Some(0),
+                rtt_ms: None,
+            },
+        ))));
+        assert_eq!(
+            e.player_view().status,
+            "Playback could not start on the selected device."
+        );
+        let binding = e.player_view().device_binding;
+        e.picker_device_action(&binding, "laptop", DeviceCommand::Select);
+        let select = next_command(&mut peer).unwrap();
+        e.tick_with_event(Some(receipt(&select, 2, socket::ResultStatus::Unavailable)));
+        assert_eq!(e.player_view().status, "Could not switch playback output.");
+        e.online_action(Action::Jump(2));
+        let jump = next_command(&mut peer).unwrap();
+        e.tick_with_event(Some(receipt(&jump, 2, socket::ResultStatus::Failed)));
+        assert_eq!(e.player_view().status, "Playback could not be changed.");
+        assert!(next_command(&mut peer).is_none());
+
+        remote.owner = socket::Owner {
+            generation: 3,
+            device_id: Some(e.device_id.clone()),
+        };
+        remote.player.cursor.desired_playing = true;
+        peer.set_opening_snapshot(&remote, true);
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(remote.clone()))));
+        let request = e.online.primary.as_ref().unwrap().0.clone();
+        e.complete_online(request, MediaLoad::Failed(LoadFailure::Interrupted));
+        assert_eq!(e.player_view().status, "Playback was interrupted.");
+        assert!(
+            std::iter::from_fn(|| peer.read())
+                .all(|frame| frame["observation"]["status"] != "failed")
+        );
+
+        for (generation, source, expected) in [
+            (
+                4,
+                MediaLoad::Ready(Arc::<[u8]>::from([0; 24]).into()),
+                "Audio could not be loaded.",
+            ),
+            (
+                5,
+                MediaLoad::Failed(LoadFailure::Output),
+                "Audio output is unavailable on this desktop.",
+            ),
+            (
+                6,
+                MediaLoad::Failed(LoadFailure::Playback),
+                "Playback could not start.",
+            ),
+        ] {
+            remote.owner.generation = generation;
+            remote.player.cursor.occurrence = Some(format!("visit-{generation}"));
+            remote.revision += 1;
+            peer.set_opening_snapshot(&remote, true);
+            e.tick_with_event(Some(start_event(EventKind::Snapshot(remote.clone()))));
+            let request = e.online.primary.as_ref().unwrap().0.clone();
+            e.complete_online(request, source);
+            assert_eq!(e.player_view().status, expected);
+        }
+    }
+
+    #[test]
+    fn online_read_only_calls_known_missing_http_audio_a_media_failure() {
+        use crate::api::ApiError;
+        use native::LoadFailure;
+        for (status, expired, expected) in [
+            (404, false, LoadFailure::Media),
+            (410, false, LoadFailure::Media),
+            (401, true, LoadFailure::Interrupted),
+            (503, false, LoadFailure::Interrupted),
+            (403, false, LoadFailure::Playback),
+            (429, false, LoadFailure::Playback),
+            (0, false, LoadFailure::Playback),
+        ] {
+            assert_eq!(
+                online_load_failure(ApiError {
+                    status,
+                    expired,
+                    message: "fixture"
+                }),
+                expected
+            );
+        }
+        assert_eq!(
+            online_load_failure(ApiError {
+                status: 0,
+                expired: false,
+                message: "The server returned an unsupported audio response.",
+            }),
+            LoadFailure::Playback
+        );
     }
 
     fn audible_trial(
@@ -2877,7 +3322,7 @@ mod tests {
                 generation,
                 device_id: Some(e.device_id.clone()),
             },
-            devices: vec![],
+            devices: vec![test_output(&e.device_id)],
             player: state,
             observation: None,
             server_time_ms: now_ms(),
@@ -2960,7 +3405,7 @@ mod tests {
                     generation,
                     device_id: Some(e.device_id.clone()),
                 },
-                devices: vec![],
+                devices: vec![test_output(&e.device_id)],
                 player: state.clone(),
                 observation: None,
                 server_time_ms: now_ms(),
@@ -2988,7 +3433,7 @@ mod tests {
         e.reply(crate::engine::Reply::Media {
             epoch,
             request: old,
-            source: Some(wav().into()),
+            source: native::MediaLoad::Ready(wav().into()),
         });
         assert_eq!(e.online.primary.as_ref().unwrap().0, new);
         assert!(e.audio.as_ref().unwrap().run_identity().is_none());
@@ -2996,7 +3441,7 @@ mod tests {
         e.reply(crate::engine::Reply::Media {
             epoch,
             request: new,
-            source: Some(wav().into()),
+            source: native::MediaLoad::Ready(wav().into()),
         });
         assert!(e.online.primary.is_none());
         assert!(e.audio.as_ref().unwrap().run_identity().is_some());
@@ -3079,7 +3524,7 @@ mod tests {
                     "other".into()
                 }),
             },
-            devices: vec![],
+            devices: vec![test_output(if wins { &e.device_id } else { "other" })],
             player: e.saved_claim().unwrap(),
             observation: None,
             server_time_ms: 100,
@@ -3339,9 +3784,15 @@ mod tests {
         QueuedPlayingOnCompletion,
         PrivateEdit,
         MeasuredPause,
+        InterruptedOwner,
+        InterruptedHandoff,
     }
 
     async fn undownloaded_at_recovery(case: RecoveryCase) {
+        let interrupted = matches!(
+            case,
+            RecoveryCase::InterruptedOwner | RecoveryCase::InterruptedHandoff
+        );
         let loading = matches!(
             case,
             RecoveryCase::StillLoading | RecoveryCase::QueuedPlayingOnCompletion
@@ -3401,7 +3852,7 @@ mod tests {
                 cursor: socket::Cursor {
                     key: 1,
                     occurrence: Some("visit".into()),
-                    desired_playing: case == RecoveryCase::MeasuredPause,
+                    desired_playing: interrupted || case == RecoveryCase::MeasuredPause,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -3453,7 +3904,7 @@ mod tests {
         }
         e.tick();
         let detached_room = e.player_view().room_token;
-        if !idle {
+        if !idle && !interrupted {
             e.command(crate::engine::Command::GuardedToggle(detached_room.clone()).scoped(e.epoch));
         }
         let (portable, task) = e.online.primary.as_ref().unwrap();
@@ -3461,9 +3912,12 @@ mod tests {
         assert!(portable.portable_only);
         task.abort();
         if !loading && !idle {
-            e.complete_online(portable.clone(), None);
+            e.complete_online(
+                portable.clone(),
+                native::MediaLoad::Failed(native::LoadFailure::Offline),
+            );
             let view = e.player_view();
-            assert_eq!(view.status, "Audio unavailable offline.");
+            assert_eq!(view.status, "This track is not downloaded.");
             assert_eq!(view.track, "undownloaded");
             assert_eq!(view.elapsed, 0.0);
             assert!(view.control && !view.wants_pause && !view.playing);
@@ -3491,8 +3945,14 @@ mod tests {
         let claim = rx.await.unwrap();
         assert!(claim.local.is_none() && claim.reattach_basis.is_none());
         snapshot.connection_id = "after".into();
-        snapshot.player.cursor.desired_playing = case == RecoveryCase::SharedPlaying;
-        peer.set_opening_snapshot(&snapshot, true);
+        snapshot.player.cursor.desired_playing = interrupted || case == RecoveryCase::SharedPlaying;
+        let remote_handoff = case == RecoveryCase::InterruptedHandoff;
+        if remote_handoff {
+            snapshot.owner.generation += 1;
+            snapshot.owner.device_id = Some("new-output".into());
+            snapshot.devices.push(test_output("new-output"));
+        }
+        peer.set_opening_snapshot(&snapshot, !remote_handoff);
         let queue_playing = || {
             // One full drain batch precedes the newer cursor. The recovery
             // check must not treat that batch as the end of socket ingress.
@@ -3537,7 +3997,10 @@ mod tests {
             if case == RecoveryCase::QueuedPlayingOnCompletion {
                 queue_playing();
             }
-            e.complete_online(portable.clone(), None);
+            e.complete_online(
+                portable.clone(),
+                native::MediaLoad::Failed(native::LoadFailure::Offline),
+            );
         }
         if matches!(
             case,
@@ -3560,6 +4023,25 @@ mod tests {
         // These are the production player flags that Settings maps to
         // “Online” and “Work offline”, independent of the playback route.
         assert!(!view.offline && !view.reconnecting && !view.connection_unavailable);
+        if interrupted {
+            assert!(!view.local_playback && view.status.is_empty());
+            assert!(
+                next_command(&mut peer).is_none(),
+                "never replay or request a handoff"
+            );
+            if remote_handoff {
+                assert_eq!(view.output, "new-output");
+                assert!(e.online.primary.is_none());
+                assert!(samples.by_ref().take(80).all(|s| s == 0.0));
+            } else {
+                let resumed = e.online.primary.as_ref().unwrap().0.clone();
+                assert!(!resumed.portable_only);
+                e.complete_online(resumed, Some(wav().into()));
+                assert!(samples.by_ref().take(320).any(|s| s != 0.0));
+                assert!(e.player_view().status.is_empty());
+            }
+            return;
+        }
         assert!(!view.playing && !view.wants_pause);
         assert!(std::iter::from_fn(|| peer.read()).all(|frame| frame.get("action").is_none()));
         assert!(samples.by_ref().take(80).all(|s| s == 0.0));
@@ -3582,7 +4064,7 @@ mod tests {
         ) {
             // Never auto-start shared playback or discard private edits.
             assert!(view.local_playback);
-            assert_eq!(view.status, "Audio unavailable for local playback.");
+            assert_eq!(view.status, "This track is not downloaded.");
             if case == RecoveryCase::PrivateEdit {
                 assert_eq!(view.repeat, "one");
             }
@@ -3677,6 +4159,12 @@ mod tests {
     #[tokio::test]
     async fn no_source_completion_waits_for_playing_cursor_beyond_socket_drain_limit() {
         undownloaded_at_recovery(RecoveryCase::QueuedPlayingOnCompletion).await;
+    }
+
+    #[tokio::test]
+    async fn passive_disconnect_rejoins_the_confirmed_owner_or_handoff_without_a_write() {
+        undownloaded_at_recovery(RecoveryCase::InterruptedOwner).await;
+        undownloaded_at_recovery(RecoveryCase::InterruptedHandoff).await;
     }
 
     #[tokio::test]

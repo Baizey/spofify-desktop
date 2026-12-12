@@ -311,6 +311,10 @@ impl Projection {
         true
     }
 
+    pub(crate) fn pending_action(&self, id: &str) -> Option<&Action> {
+        self.pending.iter().find(|p| p.id == id).map(|p| &p.action)
+    }
+
     /// True only for newly received non-stale terminal results. The state
     /// watermark governs retirement independently of this UI notification.
     pub(crate) fn apply_result(&mut self, frame: CommandResult) -> bool {
@@ -465,7 +469,7 @@ fn owner_present(owner: &Owner, roster: &[Device]) -> bool {
     owner
         .device_id
         .as_ref()
-        .is_some_and(|id| roster.iter().any(|d| &d.device_id == id && d.can_play))
+        .is_some_and(|id| crate::socket::playable_device(roster, id).is_some())
 }
 
 fn valid_observation(obs: &Observation, cursor: &Cursor) -> bool {
