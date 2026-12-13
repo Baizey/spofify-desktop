@@ -1,0 +1,575 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Action, Caption, Divider, Field, Notice, Theme } from "theme.slint";
+import { ArtistCredit } from "credits.slint";
+import { Copy, MediaLine } from "catalog.slint";
+import { ReorderList, ReorderRow } from "reorder.slint";
+
+export struct RuleChip { path: string, label: string, value: string }
+export struct RuleLine {
+    path: string, title: string, depth: int, join: string, all: bool, negative: bool, count: int, chips: [RuleChip],
+}
+export struct RuleSourceRow { name: string, limit: string, tracked: bool }
+export struct RuleOption { key: string, title: string, detail: string }
+export struct RuleTrack { title: string, track-id: string, credits: [ArtistCredit], duration: string, available: bool }
+
+export global Filters {
+    callback begin(string, string);
+    callback close();
+    callback command(string, string, string);
+    callback deliver(int);
+    in-out property <length> focus-y;
+    in-out property <int> focus-serial;
+    public function reveal(y: length) {
+        if self.panel == "" { self.focus-y = y; self.focus-serial += 1; }
+    }
+    in-out property <[RuleSourceRow]> sources;
+    in-out property <[ReorderRow]> order;
+    in-out property <[RuleLine]> include;
+    in-out property <[RuleLine]> exclude;
+    in-out property <bool> sort-title;
+    in-out property <bool> unique;
+    in-out property <string> limit;
+    in-out property <bool> can-undo;
+    in-out property <string> warning;
+    in-out property <[RuleTrack]> tracks;
+    in-out property <string> summary;
+    in-out property <string> preview-message;
+    in-out property <bool> more-tracks;
+    in-out property <bool> updating;
+    in-out property <int> preview-serial;
+    in-out property <string> panel;
+    in-out property <string> heading;
+    in-out property <bool> editing;
+    in-out property <string> kind;
+    in-out property <bool> negative;
+    in-out property <string> query;
+    in-out property <string> side;
+    in-out property <string> amount;
+    in-out property <[RuleOption]> choices;
+    in-out property <string> picker-message;
+    in-out property <string> picker-error;
+    in-out property <bool> more-options;
+    in-out property <int> search-serial;
+}
+
+component Heading inherits Text {
+    font-weight: 700; font-size: 15px * Theme.density; color: Theme.text;
+    vertical-alignment: center; overflow: elide; min-width: 0px;
+}
+component Card inherits Rectangle {
+    background: Theme.panel; border-color: Theme.line;
+    border-width: 1px; border-radius: Theme.container-radius;
+    vertical-stretch: 0; min-width: 0px;
+}
+component FilterAction inherits Action {
+    keyboard-focus-changed(focused) => { if focused { Filters.reveal(self.absolute-position.y); } }
+}
+component Tag inherits FilterAction {
+    height: 36px;
+    background: !self.enabled ? Theme.panel : self.has-hover || self.focus-visible ? Theme.raised
+        : self.selected ? Theme.primary.with-alpha(0.13) : Theme.bg;
+    border-color: self.focus-visible ? Theme.tertiary : self.selected ? Theme.primary.with-alpha(0.5) : Theme.line;
+}
+component Sources inherits Card {
+    in property <bool> active;
+    min-height: layout.preferred-height;
+    layout := VerticalLayout {
+        padding: 14px; padding-top: 9px; spacing: 6px;
+        HorizontalLayout {
+            height: 34px; spacing: 4px;
+            Heading { text: "Sources"; horizontal-stretch: 1; }
+            if Filters.sources.length > 1: FilterAction {
+                text: "Reorder"; height: 34px; quiet: true; enabled: root.active;
+                accessible-label: "Reorder sources";
+                clicked => { Filters.command("order", "", ""); }
+            }
+            if Filters.sources.length < 4: FilterAction {
+                text: "Add source"; icon: "+"; glyph-size: 16px; height: 34px; quiet: true;
+                secondary-ink: Theme.primary; enabled: root.active;
+                clicked => { Filters.command("source", "new", ""); }
+            }
+        }
+        for item[i] in Filters.sources: Rectangle {
+            height: 46px; background: Theme.bg; border-radius: Theme.control-radius;
+            border-width: 1px; border-color: Theme.line;
+            HorizontalLayout {
+                padding-left: 9px; padding-right: 4px; padding-top: 4px; padding-bottom: 4px; spacing: 2px;
+                Caption { text: i + 1; width: 14px; }
+                FilterAction {
+                    text: item.name; icon: item.tracked ? "◷" : "playlists"; quiet: true;
+                    leading: true; leading-inset: 2px; horizontal-stretch: 1; min-width: 0px;
+                    enabled: root.active; accessible-label: "Change source " + (i + 1) + " · " + item.name;
+                    clicked => { Filters.command("source", i, ""); }
+                }
+                FilterAction {
+                    text: item.limit; quiet: true; secondary-ink: Theme.muted;
+                    accessible-label: "Limit " + item.name + " · " + item.limit;
+                    enabled: root.active;
+                    clicked => { Filters.command("limit", i, ""); }
+                }
+                if Filters.sources.length > 1: FilterAction {
+                    icon: "×"; glyph-size: 16px; width: 36px; quiet: true;
+                    accessible-label: "Remove source " + (i + 1) + " · " + item.name;
+                    secondary-ink: Theme.muted; enabled: root.active;
+                    clicked => { Filters.command("remove-source", i, ""); }
+                }
+            }
+        }
+    }
+}
+
+component Chip inherits Tag {
+    in property <RuleChip> chip;
+    in property <length> maximum;
+    min-width: 0px;
+    accessible-label: "Edit " + chip.label + " · " + chip.value;
+    clicked => { Filters.command("edit", root.chip.path, ""); }
+    HorizontalLayout {
+        spacing: 7px; padding-left: 11px; padding-right: 11px;
+        label := Caption { text: root.chip.label; horizontal-stretch: 0; accessible-role: none; }
+        value := Heading {
+            text: root.chip.value; font-size: 14px * Theme.density; font-weight: 550;
+            horizontal-stretch: 1; accessible-role: none;
+        }
+    }
+}
+
+component Group inherits Rectangle {
+    in property <RuleLine> line;
+    in property <bool> active;
+    in property <length> available;
+    in property <string> section;
+    property <bool> nested: line.depth > 0;
+    min-height: box.preferred-height;
+    min-width: 0px;
+    vertical-stretch: 0;
+    if root.nested: Rectangle {
+        width: 2px; x: (root.line.depth - 1) * 14px; height: parent.height;
+        background: Theme.primary.with-alpha(0.42); border-radius: 1px;
+    }
+    box := VerticalLayout {
+        padding-left: root.line.depth * 14px; spacing: 6px;
+        HorizontalLayout {
+            height: 33px; spacing: 4px;
+            if root.line.join != "": Caption { text: root.line.join; horizontal-stretch: 0; }
+            Heading { text: root.line.title; horizontal-stretch: 1; }
+            if root.nested || root.line.negative: Tag {
+                text: "Not"; height: 32px; selected: root.line.negative; enabled: root.active;
+                accessible-label: "Invert group"; accessible-checkable: true;
+                clicked => { Filters.command("invert", root.line.path, ""); }
+            }
+            if root.line.count > 1: Tag {
+                text: "Any"; selected: !root.line.all; height: 32px;
+                accessible-label: "Match any " + root.section + " filter"; accessible-checkable: true; enabled: root.active;
+                clicked => { Filters.command("mode", root.line.path, "any"); }
+            }
+            if root.line.count > 1: Tag {
+                text: "All"; selected: root.line.all; height: 32px;
+                accessible-label: "Match all " + root.section + " filters"; accessible-checkable: true; enabled: root.active;
+                clicked => { Filters.command("mode", root.line.path, "all"); }
+            }
+            if root.nested: FilterAction {
+                icon: "×"; quiet: true; height: 32px; width: 36px; glyph-size: 16px;
+                accessible-label: "Delete group"; enabled: root.active;
+                clicked => { Filters.command("remove", root.line.path, ""); }
+            }
+        }
+        FlexboxLayout {
+            spacing: 7px; flex-wrap: wrap;
+            for chip[i] in root.line.chips: HorizontalLayout {
+                spacing: 7px;
+                if i > 0: Caption { text: root.line.all ? "and" : "or"; horizontal-stretch: 0; }
+                Chip {
+                    chip: chip; enabled: root.active;
+                    maximum: max(100px, root.available - root.line.depth * 14px - 42px);
+                }
+            }
+            Tag {
+                icon: "+"; glyph-size: 15px; secondary-ink: Theme.primary;
+                text: root.line.chips.length > 0 ? "Rule" : "Add rule";
+                accessible-label: "Add " + root.section + " filter"; enabled: root.active;
+                clicked => { Filters.command("add", root.line.path, ""); }
+            }
+            if root.line.depth < 2: FilterAction {
+                icon: "+"; glyph-size: 15px; text: "Group"; height: 36px; quiet: true; secondary-ink: Theme.muted;
+                accessible-label: "Add " + root.section + " group"; enabled: root.active;
+                clicked => { Filters.command("group", root.line.path, ""); }
+            }
+        }
+    }
+}
+
+component Conditions inherits Card {
+    in property <length> available;
+    in property <[RuleLine]> rows;
+    in property <string> section;
+    in property <bool> active;
+    min-height: layout.preferred-height;
+    layout := VerticalLayout {
+        padding: 14px; padding-top: 9px; spacing: 12px;
+        for row in root.rows: Group {
+            line: row; active: root.active; available: root.available - 28px; section: root.section;
+        }
+    }
+}
+
+component Result inherits Card {
+    in property <bool> active;
+    in property <length> available;
+    min-height: layout.preferred-height;
+    layout := FlexboxLayout {
+        padding: 14px; spacing: 7px; flex-wrap: wrap;
+        Heading {
+            text: "Result"; height: 36px;
+            width: max(self.preferred-width, root.available - sort.min-width - copies.min-width - limit.min-width - 50px);
+        }
+        sort := Tag {
+            text: Filters.sort-title ? "Title A–Z" : "Source order"; enabled: root.active;
+            accessible-label: "Change sort · " + self.text;
+            clicked => { Filters.command("sort", "", ""); }
+        }
+        copies := Tag {
+            text: Filters.unique ? "One copy" : "Keep repeats"; enabled: root.active;
+            accessible-label: "Change duplicates · " + self.text;
+            clicked => { Filters.command("duplicates", "", ""); }
+        }
+        limit := Tag {
+            text: Filters.limit; enabled: root.active;
+            accessible-label: "Result limit · " + self.text;
+            clicked => { Filters.command("limit", "result", ""); }
+        }
+    }
+}
+
+component Preview inherits Card {
+    in property <bool> compact;
+    in property <bool> active;
+    vertical-stretch: 1;
+    property <int> serial: Filters.preview-serial;
+    changed serial => { tracks.content-y = 0px; }
+    VerticalLayout {
+        padding-top: 8px; padding-bottom: 8px;
+        if !root.compact: HorizontalLayout {
+            height: 40px; padding-left: 17px; padding-right: 17px;
+            Heading { text: "Preview"; horizontal-stretch: 1; }
+            Caption { text: Filters.summary; color: Theme.primary; horizontal-stretch: 0; }
+        }
+        if !root.compact: Divider {}
+        if Filters.preview-message != "": Caption {
+            text: Filters.preview-message; wrap: word-wrap; horizontal-alignment: center;
+            min-height: self.preferred-height + 22px; vertical-stretch: 0;
+        }
+        tracks := ListView {
+            opacity: Filters.updating ? 0.42 : 1;
+            animate opacity { duration: Theme.reduce-motion ? 0ms : 110ms; }
+            horizontal-scrollbar-policy: always-off;
+            for track[i] in Filters.tracks: Rectangle {
+                height: Copy.row-height(true, false);
+                MediaLine {
+                    x: 10px; y: 0px; width: parent.width - 26px; height: parent.height;
+                    kind: "track"; sequence: i + 1; compact: true;
+                    track-id: track.track-id; title: track.title; credits: track.credits;
+                    detail: track.available ? track.duration : "Unavailable"; trailing-detail: true;
+                    metadata-enabled: false;
+                }
+                Divider { y: parent.height - 1px; x: 15px; width: parent.width - 30px; }
+            }
+        }
+    }
+    Timer {
+        interval: 20ms;
+        running: root.active && Filters.more-tracks && tracks.content-height + tracks.content-y < tracks.visible-height + 280px;
+        triggered => { Filters.command("more-tracks", "", ""); }
+    }
+}
+
+component OptionList inherits Rectangle {
+    vertical-stretch: 1;
+    min-height: 48px;
+    property <int> serial: Filters.search-serial;
+    changed serial => { options.content-y = 0px; }
+    options := ListView {
+        horizontal-scrollbar-policy: always-off;
+        for choice[i] in Filters.choices: Action {
+            height: choice.detail == "" ? 39px : 54px;
+            quiet: true;
+            accessible-label: choice.title + (choice.detail == "" ? "" : " · " + choice.detail);
+            click-scope: Filters.search-serial + "/" + i + "/" + choice.key;
+            keyboard-focus-changed(focused) => {
+                if focused {
+                    let top = self.absolute-position.y - options.absolute-position.y;
+                    if top < 0px { options.content-y -= top; }
+                    else if top + self.height > options.visible-height {
+                        options.content-y -= top + self.height - options.visible-height;
+                    }
+                }
+            }
+            clicked => { Filters.command("pick", i, ""); }
+            VerticalLayout {
+                padding-left: 10px; padding-right: 17px; padding-top: 6px; padding-bottom: 6px;
+                Heading { text: choice.title; font-size: 14px * Theme.density; accessible-role: none; }
+                if choice.detail != "": Caption { text: choice.detail; accessible-role: none; }
+            }
+        }
+    }
+    Timer {
+        interval: 20ms;
+        running: Filters.more-options && options.content-height + options.content-y < options.visible-height + 240px;
+        triggered => { Filters.command("more-options", "", ""); }
+    }
+}
+
+component Picker inherits Rectangle {
+    property <bool> filter: Filters.panel == "filter";
+    property <bool> order: Filters.panel == "order";
+    property <bool> limit: Filters.panel == "limit";
+    property <bool> genre: Filters.kind == "genre";
+    property <bool> search: Filters.kind != "known" && Filters.kind != "availability";
+    property <bool> compact: root.height < 410px;
+    property <string> kind: Filters.kind;
+    changed kind => { if root.search { query.select-all(); } }
+    background: #00000082;
+    TouchArea { clicked => { Filters.command("dismiss", "", ""); } }
+    function dismiss() {
+        if root.order && reorder.cancel-grab() { return; }
+        Filters.command("dismiss", "", "");
+    }
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
+            if event.text == Key.Escape { if !event.repeat { root.dismiss(); } return accept; }
+            return reject;
+        }
+        panel := Card {
+            x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+            width: min(568px, parent.width - 22px);
+            height: min(parent.height - 16px, root.order ? 124px + Filters.order.length * 52px * Theme.density : root.limit ? (Filters.side == "all" ? 198px : 260px) : root.filter ? 470px : 461px);
+            TouchArea {}
+            VerticalLayout {
+                padding: root.compact ? 9px : 17px; spacing: root.compact ? 4px : 10px;
+                HorizontalLayout {
+                    height: 36px; spacing: 6px;
+                    Heading { text: Filters.heading; font-size: 18px * Theme.density; horizontal-stretch: 1; }
+                    if root.filter: Tag {
+                        text: "Not"; height: 36px; selected: Filters.negative; accessible-checkable: true;
+                        accessible-label: "Invert filter"; clicked => { Filters.negative = !Filters.negative; }
+                    }
+                    if root.filter && Filters.editing: Action {
+                        text: "Remove"; quiet: true; secondary-ink: Theme.error; height: 36px;
+                        accessible-label: "Remove filter";
+                        clicked => { Filters.command("remove", "", ""); }
+                    }
+                    close := Action {
+                        icon: root.order ? "" : "×"; text: root.order ? "Done" : ""; height: 36px;
+                        accessible-label: root.order ? "Done" : "Close choices"; quiet: !root.order;
+                        clicked => { Filters.command("dismiss", "", ""); }
+                    }
+                }
+                if root.filter: FlexboxLayout {
+                    if Filters.kind == "availability": Tag { text: "Audio"; selected: true; accessible-checkable: true; }
+                    flex-wrap: wrap; spacing: 5px;
+                    for k[i] in ["genre","artist","album","playlist","known"]: Tag {
+                        text: ["Genre","Artist","Album","Playlist","Genre tag"][i];
+                        selected: Filters.kind == k; accessible-checkable: true;
+                        height: root.compact ? 32px : 36px; label-min-inset: 15px;
+                        clicked => { Filters.command("kind", k, ""); }
+                    }
+                }
+                if root.limit: HorizontalLayout {
+                    spacing: 6px;
+                    for s[i] in ["all","first","last"]: Tag {
+                        text: ["No limit","First","Last"][i]; selected: Filters.side == s;
+                        accessible-checkable: true;
+                        clicked => { Filters.side = s; if s != "all" { amount.select-all(); } }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                amount := Field {
+                    visible: root.limit && Filters.side != "all"; height: self.visible ? 40px : 0px;
+                    field-label: "Number of tracks"; placeholder-text: "Number of tracks";
+                    text <=> Filters.amount; input-type: number;
+                    accepted => { Filters.command("apply-limit", "", ""); }
+                }
+                HorizontalLayout {
+                    visible: !root.order && !root.limit && root.search;
+                    height: self.visible ? 40px : 0px; spacing: 8px;
+                    query := Field {
+                        text <=> Filters.query; prefix: root.genre ? "" : "⌕"; clearable: true;
+                        placeholder-text: root.genre ? "Genre" : Filters.kind == "artist" ? "Search artists"
+                            : Filters.kind == "album" ? "Search albums" : "Search playlists";
+                        field-label: self.placeholder-text;
+                        edited => { Filters.command("search", Filters.kind, self.text); }
+                        cleared => { Filters.command("search", Filters.kind, ""); }
+                        accepted => {
+                            if root.genre { Filters.command("genre", "", ""); }
+                            else if Filters.choices.length == 1 { Filters.command("pick", "0", ""); }
+                        }
+                    }
+                    if root.genre: Action {
+                        primary: true; text: Filters.editing ? "Apply" : "Add"; enabled: Filters.query != "";
+                        clicked => { Filters.command("genre", "", ""); }
+                    }
+                }
+                if Filters.picker-error != "": Caption { text: Filters.picker-error; color: Theme.error; wrap: word-wrap; vertical-stretch: 0; }
+                if Filters.picker-message != "": Caption { text: Filters.picker-message; wrap: word-wrap; vertical-stretch: 0; }
+                if !root.limit && !root.order: OptionList {}
+                if root.limit: Rectangle { vertical-stretch: 1; }
+                if root.limit: HorizontalLayout {
+                    Rectangle { horizontal-stretch: 1; }
+                    Action { text: "Apply"; primary: true; clicked => { Filters.command("apply-limit", "", ""); } }
+                }
+                reorder := ReorderList {
+                    visible: root.order; height: self.visible ? max(80px, panel.height - 107px) : 0px;
+                    rows: Filters.order; scope-key: root.order ? "sources" : "";
+                    reduced-motion: Theme.reduce-motion;
+                    accessible-label: "Reorder sources";
+                    placed(key, predecessor) => { Filters.command("move", key, predecessor); }
+                }
+            }
+        }
+    }
+    init => {
+        if root.order { reorder.focus-list(); }
+        else if root.limit && Filters.side != "all" { amount.select-all(); }
+        else if root.limit || !root.search { close.take-focus(); }
+        else { query.select-all(); }
+    }
+}
+
+export component RuleEditor inherits Rectangle {
+    in property <bool> creating;
+    in-out property <string> name;
+    in-out property <string> description;
+    in property <bool> busy;
+    in property <bool> prepared;
+    in property <string> error;
+    callback save();
+    callback cancel();
+    property <bool> picking: Filters.panel != "";
+    property <bool> active: root.prepared && !root.busy && !root.picking;
+    property <bool> ready: root.active && (!root.creating || root.name != "");
+    property <bool> narrow: self.width < 840px;
+    property <bool> preview-open;
+    property <bool> preview-only: root.narrow && root.preview-open;
+    property <length> inset: self.width >= 1100px ? 24px : 12px;
+    property <string> heading: root.creating ? "New rules playlist" : "Edit playlist rules";
+    background: Theme.bg;
+    changed picking => { if !root.picking { editor.focus(); } }
+    editor := FocusScope {
+        focus-on-tab-navigation: false; focus-on-click: false;
+        capture-key-pressed(event) => {
+            if root.busy || root.picking { return reject; }
+            if event.text == Key.Escape {
+                if !event.repeat {
+                    if root.preview-only { root.preview-open = false; } else { root.cancel(); }
+                }
+                return accept;
+            }
+            if event.modifiers.control && event.text == Key.Return {
+                if !event.repeat && root.ready { root.save(); }
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            Rectangle {
+                height: root.width < 670px ? 54px : 74px; background: Theme.rail;
+                HorizontalLayout {
+                    padding-left: root.inset; padding-right: root.inset; spacing: 7px;
+                    if root.width >= 670px: VerticalLayout {
+                        horizontal-stretch: 1; alignment: center; spacing: 3px;
+                        if !root.creating: Caption { text: root.heading; }
+                        Heading {
+                            text: root.creating ? root.heading : root.name;
+                            font-size: 21px * Theme.density;
+                        }
+                    }
+                    if root.width < 670px: Heading {
+                        text: root.heading; font-size: 13px * Theme.density; horizontal-stretch: 1;
+                    }
+                    HorizontalLayout {
+                        spacing: 7px; padding-top: root.width < 670px ? 8px : 18px; horizontal-stretch: 0;
+                        Action {
+                            text: "Undo"; quiet: true; enabled: root.active && Filters.can-undo;
+                            accessible-label: "Undo filter change";
+                            clicked => { Filters.command("undo", "", ""); }
+                        }
+                        Action { text: "Cancel"; enabled: !root.busy && !root.picking; clicked => { root.cancel(); } }
+                        Action {
+                            text: root.busy ? "Saving…" : root.creating ? (root.narrow ? "Create" : "Create playlist") : "Save";
+                            primary: true; enabled: root.ready; clicked => { root.save(); }
+                        }
+                    }
+                }
+                Divider { y: parent.height - 1px; }
+            }
+            if root.narrow: HorizontalLayout {
+                height: 48px; padding-top: 5px; padding-bottom: 5px; padding-left: root.inset; padding-right: root.inset; spacing: 8px;
+                Action {
+                    text: "Filters"; selected: !root.preview-open; enabled: root.active; accessible-checkable: true;
+                    clicked => { root.preview-open = false; }
+                }
+                Action {
+                    text: "Preview"; selected: root.preview-open; enabled: root.active; accessible-checkable: true;
+                    clicked => { root.preview-open = true; }
+                }
+                Caption { text: Filters.summary; horizontal-alignment: right; horizontal-stretch: 1; color: Theme.primary; }
+            }
+            if root.error != "" || Filters.warning != "": Notice {
+                text: Filters.warning != "" ? Filters.warning : root.error; error: true;
+            }
+            body := Rectangle {
+                vertical-stretch: 1;
+                property <length> left: root.narrow ? self.width : self.width * 0.56;
+                scroll := ScrollView {
+                    visible: !root.preview-only;
+                    x: 0px; y: 0px; width: body.left; height: parent.height;
+                    content-width: self.visible-width;
+                    horizontal-scrollbar-policy: always-off;
+                    property <int> focus-serial: Filters.focus-serial;
+                    changed focus-serial => {
+                        let top = Filters.focus-y - self.absolute-position.y;
+                        if top < 6px { self.content-y = min(0px, self.content-y - top + 6px); }
+                        else if top + 46px > self.visible-height {
+                            self.content-y = max(self.visible-height - self.content-height, self.content-y + self.visible-height - top - 46px);
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: start;
+                        padding-left: root.inset; padding-right: 16px;
+                        padding-top: root.narrow ? 5px : 18px; padding-bottom: 16px;
+                        spacing: 11px;
+                        if root.width < 670px && !root.creating: Heading {
+                            text: root.name; height: 29px;
+                        }
+                        if root.creating: HorizontalLayout {
+                            spacing: 9px;
+                            Field {
+                                changed show-focus => { if self.show-focus { scroll.content-y = 0px; } }
+                                placeholder-text: "Playlist name"; field-label: self.placeholder-text;
+                                text <=> root.name; enabled: !root.busy && !root.picking; init => { self.take-focus(); }
+                            }
+                            Field {
+                                changed show-focus => { if self.show-focus { scroll.content-y = 0px; } }
+                                placeholder-text: root.width < 640px ? "Description" : "Description (optional)"; field-label: "Playlist description";
+                                text <=> root.description; enabled: !root.busy && !root.picking;
+                            }
+                        }
+                        Sources { active: root.active; }
+                        Conditions { available: body.left - root.inset - 16px; active: root.active; rows: Filters.include; section: "include"; }
+                        Conditions { available: body.left - root.inset - 16px; active: root.active; rows: Filters.exclude; section: "exclude"; }
+                        Result { active: root.active; available: body.left - root.inset - 16px; }
+                    }
+                }
+                Preview {
+                    compact: root.narrow; active: self.visible && root.active; visible: !root.narrow || root.preview-only;
+                    x: root.narrow ? root.inset : body.left; y: root.narrow ? 5px : 18px;
+                    width: parent.width - self.x - root.inset; height: parent.height - self.y - 16px;
+                }
+            }
+        }
+        init => { if !root.creating { editor.focus(); } }
+    }
+    if root.picking: Picker {}
+}

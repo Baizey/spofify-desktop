@@ -37,6 +37,8 @@ use api::preferences;
 mod presentation;
 mod quick_add;
 mod replica;
+mod rule_editor;
+mod rule_requests;
 mod saved;
 mod search_bulk;
 mod socket;
@@ -166,6 +168,10 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     let _covers = artwork::install(&ui, access.clone(), pages);
     let (desk, browser) = desk::start(&ui, epoch.clone(), access.clone(), tx.clone(), art);
+    rule_editor::install(
+        &ui,
+        rule_requests::install(&ui, access.clone(), epoch.clone()),
+    );
     desk.bind(&ui, mode.clone(), access.clone());
     let _media = {
         let (tx, epoch) = (tx.clone(), epoch.clone());

@@ -3037,6 +3037,8 @@ impl Browser {
                 let key = page_key(&self.route, Some(&self.page_keys));
                 let generation = self.generation.to_string();
                 let mode = op.to_owned();
+                let target = playlist.id.clone();
+                let revision = playlist.revision.to_string();
                 self.scoped_ui(move |ui| {
                     if ui.get_browse_model_key() != generation.as_str() {
                         return;
@@ -3047,7 +3049,8 @@ impl Browser {
                         draft.name.into(),
                         draft.description.into(),
                         draft.definition.into(),
-                        actions::RULES_HELP.into(),
+                        target.into(),
+                        revision.into(),
                     );
                 });
             }
@@ -3267,11 +3270,9 @@ impl Browser {
                 match draft {
                     Ok(d) => {
                         ui.set_form_error("".into());
-                        ui.set_form_name(d.name.into());
-                        ui.set_form_description(d.description.into());
                         ui.set_form_value(d.definition.into());
-                        if matches!(mode.as_str(), "rules" | "new-rules") {
-                            ui.set_form_help(actions::RULES_HELP.into());
+                        if mode == "new-rules" {
+                            ui.invoke_start_new_filters();
                         }
                     }
                     Err(e) => ui.set_form_error(readable(&e).into()),
@@ -5716,7 +5717,6 @@ fn clear_form(ui: &AppWindow) {
     ui.set_form_name("".into());
     ui.set_form_description("".into());
     ui.set_form_value("".into());
-    ui.set_form_help("".into());
     ui.set_form_error("".into());
     ui.set_form_busy(false);
 }

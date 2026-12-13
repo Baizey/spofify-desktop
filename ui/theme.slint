@@ -391,7 +391,7 @@ export component Field inherits Rectangle {
     vertical-stretch: 0;
     background: Theme.bg;
     border-radius: Theme.control-radius;
-    property <bool> show-focus: root.enabled && input.has-focus;
+    out property <bool> show-focus: root.enabled && input.has-focus;
     border-width: show-focus ? 2px : 1px;
     border-color: Theme.field-border(show-focus);
     opacity: enabled ? 1 : 0.55;
