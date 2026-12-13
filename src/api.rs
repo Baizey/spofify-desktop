@@ -1805,7 +1805,7 @@ fn valid_lower_hex_32(value: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{catalog::*, *};
     use std::{
         collections::VecDeque,
@@ -1852,7 +1852,7 @@ mod tests {
     }
 
     /// Owned loopback fixture: finite requests/reads, joined on every exit (including panic).
-    struct Wire {
+    pub(crate) struct Wire {
         origin: Origin,
         requests: Arc<Mutex<Vec<Recorded>>>,
         stop: Arc<AtomicBool>,
@@ -1860,7 +1860,7 @@ mod tests {
     }
 
     impl Wire {
-        fn new(responses: Vec<Vec<u8>>) -> Self {
+        pub(crate) fn new(responses: Vec<Vec<u8>>) -> Self {
             Self::with_responder(responses, |_, response| response)
         }
 
@@ -1958,7 +1958,7 @@ mod tests {
             }
         }
 
-        fn api(&self) -> Api {
+        pub(crate) fn api(&self) -> Api {
             Api::new(self.origin.clone()).unwrap()
         }
         fn recorded(&self) -> Vec<Recorded> {
@@ -1988,7 +1988,7 @@ mod tests {
         raw.into_bytes()
     }
 
-    fn json(body: &str) -> Vec<u8> {
+    pub(crate) fn json(body: &str) -> Vec<u8> {
         reply(200, &[("Content-Type", "application/json")], body)
     }
     #[tokio::test]

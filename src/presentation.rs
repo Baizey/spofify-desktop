@@ -616,14 +616,82 @@ async fn saved_disk<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static
     .flatten()
 }
 
-async fn load_saved(account: &Account, saved: SavedPlayback, visible: bool) -> Projection {
+struct DisplayRead {
+    proof: std::sync::Weak<crate::offline::SavedProof>,
+    display_revision: u64,
+    waveform: Option<media::Waveform>,
+}
+
+async fn load_saved(
+    media: &MediaDelivery,
+    saved: SavedPlayback,
+    watch: &Arc<SavedWatch>,
+    fallback: &mut Option<DisplayRead>,
+) {
+    let account = &media.delivery.account;
     let duration = saved.duration;
     let api = account.api.clone();
     let session = account.session.clone();
-    let extras = saved_disk(move || saved.content.read(&api, &session))
+    let content = saved.content.clone();
+    let mut extras = saved_disk(move || content.read(&api, &session))
         .await
         .unwrap_or_default();
-    project_saved(extras, duration, visible, account.offline)
+    let missing = extras.waveform.is_none()
+        && media.request.live_details
+        && !account.offline
+        && duration.is_some_and(|d| !d.is_zero())
+        && saved.content.matches(&media.request.track, None);
+    let proof = Arc::downgrade(&saved.content.proof);
+    let cached = fallback.as_ref().filter(|read| read.proof.ptr_eq(&proof));
+    if missing && let Some(read) = cached {
+        extras.waveform = read.waveform.clone();
+    }
+    // Keep saved art and lyrics independent of a slow or unavailable waveform.
+    media.saved(
+        project_saved(
+            extras,
+            duration,
+            media.request.saved_visible,
+            account.offline,
+        ),
+        Some(watch.clone()),
+    );
+    if missing
+        && cached.is_none()
+        && let Some(duration) = duration
+    {
+        let result = read_with_backoff(
+            async || {
+                if !watch.current() || !account.matches(&media.delivery.access) {
+                    return Ok(None);
+                }
+                saved
+                    .content
+                    .display_waveform(&account.api, &account.session, duration)
+                    .await
+            },
+            |error| error == TIMEOUT || error.can_retry_offline_read(),
+        )
+        .await
+        .ok()
+        .flatten();
+        *fallback = Some(DisplayRead {
+            proof,
+            display_revision: media.request.display_revision,
+            waveform: result.clone(),
+        });
+        if let Some(envelope) = result.and_then(|wave| wave.envelope) {
+            media.waveform(Some(envelope), Some(watch.clone()));
+        }
+    }
+}
+
+fn saved_envelope(
+    waveform: media::Waveform,
+    duration: Option<Duration>,
+) -> Option<media::Envelope> {
+    let envelope = waveform.envelope?;
+    envelope.matches_duration(duration?).then_some(envelope)
 }
 
 fn project_saved(
@@ -632,16 +700,9 @@ fn project_saved(
     visible: bool,
     offline: bool,
 ) -> Projection {
-    let waveform = extras.waveform.and_then(|waveform| {
-        let envelope = waveform.envelope?;
-        duration
-            .is_some_and(|d| {
-                !d.is_zero()
-                    && !envelope.bins.is_empty()
-                    && envelope.duration.abs_diff(d) <= envelope.duration_tolerance()
-            })
-            .then_some(envelope)
-    });
+    let waveform = extras
+        .waveform
+        .and_then(|wave| saved_envelope(wave, duration));
     let lyrics = visible.then(|| {
         extras
             .lyrics
@@ -713,7 +774,7 @@ async fn load_media(media: &MediaDelivery) -> &'static str {
                         | media::WaveformState::Timeout
                         | media::WaveformState::Cancelled
                 );
-                media.waveform(waveform);
+                media.waveform(waveform.envelope, None);
                 (available, settled)
             })
         },
@@ -924,6 +985,9 @@ async fn run_media(
     // Route changes affect saved lyric display, not live dock reads.
     let mut watched_run = None;
     let mut watch = None;
+    // A resumed decoder can reuse the same verified file. Hold only a weak
+    // reference, and require a fresh lifetime watch on every new run.
+    let mut fallback: Option<DisplayRead> = None;
     let mut watch_setup_failed = false;
     let mut was_visible = false;
     loop {
@@ -933,6 +997,13 @@ async fn run_media(
         let saved = request.playback.saved.clone();
         let selected = saved.as_ref().map(|s| s.run);
         let visible = request.saved_visible;
+        if fallback.as_ref().is_some_and(|read| {
+            read.display_revision != request.display_revision
+                || !request.live_details
+                || (watched_run != selected && read.waveform.is_none())
+        }) {
+            fallback = None;
+        }
         // Only a new run or reopening Now Playing can restart an exhausted
         // temporary setup budget.
         if watched_run != selected || (watch_setup_failed && visible && !was_visible) {
@@ -971,15 +1042,14 @@ async fn run_media(
                 request,
                 wanted: wanted.clone(),
             };
-            if let Some(saved) = saved.filter(|_| active_watch.is_some()) {
-                let data = tokio::select! {
+            if let (Some(saved), Some(active)) = (saved, active_watch) {
+                tokio::select! {
                     biased;
                     change = scope_changed(&mut access, Some(account)) => { if !change { break } continue; }
                     change = wanted.changed() => { if change.is_err() { break } continue; }
                     _ = SavedWatch::retired(active_watch.map(Arc::as_ref)) => continue,
-                    data = load_saved(account, saved, visible) => data,
-                };
-                media.saved(data, active_watch.cloned());
+                    _ = load_saved(&media, saved, active, &mut fallback) => (),
+                }
             } else if media.request.playback.saved.is_some()
                 || !media.request.live_details
                 || account.offline
@@ -1082,14 +1152,16 @@ impl MediaDelivery {
         self.apply(move |ui| ui.set_cover_art(artwork_image(art)));
     }
 
-    fn waveform(&self, waveform: media::Waveform) {
+    fn waveform(&self, envelope: Option<media::Envelope>, watch: Option<Arc<SavedWatch>>) {
         let track = self.request.track.clone();
         let binding = self.request.loudness_binding.clone();
         self.apply(move |ui| {
-            let samples = waveform_model(&track, &binding, waveform.envelope.as_ref());
+            let samples = waveform_model(&track, &binding, envelope.as_ref());
             // The dock checks identity and duration at paint time. Reports can
             // arrive after analysis, or become incompatible after it loads.
-            ui.set_dock_waveform(samples);
+            if watch.as_ref().is_none_or(|watch| watch.current()) {
+                ui.set_dock_waveform(samples);
+            }
         });
     }
 
@@ -1352,6 +1424,27 @@ mod tests {
         }
         let dock = project(Some(Duration::from_secs(1)), false);
         assert!(dock.art.is_some() && dock.waveform.is_some() && dock.lyrics.is_none());
+    }
+
+    #[test]
+    fn downloaded_peaks_survive_a_clock_label_change_but_require_decoder_agreement() {
+        let mut content = media::saved::tests::content("track");
+        let wave = &mut content["waveform"];
+        wave["frames"] = serde_json::json!(253_000);
+        wave["sampleRate"] = serde_json::json!(1_000);
+        wave["durationSeconds"] = serde_json::json!(253.0);
+        wave["bins"] = serde_json::json!(vec![100; 2048]);
+        let body = serde_json::to_vec(&content).unwrap();
+        let peaks = media::saved::decode_extras(&body, "track")
+            .waveform
+            .unwrap();
+        let check = |ms| saved_envelope(peaks.clone(), Some(Duration::from_millis(ms)));
+        // The catalog reads 4:13, while the decoder clock floors to 4:12.
+        assert!(check(252_959).is_some());
+        assert!(check(252_750).is_some());
+        assert!(check(252_749).is_none());
+        assert!(check(0).is_none());
+        assert!(saved_envelope(peaks, None).is_none());
     }
 
     #[test]
