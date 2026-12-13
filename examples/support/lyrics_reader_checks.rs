@@ -379,6 +379,7 @@ pub(super) fn run(
             seeks.borrow().is_empty(),
             "old occurrence retained its keyboard seek"
         );
+        press(&ui, Key::DownArrow);
         press(&ui, Key::End);
         let scrolled = frame(&ui);
         assert!(
@@ -390,6 +391,21 @@ pub(super) fn run(
             ),
             "seek thumb remained pinned vertically"
         );
+        press(&ui, Key::Return);
+        let elapsed = ui.get_elapsed();
+        click(&ui, 1530., 270.); // Current line
+        let returned = frame(&ui);
+        assert!(
+            thumb_y(&returned, rail_x, 306..980, GOLD).abs_diff(first_y + pitch) <= 1,
+            "Current line did not return to the playing cue"
+        );
+        assert!(!region_has(&returned, 285..400, 250..300, GOLD));
+        assert_eq!(ui.get_elapsed(), elapsed);
+        assert!(
+            seeks.borrow().is_empty(),
+            "reading controls sought playback"
+        );
+        save("current-line", &returned);
         press(&ui, Key::Home);
         ui.set_lyric_seek_before_ms(0);
         move_pointer(&ui, second);

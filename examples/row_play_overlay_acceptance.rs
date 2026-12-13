@@ -41,11 +41,13 @@ const SEARCH_ARTIST: i32 = 12;
 const OUTSIDE: Point = (4., 4.);
 // Logical anchors measured in the 1280×720 native frames. Use the body clear
 // of metadata for selection and hover; Play and menu explicitly hit their slots.
-const SEARCH_BODY: Point = (400., 241.);
-const SEARCH_PLAY: Point = (244., 251.);
-const SEARCH_FALLBACK: Point = (244., 367.);
-const SEARCH_MENU: Point = (928., 251.);
-const SEARCH_TITLE: Point = (310., 241.);
+const SEARCH_CENTER: f32 = 213.;
+const SEARCH_PITCH: f32 = 58.;
+const SEARCH_BODY: Point = (400., SEARCH_CENTER - 10.);
+const SEARCH_PLAY: Point = (244., SEARCH_CENTER);
+const SEARCH_FALLBACK: Point = (244., SEARCH_CENTER + 2. * SEARCH_PITCH);
+const SEARCH_MENU: Point = (928., SEARCH_CENTER);
+const SEARCH_TITLE: Point = (310., SEARCH_CENTER - 10.);
 const UPCOMING_HOVER: Point = (1120., 295.);
 const QUEUE_BODY: Point = (1120., 295.);
 const QUEUE_TITLE: Point = (1035., 285.);
@@ -677,9 +679,9 @@ fn captures(script: &mut Script) {
     script.shot("02a-search-title-hover");
     script.hover((400., SEARCH_FALLBACK.1));
     script.shot("03-search-fallback-hover");
-    script.hover((400., 309.));
+    script.hover((400., SEARCH_CENTER + SEARCH_PITCH));
     script.shot("03a-search-album-hover");
-    script.hover((400., 425.));
+    script.hover((400., SEARCH_CENTER + 3. * SEARCH_PITCH));
     script.shot("03b-search-artist-hover");
     script.hover(OUTSIDE);
     script.shot("05-queue-current-art-and-played");
@@ -861,7 +863,7 @@ fn assertions(s: &mut Script) {
     s.step("body selection is visible", |f, ui| {
         let frame = f.snapshot(ui)?;
         let x = 450;
-        let y = 223;
+        let y = SEARCH_CENTER as usize - 28;
         let offset = (y * frame.width() as usize + x) * 4;
         check(
             frame.as_bytes()[offset..offset + 3] == [0xdf, 0xbd, 0x78],
@@ -900,7 +902,7 @@ fn assertions(s: &mut Script) {
         vec![row("play", Page::Search, 0)],
     );
 
-    s.click((312., 263.));
+    s.click((312., SEARCH_CENTER + 12.));
     s.expect(
         "artist link avoids row Play",
         vec![Receipt::Entity("artist".into(), "vera".into())],
@@ -916,7 +918,7 @@ fn assertions(s: &mut Script) {
         "overflow menu routes its own operation",
         vec![row("queue", Page::Search, 0)],
     );
-    s.click((400., 300.));
+    s.click((400., SEARCH_CENTER + SEARCH_PITCH - 9.));
     let album = Receipt::Row("open".into(), 1, "album-glass".into());
     s.expect(
         "album row body opens instead of playing",
@@ -926,18 +928,18 @@ fn assertions(s: &mut Script) {
     s.expect("Enter on album body opens", vec![album.clone()]);
     s.key(Key::Space);
     s.expect("Space on album body opens", vec![album]);
-    s.click((244., 309.));
+    s.click((244., SEARCH_CENTER + SEARCH_PITCH));
     s.expect(
         "album artwork Play is distinct from opening the album",
         vec![Receipt::Row("play".into(), 1, "album-glass".into())],
     );
-    s.click((244., 425.));
+    s.click((244., SEARCH_CENTER + 3. * SEARCH_PITCH));
     s.expect(
         "unplayable artist art still opens the artist",
         vec![Receipt::Row("open".into(), 3, "artist-vera".into())],
     );
 
-    s.click((244., 483.));
+    s.click((244., SEARCH_CENTER + 4. * SEARCH_PITCH));
     s.key(Key::Return);
     s.key(Key::Space);
     s.expect(
@@ -1398,13 +1400,13 @@ fn assertions(s: &mut Script) {
     });
     // The leading control clips out, but part of the row is still on screen.
     // The overscan delegate must not retain a live keyboard action here.
-    s.wheel(-240.);
+    s.wheel(11. - SEARCH_CENTER);
     s.step(
         "evict catalog Play before crossing the overscan boundary",
         |_, ui| {
             let pos = CatalogPosition::read(ui);
             check(
-                (pos.y + 240.).abs() < 1. && pos.row == -1,
+                (pos.y + SEARCH_CENTER - 11.).abs() < 1. && pos.row == -1,
                 format!("clipped, still-mounted Play kept focus: {pos:?}"),
             )
         },
@@ -1586,7 +1588,7 @@ fn title_routes(s: &mut Script) {
         f.show(ui, Page::Search);
         Ok(())
     });
-    s.click((330., 531.));
+    s.click((330., SEARCH_CENTER + 5. * SEARCH_PITCH - 10.));
     s.click((1025., 340.));
     s.step("artless dock with an unknown album", |_, ui| {
         ui.set_now_album_id("".into());

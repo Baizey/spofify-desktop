@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { Action, Caption, CheckChoice, Divider, Eyebrow, Field, Notice, Theme } from "theme.slint";
+import { Action, Caption, CheckChoice, Divider, Field, Notice, Theme } from "theme.slint";
 
 export component SignInView inherits Rectangle {
     in-out property <string> origin;
@@ -40,11 +40,24 @@ export component SignInView inherits Rectangle {
                     Text { text: "Sign in"; color: Theme.text; font-size: 26px; font-weight: 700; wrap: word-wrap; }
                     Rectangle { height: 11px; }
                     Caption { text: "Server address"; color: Theme.text; }
-                    Field { text <=> root.origin; field-label: "Server address"; placeholder-text: "https://music.example.com"; enabled: !root.busy; edited => { root.server-edited(); } }
+                    Field {
+                        text <=> root.origin; field-label: "Server address"; placeholder-text: "https://music.example.com";
+                        enabled: !root.busy; edited => { root.server-edited(); }
+                        accepted => { if root.origin != "" { username-field.select-all(); } }
+                    }
                     Caption { text: "Username"; color: Theme.text; }
-                    Field { text <=> root.username; field-label: "Username"; enabled: !root.busy; edited => { root.username-edited(); } }
+                    username-field := Field {
+                        text <=> root.username; field-label: "Username"; enabled: !root.busy;
+                        edited => { root.username-edited(); }
+                        accepted => { if root.username != "" { password-field.take-focus(); } }
+                    }
                     HorizontalLayout { height: 28px; Caption { text: "Password"; color: Theme.text; } Rectangle { horizontal-stretch: 1; } Action { text: root.reveal-password ? "Hide" : "Show"; accessible-label: root.reveal-password ? "Hide password" : "Show password"; quiet: true; height: 28px; enabled: !root.busy; clicked => { root.reveal-password = !root.reveal-password; } } }
-                    Field { text <=> root.password; field-label: "Password"; input-type: root.reveal-password ? InputType.text : InputType.password; enabled: !root.busy; accepted => { if root.ready { root.reveal-password = false; root.sign-in(); } } }
+                    password-field := Field {
+                        text <=> root.password; field-label: "Password";
+                        input-type: root.reveal-password ? InputType.text : InputType.password;
+                        enabled: !root.busy;
+                        accepted => { if root.ready { root.reveal-password = false; root.sign-in(); } }
+                    }
                     CheckChoice { text: "Keep me signed in"; checked <=> root.keep-signed-in; enabled: !root.busy; }
                     HorizontalLayout {
                         spacing: 8px;
@@ -53,7 +66,7 @@ export component SignInView inherits Rectangle {
                     }
                     if root.offline && !root.busy: HorizontalLayout {
                         spacing: 8px;
-                        Caption { text: "Offline Mode"; vertical-alignment: center; }
+                        Caption { text: "Offline"; vertical-alignment: center; }
                         Rectangle { horizontal-stretch: 1; }
                         Action { text: "Go online"; clicked => { root.go-online(); } }
                     }
@@ -137,6 +150,10 @@ export component Editor inherits Rectangle {
         focus-on-click: false;
         capture-key-pressed(event) => {
             if event.text == Key.Escape && !root.busy { if !event.repeat { root.cancel(); } return accept; }
+            if event.modifiers.control && event.text == Key.Return && !root.deleting {
+                if !event.repeat && root.ready { root.save(); }
+                return accept;
+            }
             return reject;
         }
         ScrollView {
@@ -150,7 +167,6 @@ export component Editor inherits Rectangle {
                     background: Theme.panel; border-radius: Theme.container-radius; border-width: 1px; border-color: Theme.line;
                     editor-form := VerticalLayout {
                         padding: 15px; spacing: 10px;
-                        if !root.deleting || root.confirm-subject == "": Eyebrow { text: root.mode == "remove-saved" ? "SAVED OFFLINE" : "PLAYLIST MANAGEMENT"; }
                         Text {
                             text: root.deleting && root.confirm-subject != ""
                                 ? (root.mode == "delete" ? "Delete “" : root.remove-offline-save ? "Remove offline save for “" : "Remove from Saved: “") + root.confirm-subject + "”?"
@@ -170,7 +186,7 @@ export component Editor inherits Rectangle {
                             text <=> root.name;
                             field-label: "Playlist name";
                             enabled: !root.busy;
-                            init => { self.take-focus(); }
+                            init => { self.select-all(); }
                             accepted => { if root.ready && !root.editing-rules { root.save(); } }
                         }
                         if root.editing-description: Caption { text: "Description (optional)"; color: Theme.text; }
@@ -195,6 +211,7 @@ export component Editor inherits Rectangle {
                             Action {
                                 text: root.busy ? "Working…" : root.mode == "remove-saved" ? (root.remove-offline-save && root.confirm-subject != "" ? "Remove offline save" : "Remove from Saved") : root.deleting ? "Delete playlist" : root.creating ? "Create playlist" : "Save changes";
                                 enabled: root.ready; primary: !root.deleting;
+                                secondary-ink: root.deleting ? Theme.error : Theme.text;
                                 clicked => { root.save(); }
                             }
                         }

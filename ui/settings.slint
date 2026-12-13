@@ -1,5 +1,5 @@
 import { Action, Caption, Divider, Theme } from "theme.slint";
-import { PlaybackSeekStyle } from "seekbar-form.slint";
+import { PlaybackSeekStyle, SeekBarForm } from "seekbar-form.slint";
 
 component SettingsLabel inherits Text {
     color: Theme.text;
@@ -38,8 +38,9 @@ component SettingsChoice inherits SettingsAction {
     accessible-checked: self.selected;
     // The mark makes the checked state recognizable without relying on tint.
     if root.selected: Rectangle {
-        x: (parent.width - self.width) / 2; y: parent.height - 6px;
-        width: 14px; height: 2px; border-radius: 1px;
+        x: root.leading ? 5px : (parent.width - self.width) / 2;
+        y: root.leading ? (parent.height - self.height) / 2 : parent.height - 6px;
+        width: root.leading ? 2px : 14px; height: root.leading ? 18px : 2px; border-radius: 1px;
         background: Theme.primary; accessible-role: none;
     }
 }
@@ -164,6 +165,11 @@ export component Settings inherits Rectangle {
     property <bool> split: root.width >= 640px + 100px * max(0, Theme.density - 1);
     property <length> panel-width: root.split ? (root.width - root.gap) / 2 : root.width;
     property <length> origin: root.absolute-position.y;
+    // Keep equal columns and the full "Threaded ribbon" label at each density.
+    property <length> style-space: root.width - 2 * root.inset;
+    property <length> style-minimum: 32px + 134px * Theme.density;
+    property <int> columns: root.style-space >= 3 * root.style-minimum + 16px ? 3
+        : root.style-space >= 2 * root.style-minimum + 8px ? 2 : 1;
 
     content := VerticalLayout {
         x: 0px; y: 0px; width: parent.width;
@@ -224,11 +230,19 @@ export component Settings inherits Rectangle {
                 height: root.split ? parent.height : self.min-height;
                 inset: root.inset;
                 title: "Density";
-                FlexboxLayout {
-                    flex-wrap: wrap; alignment: stretch; spacing: 5px;
+                VerticalLayout {
+                    spacing: 8px;
                     for choice in [{ name: "Compact", scale: 0.85 }, { name: "Standard", scale: 1.0 }, { name: "Large", scale: 1.2 }]: SettingsChoice {
                         text: choice.name;
-                        horizontal-stretch: 1;
+                        leading: true; leading-inset: 16px;
+                        height: max(38px, (root.split ? 52px : 38px) * Theme.density);
+                        property <string> percent: round((self.selected ? root.scale : choice.scale) * 100) + "%";
+                        accessible-description: self.percent;
+                        Caption {
+                            x: parent.width - self.width - 16px; width: self.preferred-width; height: parent.height;
+                            text: parent.percent; color: parent.selected ? Theme.primary : Theme.muted;
+                            accessible-role: none;
+                        }
                         selected: choice.scale == 0.85 ? root.scale < 0.95
                             : choice.scale == 1.0 ? root.scale >= 0.95 && root.scale < 1.10 : root.scale >= 1.10;
                         focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
@@ -241,7 +255,7 @@ export component Settings inherits Rectangle {
             inset: root.inset;
             title: "Seekbar style";
             FlexboxLayout {
-                flex-wrap: wrap; alignment: stretch; spacing: 5px;
+                flex-wrap: wrap; alignment: stretch; spacing: 8px;
                 for choice in [
                     { name: "Plain", style: PlaybackSeekStyle.plain },
                     { name: "Capsule bars", style: PlaybackSeekStyle.capsule-bars },
@@ -251,10 +265,26 @@ export component Settings inherits Rectangle {
                     { name: "Sparse peaks", style: PlaybackSeekStyle.sparse-peaks },
                 ]: SettingsChoice {
                     text: choice.name;
+                    min-width: floor((root.style-space + 8px) / root.columns / 1px) * 1px - 8px;
                     horizontal-stretch: 1;
+                    height: 36px * Theme.density + self.label-bottom-inset;
+                    label-bottom-inset: 30px;
                     selected: root.seekbar-style == choice.style;
                     focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
                     clicked => { root.seekbar-style-changed(choice.style); }
+                    // Same painter as the dock. A fixed sample keeps styles
+                    // comparable even before a track has been selected.
+                    SeekBarForm {
+                        x: 8px; width: parent.width - 16px;
+                        y: parent.height - 34px; height: 22px;
+                        background: transparent;
+                        style: choice.style; ratio: 0.43; position-known: true;
+                        accent: parent.selected ? Theme.primary : Theme.muted;
+                        thumb-color: self.accent;
+                        waveform: [0.2, 0.4, 0.75, 0.2, 0.32, 0.92, 0.78, 0.42, 0.55, 0.23,
+                            0.16, 0.35, 0.49, 0.82, 0.51, 0.7, 0.4, 0.14, 0.33, 0.7,
+                            0.62, 0.82, 0.97, 0.3, 0.13, 0.2, 0.59, 0.38, 0.26, 0.12];
+                    }
                 }
             }
         }

@@ -11,7 +11,7 @@ use std::{
 
 use futures_util::{StreamExt, stream};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
-use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use tokio::sync::{Semaphore, watch};
 
 use crate::{
@@ -379,6 +379,20 @@ struct Publisher {
     pending: Arc<Mutex<Option<Update>>>,
 }
 
+// A frame usually adds one decoded cover. Slint compares images backed by
+// shared pixel buffers by identity, so unchanged rows need no notification.
+fn update_covers(model: &VecModel<Image>, rows: Vec<Image>) {
+    for (index, image) in rows.into_iter().enumerate() {
+        // Slint 1.18 reports two empty Images as unequal.
+        if model
+            .row_data(index)
+            .is_some_and(|old| old != image && (old.size().width != 0 || image.size().width != 0))
+        {
+            model.set_row_data(index, image);
+        }
+    }
+}
+
 impl Publisher {
     fn post(&self, update: Update) {
         // Latest frame wins, with at most one queued Slint callback. A stalled
@@ -412,10 +426,21 @@ impl Publisher {
                         .collect::<Vec<_>>();
                     // Recheck after materializing UI buffers, just before publishing.
                     if delivery.current(&access, &requests) {
-                        ui.set_artwork_offset(delivery.request.window.start as i32);
-                        ui.set_artwork_ranked(delivery.request.show_ranked);
+                        let offset = delivery.request.window.start as i32;
+                        let ranked = delivery.request.show_ranked;
                         ui.set_page_artwork(hero);
-                        ui.set_browse_artwork(ModelRc::new(VecModel::from(rows)));
+                        let shown = ui.get_browse_artwork();
+                        if ui.get_artwork_offset() == offset
+                            && ui.get_artwork_ranked() == ranked
+                            && shown.row_count() == rows.len()
+                            && let Some(model) = shown.as_any().downcast_ref::<VecModel<Image>>()
+                        {
+                            update_covers(model, rows);
+                        } else {
+                            ui.set_artwork_offset(offset);
+                            ui.set_artwork_ranked(ranked);
+                            ui.set_browse_artwork(ModelRc::new(VecModel::from(rows)));
+                        }
                     }
                 }
                 Some(Update::Invalidate) if !ui.get_signed_in() || !active(&access, &requests) => {
@@ -589,6 +614,20 @@ mod tests {
             offline: false,
             personal: Default::default(),
         }
+    }
+
+    #[test]
+    fn progressive_covers_replace_only_the_changed_slots_and_clear_misses() {
+        let first = Image::from_rgba8(Pixels::new(2, 2));
+        let second = Image::from_rgba8(Pixels::new(2, 2));
+        let model = VecModel::from(vec![first.clone(), Image::default(), second.clone()]);
+        update_covers(
+            &model,
+            vec![first.clone(), second.clone(), Image::default()],
+        );
+        assert_eq!(model.row_data(0), Some(first));
+        assert_eq!(model.row_data(1), Some(second));
+        assert_eq!(model.row_data(2).unwrap().size().width, 0);
     }
 
     #[test]
