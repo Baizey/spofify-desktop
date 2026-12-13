@@ -89,6 +89,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let width: u32 = args.next().unwrap().parse()?;
     let height: u32 = args.next().unwrap().parse()?;
     let narrow = width < 820;
+    // At 1280 the docked Queue occupies the rightmost 304px. Target the
+    // ranked row's overflow button, not the empty part of the Queue.
+    let menu_x = if narrow { width as f32 - 40.0 } else { 928.0 };
     let ui = AppWindow::new()?;
     ui.set_inspection_width(width as f32);
     ui.set_inspection_height(height as f32);
@@ -271,12 +274,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         events.borrow_mut().pop(),
                         Some(("play".into(), "".into(), "rank-0".into()))
                     );
-                    click(&ui, width as f32 - 40.0, y);
+                    click(&ui, menu_x, y);
                     capture("track-menu");
+                    // Enter alone also plays a focused row when the click missed.
+                    key(&ui, Key::DownArrow.into());
                     key(&ui, Key::Return.into());
                     assert_eq!(
                         events.borrow_mut().pop(),
-                        Some(("play".into(), "".into(), "rank-0".into()))
+                        Some(("queue".into(), "".into(), "rank-0".into()))
                     );
                     let mut controls = ui.get_history_top_controls();
                     controls.local_audio = true;
@@ -290,7 +295,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 6 => {
                     capture("offline-rows");
-                    click(&ui, width as f32 - 40.0, 145.0);
+                    click(&ui, menu_x, 145.0);
                     capture("offline-track-menu");
                     key(&ui, Key::DownArrow.into());
                     key(&ui, Key::Return.into());
