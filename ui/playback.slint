@@ -9,6 +9,11 @@ global SeekBarStyle {
     public pure function accent(focused: bool, resting: color) -> color {
         return focused ? Theme.tertiary : resting;
     }
+    public pure function time(seconds: float) -> string {
+        let whole = floor(max(0, seconds));
+        let remainder = mod(whole, 60);
+        return floor(whole / 60) + ":" + (remainder < 10 ? "0" : "") + remainder;
+    }
 }
 
 export component SeekBar inherits Rectangle {
@@ -21,6 +26,9 @@ export component SeekBar inherits Rectangle {
     callback seek(float);
     height: 24px;
     min-width: 0px;
+    // Let the clock follow a drag or held arrow without seeking the actual
+    // player (or moving the lyrics) until the gesture is released.
+    out property <float> preview: control.value;
     property <float> ratio: clamp(control.value / max(1, duration), 0, 1);
     property <color> accent: SeekBarStyle.accent(root.enabled && control.has-focus, Theme.primary);
     property <bool> scrubbing;
@@ -43,6 +51,7 @@ export component SeekBar inherits Rectangle {
         minimum: 0; maximum: max(1, root.duration);
         enabled: root.enabled;
         accessible-label: "Playback position";
+        accessible-description: root.position-known ? SeekBarStyle.time(self.value) + " of " + SeekBarStyle.time(root.duration) : "";
         accessible-action-increment => { root.commit(self.value + self.step); }
         accessible-action-decrement => { root.commit(self.value - self.step); }
         accessible-action-set-value(value) => { if value.is-float() { root.commit(value.to-float()); } }
@@ -117,9 +126,7 @@ export component Transport inherits Rectangle {
 
 component Clock inherits Caption {
     in property <float> seconds;
-    property <int> whole: floor(max(0, seconds));
-    property <int> remainder: mod(whole, 60);
-    text: floor(whole / 60) + ":" + (remainder < 10 ? "0" : "") + remainder;
+    text: SeekBarStyle.time(seconds);
     font-family: "JetBrains Mono"; font-size: 11px; width: 41px; horizontal-alignment: center;
     accessible-role: text;
 }
@@ -156,8 +163,12 @@ component VolumeSlider inherits Rectangle {
         Rectangle { x: 2px + (parent.width - 12px) * slider.value / 100; y: (parent.height - 9px) / 2; width: 9px; height: 9px; border-radius: 5px; background: root.accent; }
     }
     Caption {
-        y: 26px; height: 12px;
-        text: "Desktop"; font-size: 10px * Theme.density; horizontal-alignment: center;
+        y: 24px; height: 14px;
+        property <string> percent: round(slider.value) + "%";
+        // The small dock has room for only one of these at a time.
+        text: parent.width >= 78px * Theme.density ? "Desktop " + self.percent
+            : slider.has-focus ? self.percent : "Desktop";
+        font-size: 10px * Theme.density; horizontal-alignment: center;
         accessible-role: none;
     }
 }
@@ -180,6 +191,7 @@ export component PlayerBar inherits Rectangle {
     in property <bool> locked;
     in property <string> track;
     in property <string> track-id;
+    in property <string> occurrence;
     in property <string> subtitle;
     in property <string> output;
     in property <string> output-glyph;
@@ -353,15 +365,17 @@ export component PlayerBar inherits Rectangle {
             previous => { root.previous(); } toggle => { root.toggle(); } next => { root.next(); }
             queue-action(op, key) => { root.queue-action(op, key); }
         }
-        HorizontalLayout {
+        // Scope the gesture to this queue occurrence. Entering another copy
+        // of the same recording must also retire an in-flight pointer grab.
+        for visit in [root.occurrence]: HorizontalLayout {
             y: root.layered ? 44px : 52px; height: 22px; spacing: 4px;
             visible: !root.has-track || root.duration > 0;
             property <bool> show-time: root.has-track && root.duration > 0;
             Clock {
-                seconds: root.elapsed; visible: parent.show-time;
+                seconds: timeline.preview; visible: parent.show-time;
                 accessible-label: "Elapsed " + self.text;
             }
-            SeekBar {
+            timeline := SeekBar {
                 elapsed: parent.show-time ? root.elapsed : 0;
                 duration: parent.show-time ? root.duration : 0;
                 position-known: parent.show-time;
@@ -370,7 +384,7 @@ export component PlayerBar inherits Rectangle {
                 seekbar-style: root.seekbar-style;
                 horizontal-stretch: 1;
                 enabled: parent.show-time && !root.locked && root.can-seek;
-                seek(v) => { root.seek(v); }
+                seek(v) => { if visit == root.occurrence { root.seek(v); } }
             }
             Clock {
                 seconds: root.duration; visible: parent.show-time;

@@ -138,6 +138,20 @@ component LyricsReader inherits Rectangle {
         }
     }
     function pan(step: length) { reader.content-x = clamp(reader.content-x + step, -root.horizontal-limit, 0px); }
+    // Keep playback out of the scroll loop. Jump on request without seeking
+    // or leaving a keyboard selection armed on a different line.
+    function show-current() {
+        let index = root.position.played;
+        if index < 0 || index >= root.cue-layout.length { return; }
+        root.cancel-presses();
+        root.chosen-line = -1;
+        root.take-focus();
+        root.reveal();
+        reader.content-x = 0px;
+        let row = root.cue-layout[index];
+        let center = verses.y + row.center;
+        reader.content-y = clamp(max(row.height, reader.visible-height) / 2 - center, -root.vertical-limit, 0px);
+    }
 
     property <length> heading-y: 10px;
     property <length> heading-line: max(33px, heading.preferred-height);
@@ -311,7 +325,18 @@ component LyricsReader inherits Rectangle {
             content-width: max(self.visible-width, verses.preferred-width);
             content-height: max(self.visible-height, credit.y + credit.height + 6px);
             changed content-x => { root.cancel-presses(); }
-            changed content-y => { root.cancel-presses(); }
+            changed content-y => {
+                root.cancel-presses();
+                // Page and wheel scrolling must not leave Enter targeting a
+                // line the listener can no longer see. Horizontal pan is safe.
+                if root.chosen-line >= 0 && root.chosen-line < root.cue-layout.length {
+                    let row = root.cue-layout[root.chosen-line];
+                    let center = self.content-y + verses.y + row.center;
+                    if center + row.height / 2 <= 0px || center - row.height / 2 >= self.visible-height {
+                        root.chosen-line = -1;
+                    }
+                }
+            }
             verses := VerticalLayout {
                 x: 0px; y: 3px;
                 width: reader.content-width;
@@ -563,7 +588,7 @@ component LyricsReader inherits Rectangle {
             content-x <=> reader.content-x;
             take-reading-focus => { root.take-focus(); }
         }
-        if browse-focus.has-focus: Rectangle {
+        if browse-focus.has-focus && !root.seekable-rail: Rectangle {
             x: 6px; y: root.heading-y; width: heading.preferred-width + root.edge; height: root.heading-line;
             border-width: 2px; border-color: Theme.tertiary; border-radius: 5px;
         }
@@ -579,6 +604,15 @@ component LyricsReader inherits Rectangle {
         changed has-focus => { if !root.seekable-rail { root.focus-changed(self.has-focus); } }
         key-pressed(event) => { root.key-down(event) }
         key-released(event) => { root.key-up(event) }
+    }
+    if root.first-timed >= 0 && root.vertical-limit > 0px: Action {
+        x: parent.width - root.edge - self.width;
+        y: root.heading-y + (root.heading-line - self.height) / 2;
+        width: self.min-width; height: root.heading-line;
+        text: "Current line"; quiet: true; secondary-ink: Theme.primary;
+        accessible-label: "Show current lyric line";
+        enabled: root.active && root.position.played >= 0 && root.position.played < root.cue-layout.length;
+        clicked => { root.show-current(); }
     }
 }
 
@@ -670,14 +704,11 @@ export component NowPlaying inherits Rectangle {
 
             Eyebrow { x: 0px; y: 0px; height: 28px; text: "NOW PLAYING"; }
 
-            if !root.has-track: VerticalLayout {
-                y: 59px; height: 100px; alignment: start; spacing: 6px;
-                Text {
-                    text: "Nothing playing"; color: Theme.text;
-                    font-size: 28px * Theme.density; font-weight: 700;
-                    wrap: word-wrap;
-                }
-                Caption { text: "Play a track from your library to get started."; font-size: 14px * Theme.density; wrap: word-wrap; }
+            if !root.has-track: Text {
+                y: root.deck-top; width: parent.width;
+                text: "Nothing playing"; color: Theme.text;
+                font-size: 28px * Theme.density; font-weight: 700;
+                wrap: word-wrap;
             }
 
             deck := Rectangle {

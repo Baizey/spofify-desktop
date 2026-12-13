@@ -25,7 +25,7 @@ component OutputDeviceVisuals inherits Rectangle {
         width: 18px; height: self.width;
     }
     labels := VerticalLayout {
-        x: 36px; width: max(0px, parent.width - self.x - root.action-size * 2 - 4px);
+        x: 36px; width: max(0px, parent.width - self.x - root.action-size * (root.current ? 2 : 1) - 4px);
         y: (parent.height - self.height) / 2; height: self.preferred-height;
         spacing: 2px;
         Text {
@@ -256,6 +256,7 @@ export component OutputPicker inherits Action {
                         status-text := Caption {
                             x: panel.edge - panel.row-left; width: parent.width - self.x; height: parent.height;
                             text: root.message; wrap: word-wrap; min-width: 0px;
+                            accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
                         }
                     }
                     for eligible in [true, false]: VerticalLayout {
@@ -269,7 +270,10 @@ export component OutputPicker inherits Action {
                                 pointer-focus-visible: false;
                                 background: self.enabled && self.has-hover ? Theme.raised : transparent;
                                 accessible-label: eligible ? "Select output: " + device.name : device.name;
-                                accessible-description: choice-visuals.reason;
+                                // The device glyph distinguishes identically named outputs.
+                                accessible-description: !eligible ? choice-visuals.reason
+                                    : device.glyph == "mobile-output" ? "Mobile device"
+                                    : device.glyph == "desktop-output" ? "Desktop" : "";
                                 click-scope: index + ":" + device.id;
                                 changed click-scope => { if self.has-focus { close-button.take-focus(); } }
                                 changed has-focus => {

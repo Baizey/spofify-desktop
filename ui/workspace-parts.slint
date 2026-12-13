@@ -1,6 +1,12 @@
 import { ScrollView } from "std-widgets.slint";
 import { Action, Caption, Divider, Eyebrow, Theme } from "theme.slint";
 
+component RailAction inherits Action {
+    accessible-checkable: true;
+    accessible-checked: self.selected;
+    animate background { duration: Theme.reduce-motion || self.has-hover || self.has-focus || !self.enabled || self.selected ? 0ms : 85ms; easing: ease-out; }
+}
+
 export component WorkspaceRail inherits Rectangle {
     in property <string> kind;
     in property <string> account;
@@ -49,9 +55,10 @@ export component WorkspaceRail inherits Rectangle {
             }
             Rectangle { height: root.short ? 3px : 13px; }
             Eyebrow { text: "YOUR LIBRARY"; color: Theme.muted; height: root.short ? 18px : 22px; }
-            history := Action {
+            history := RailAction {
                 text: "History"; icon: "◷"; leading: true; quiet: true; min-width: 0px; height: 32px;
                 accessible-expanded: root.history-open;
+                accessible-checkable: false;
                 enabled: !root.locked; clicked => { root.navigate("history"); }
                 changed has-focus => { if self.has-focus { scroll.reveal(self.y, self.height); } }
                 Text {
@@ -66,11 +73,10 @@ export component WorkspaceRail inherits Rectangle {
                 entries := VerticalLayout {
                     x: 19px; width: parent.width - self.x; height: parent.height; spacing: 0px;
                     for leaf in [{ name: "Recent", id: "recent" }, { name: "Top", id: "top" },
-                                 { name: "Year", id: "year" }, { name: "Month", id: "month" }]: Action {
+                                 { name: "Year", id: "year" }, { name: "Month", id: "month" }]: RailAction {
                         text: leaf.name; quiet: true; leading: true;
                         leading-inset: 12px; label-min-inset: 0px; min-width: 0px; height: root.short ? 26px : 28px;
                         selected: root.history-leaf == leaf.id;
-                        accessible-checkable: true; accessible-checked: self.selected;
                         enabled: !root.locked;
                         clicked => { root.history-changed(leaf.id); }
                         changed has-focus => { if self.has-focus { scroll.reveal(leaves.y + self.y, self.height); } }
@@ -81,7 +87,7 @@ export component WorkspaceRail inherits Rectangle {
                     }
                 }
             }
-            playlists := Action {
+            playlists := RailAction {
                 text: "Playlists"; icon: "playlists"; leading: true; quiet: true; min-width: 0px;
                 selected: root.kind == "playlists" || root.kind == "playlist" || root.kind == "playlist-manual" || root.kind == "playlist-rules" || root.kind == "picker";
                 accessible-description: self.selected ? "Current section" : "Your playlists";
@@ -91,8 +97,8 @@ export component WorkspaceRail inherits Rectangle {
             Rectangle { height: root.short ? 3px : 13px; }
             Divider { }
             Eyebrow { text: "ON THIS DEVICE"; color: Theme.muted; height: root.short ? 19px : 25px; letter-spacing: root.compact ? 0.6px : 1.2px; }
-            saved := Action {
-                text: "Downloads"; icon: root.compact && Theme.density > 1.05 ? "" : "↓"; leading: true; quiet: true; min-width: 0px;
+            saved := RailAction {
+                text: "Downloads"; icon: "↓"; leading: true; quiet: true; min-width: 0px;
                 selected: root.kind == "offline" || root.kind == "saved-collection";
                 accessible-description: self.selected ? "Current section" : "Music saved on this device";
                 enabled: !root.locked; clicked => { root.navigate("offline"); }
@@ -105,7 +111,7 @@ export component WorkspaceRail inherits Rectangle {
         padding-left: root.left-inset; padding-right: root.right-inset;
         padding-bottom: root.short ? 4px : 12px; spacing: root.short ? 2px : 5px;
         if root.account != "": Caption { text: root.account; height: root.short ? 18px : 22px; }
-        settings := Action {
+        settings := RailAction {
             text: "Settings"; icon: "⚙"; leading: true; quiet: true; min-width: 0px;
             selected: root.kind == "settings" || root.kind == "appearance" || root.kind == "account";
             accessible-description: self.selected ? "Current section" : "Connection, density and account";

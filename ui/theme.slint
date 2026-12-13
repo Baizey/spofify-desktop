@@ -1,6 +1,7 @@
 import { Glyph } from "icon.slint";
 export global Theme {
     in-out property <float> density: 1.0;
+    in-out property <bool> reduce-motion;
     out property <length> control-radius: 8px;
     out property <length> container-radius: 12px;
     out property <color> bg: #131617;
@@ -86,6 +87,7 @@ export component Action inherits Rectangle {
     accessible-checked: selected;
     accessible-action-default => { if root.enabled { root.pointer-focused = false; root.clicked(); } }
     height: 38px;
+    in property <length> label-bottom-inset;
     in property <length> label-min-inset: 23px;
     min-width: text == "" ? 36px : max(40px, words.preferred-width + (icon == "" ? label-min-inset : 43px));
     horizontal-stretch: 0;
@@ -112,7 +114,7 @@ export component Action inherits Rectangle {
         : root.leading ? root.leading-inset : max(0px, (root.width - root.glyph-size - root.gap - words.preferred-width) / 2);
     if root.icon != "": Glyph { x: root.inset; y: (root.height - self.height) / 2; width: root.glyph-size; height: self.width; name: root.icon; ink: root.ink; }
     words := Text {
-        x: root.inset + root.glyph-size + root.gap; y: 0px; height: root.height;
+        x: root.inset + root.glyph-size + root.gap; y: 0px; height: root.height - root.label-bottom-inset;
         width: min(self.preferred-width, max(0px, root.width - self.x - 4px)); text: root.text;
         color: root.selected-icon-only ? root.secondary-ink : root.ink;
         font-size: 14px * Theme.density; font-weight: 600; overflow: elide; vertical-alignment: center; accessible-role: none;
@@ -381,6 +383,7 @@ export component Field inherits Rectangle {
     callback edited();
     callback accepted();
     public function take-focus() { input.focus(); }
+    public function select-all() { input.focus(); input.select-all(); }
     forward-focus: input;
     height: pill ? 43px : 40px;
     min-width: 0px;
@@ -396,6 +399,7 @@ export component Field inherits Rectangle {
     if root.prefix != "": Glyph { x: 13px; y: (parent.height - self.height)/2; width: 16px; height: 16px; name: root.prefix; ink: Theme.muted; }
     Caption {
         x: input.x; y: input.y; width: input.width; height: root.multiline ? 22px : input.height;
+        font-size: input.font-size;
         text: root.placeholder-text;
         visible: input.text == "";
         accessible-role: none;
@@ -452,6 +456,8 @@ export component Notice inherits Rectangle {
     message := Text {
         x: 12px; y: 9px; width: parent.width - 24px;
         text: root.text; color: root.error ? Theme.error : Theme.muted;
-        font-size: 12px; wrap: word-wrap; vertical-alignment: center;
+        font-size: 12px * Theme.density; wrap: word-wrap; vertical-alignment: center;
+        accessible-role: AccessibleRole.text; accessible-label: self.text;
+        accessible-live-region: root.error ? assertive : polite;
     }
 }

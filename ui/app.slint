@@ -41,6 +41,21 @@ export struct PlaylistOfflineState { saved: bool, feedback: string }
 
 struct RowRange { start: int, end: int }
 
+// Keep exact scroll geometry while only mounting the expensive controls near
+// the viewport. The extra rows on each side also give Tab a target to reveal.
+component MediaSlot inherits Rectangle {
+    in property <length> row-y;
+    in property <length> scroll-y;
+    in property <length> viewport;
+    in property <bool> credits;
+    in property <bool> album;
+    out property <length> visible-y: row-y + scroll-y;
+    out property <bool> near-viewport: viewport > 0px
+        && visible-y + self.height >= -viewport && visible-y <= 2 * viewport;
+    height: Copy.row-height(credits, album);
+    min-width: 0px;
+}
+
 component BrowseLine inherits MediaLine {
     in property <BrowseRow> entry;
     in property <int> index;
@@ -79,6 +94,7 @@ export component AppWindow inherits Window {
     in property <length> inspection-height: 0px;
     in property <bool> inspection-reorder-line;
     in property <bool> reduced-motion;
+    changed reduced-motion => { Theme.reduce-motion = root.reduced-motion; }
     in property <bool> indicator-window-active;
     in property <bool> indicator-preference-pending;
     property <bool> indicator-motion: root.indicator-window-active && !root.minimized
@@ -104,7 +120,7 @@ export component AppWindow inherits Window {
     in property <string> status;
     in property <bool> error;
     in property <string> now-title: "Nothing playing";
-    in property <string> now-detail: "Find a track to begin";
+    in property <string> now-detail;
     in property <string> player-status;
     in property <string> update-notice;
     in-out property <bool> playing <=> TrackPlayback.playing;
@@ -314,7 +330,7 @@ export component AppWindow inherits Window {
     property <bool> wide: self.width >= 1136px;
     property <length> rail-width: self.width >= 1480px ? 224px : root.compact ? 164px : 194px;
     property <length> queue-width: clamp(self.width * 0.229, 304px, 390px);
-    property <length> toolbar-height: root.compact ? 57px : root.is-history ? 59px : 65px;
+    property <length> toolbar-height: root.compact ? 57px : 65px;
     property <string> playback-status: root.player-status != "" ? root.player-status : root.reconnecting ? "Connecting…" : "";
     property <length> player-height: DockLayout.height(root.compact);
     property <bool> wide-queue-open: true;
@@ -706,7 +722,7 @@ export component AppWindow inherits Window {
             if root.editor-open { return reject; }
             if event.modifiers.control && (event.text == "f" || event.text == "l" || event.text == "F" || event.text == "L") {
                 root.compact-queue-open = false;
-                search.take-focus(); return accept;
+                search.select-all(); return accept;
             }
             if event.text == Key.Escape {
                 if queue-order.cancel-grab() || playlist-order.cancel-grab() { return accept; }
@@ -755,9 +771,8 @@ export component AppWindow inherits Window {
                     background: Theme.rail;
                     Divider { x: 0px; y: parent.height - 1px; }
                     back-button := Action {
-                        x: root.is-history && !root.compact ? 10px : main.inset; y: (parent.height - self.height) / 2;
-                        width: root.is-history && !root.compact ? 32px : 36px;
-                        height: root.is-history && !root.compact ? 36px : 39px;
+                        x: main.inset; y: (parent.height - self.height) / 2;
+                        width: 36px; height: 39px;
                         icon: "chevron-left"; glyph-size: 20px; quiet: true;
                         secondary-ink: self.enabled ? Theme.text : Theme.subtle.with-alpha(0.72);
                         pointer-focus-visible: false;
@@ -773,11 +788,11 @@ export component AppWindow inherits Window {
                         x: back-button.x + back-button.width + 8px; y: back-button.y;
                         property <length> available-width: toolbar.tools-width - back-button.width - 8px
                             - (root.show-search-add ? toolbar.picker-width + 8px : 0px);
-                        width: root.is-history ? min(452px, self.available-width) : self.available-width;
+                        width: self.available-width;
                         height: back-button.height;
                         text <=> root.query; prefix: "⌕"; clearable: true; enabled: !root.editor-open;
                         field-label: "Search tracks, albums or artists";
-                        placeholder-text: main.width < 420px || (root.show-search-add && self.width < 360px)
+                        placeholder-text: self.width < 360px * Theme.density
                             ? "Search music" : "Search tracks, albums or artists";
                         cleared => { shell.edited-search(); }
                         edited => { shell.edited-search(); }
@@ -942,8 +957,7 @@ export component AppWindow inherits Window {
                         }
                         catalog := VerticalLayout {
                             x: 0px; y: 0px; width: catalog-scroll.visible-width;
-                            padding-left: root.is-history && !main.narrow ? 24px : main.inset;
-                            padding-right: root.is-history && !main.narrow ? 24px : main.inset;
+                            padding-left: main.inset; padding-right: main.inset;
                             padding-top: root.is-history ? 10px : main.narrow ? 14px : 23px; padding-bottom: 24px;
                             spacing: root.is-history ? 5px : 8px; alignment: start;
                             header-slot := Rectangle {
@@ -961,8 +975,8 @@ export component AppWindow inherits Window {
                                         padding: detail-hero.with-art ? (main.narrow ? 12px : 20px) : 0px;
                                         Hero {
                                             title: root.is-settings ? "Settings" : root.catalog-title;
-                                            subtitle: root.is-settings || root.is-history ? "" : root.page-kind == "offline" ? "Music saved on this device" + (root.page-subtitle == "" ? "" : " · " + root.page-subtitle) : root.page-subtitle;
-                                            section: root.saved-view ? "ON THIS DEVICE" : root.page-kind == "album" ? "ALBUM" : root.page-kind == "artist" ? "ARTIST" : "";
+                                            subtitle: root.is-settings || root.is-history ? "" : root.page-subtitle;
+                                            section: root.page-kind == "album" ? "ALBUM" : root.page-kind == "artist" ? "ARTIST" : "";
                                             glyph: Copy.mark(root.page-kind);
                                             artwork: root.page-artwork; compact: main.narrow; show-art: detail-hero.with-art;
                                             credits: root.page-credits; metadata-enabled: true;
@@ -1013,40 +1027,45 @@ export component AppWindow inherits Window {
                                 accessible-label: "Ranked " + root.history-top-controls.kind;
                                 accessible-item-count: root.history-top-rows.length;
                                 accessible-orientation: vertical;
-                                for row[i] in root.history-top-rows: BrowseLine {
-                                    entry: row; index: i; page-kind: "history-top";
-                                    artwork: root.row-cover(i, true);
-                                    first-artwork-row(index) => { root.artwork-first = index; }
-                                    title-opens-album: self.entry.kind == "track";
-                                    trailing-detail: true;
-                                    trailing-detail-max: root.history-top-controls.local-audio && !self.entry.playable ? 186px : 110px;
-                                    align-credit-fallback: true;
-                                    selectable: self.entry.playable;
-                                    paint-left: main.inset; paint-right: main.inset;
-                                    compact: main.width < 435px;
-                                    window-height: root.height;
-                                    menu-key: root.history-top-controls.row-scope + "|" + row.occurrence-key;
-                                    property <bool> queue-available: !root.history-top-controls.local-audio || root.saved-queue-enabled;
-                                    actions: !self.queue-available && self.entry.playable ? ["play"] : self.entry.actions;
-                                    property <length> row-y: catalog.y + top-list.y + self.y;
-                                    row-viewport-y: self.row-y + catalog-scroll.content-y;
-                                    play-viewport-height: history-pane.visible && catalog-scroll.visible ? catalog-scroll.visible-height : 0px;
-                                    property <bool> row-in-view: self.play-viewport-height > 0px && self.row-viewport-y + self.height > 0px
-                                        && self.row-viewport-y < self.play-viewport-height;
-                                    property <bool> body-focused;
-                                    property <bool> body-scrolled-out: self.body-focused && !self.row-in-view;
-                                    changed body-scrolled-out => { if self.body-scrolled-out { history-pane.focus(); } }
-                                    keyboard-focus-changed(owns, body) => { if body { self.body-focused = owns; } }
-                                    menu-scroll-window-width: root.width;
-                                    menu-scrolled(delta) => { catalog-scroll.set-scroll(catalog-scroll.content-y + delta); }
-                                    play-focus-evicted => { history-pane.focus(); }
-                                    focused => { catalog-scroll.reveal(self.row-y, self.height); }
-                                    action(op) => {
-                                        if (op != "queue" || self.queue-available) && (op == "open" || self.row-in-view) {
-                                            root.history-command(root.history-top-controls.row-scope, op, "", row.occurrence-key);
+                                for row[i] in root.history-top-rows: rank := MediaSlot {
+                                    row-y: catalog.y + top-list.y + self.y;
+                                    scroll-y: catalog-scroll.content-y; viewport: catalog-scroll.visible-height;
+                                    credits: row.credits.length > 0 || row.subtitle != "";
+                                    if self.near-viewport: BrowseLine {
+                                        width: parent.width; height: parent.height;
+                                        entry: row; index: i; page-kind: "history-top";
+                                        artwork: root.row-cover(i, true);
+                                        first-artwork-row(index) => { root.artwork-first = index; }
+                                        title-opens-album: self.entry.kind == "track";
+                                        trailing-detail: true;
+                                        trailing-detail-max: root.history-top-controls.local-audio && !self.entry.playable ? 186px : 110px;
+                                        align-credit-fallback: true;
+                                        selectable: self.entry.playable;
+                                        paint-left: main.inset; paint-right: main.inset;
+                                        compact: main.width < 435px;
+                                        window-height: root.height;
+                                        menu-key: root.history-top-controls.row-scope + "|" + row.occurrence-key;
+                                        property <bool> queue-available: !root.history-top-controls.local-audio || root.saved-queue-enabled;
+                                        actions: !self.queue-available && self.entry.playable ? ["play"] : self.entry.actions;
+                                        row-viewport-y: rank.visible-y;
+                                        play-viewport-height: history-pane.visible && catalog-scroll.visible ? catalog-scroll.visible-height : 0px;
+                                        property <bool> row-in-view: self.play-viewport-height > 0px && self.row-viewport-y + self.height > 0px
+                                            && self.row-viewport-y < self.play-viewport-height;
+                                        property <bool> body-focused;
+                                        property <bool> body-scrolled-out: self.body-focused && !self.row-in-view;
+                                        changed body-scrolled-out => { if self.body-scrolled-out { history-pane.focus(); } }
+                                        keyboard-focus-changed(owns, body) => { if body { self.body-focused = owns; } }
+                                        menu-scroll-window-width: root.width;
+                                        menu-scrolled(delta) => { catalog-scroll.set-scroll(catalog-scroll.content-y + delta); }
+                                        play-focus-evicted => { history-pane.focus(); }
+                                        focused => { catalog-scroll.reveal(rank.row-y, self.height); }
+                                        action(op) => {
+                                            if (op != "queue" || self.queue-available) && (op == "open" || self.row-in-view) {
+                                                root.history-command(root.history-top-controls.row-scope, op, "", row.occurrence-key);
+                                            }
                                         }
+                                        page-action(op, id) => { root.history-command(root.history-top-controls.row-scope, op, id, row.occurrence-key); }
                                     }
-                                    page-action(op, id) => { root.history-command(root.history-top-controls.row-scope, op, id, row.occurrence-key); }
                                 }
                             }
                             if !root.history-show-top && root.page-actions.length > 0: FlexboxLayout {
@@ -1061,7 +1080,8 @@ export component AppWindow inherits Window {
                                 }
                             }
                             if !root.history-show-top && !root.playlist-detail && root.page-status != "": Notice { text: root.page-status; error: root.page-error; }
-                            if !root.history-show-top && !root.playlist-detail && root.page-busy && root.page-status == "": Caption { text: "Loading…"; }
+                            if !root.history-show-top && !root.playlist-detail && root.page-busy && root.page-status == "" && root.browse-rows.length == 0:
+                                Caption { text: "Loading…"; accessible-live-region: polite; }
                             if root.is-settings: Settings {
                                 account: root.account-label;
                                 version: root.build-version;
@@ -1113,9 +1133,9 @@ export component AppWindow inherits Window {
                                 Eyebrow { text: "YOUR PLAYS"; }
                                 Caption { text: root.artist-play-status; }
                             }
-                            if !root.is-history && root.browse-rows.length > 0 && root.page-kind != "playlists" && !root.playlist-detail: Eyebrow {
+                            if !root.is-history && !root.is-search && root.browse-rows.length > 0 && root.page-kind != "playlists" && !root.playlist-detail: Eyebrow {
                                 height: 30px; color: Theme.muted;
-                                text: root.is-search ? "RESULTS" : root.is-history ? "RECENTLY PLAYED" : root.page-kind == "artist" ? (root.artist-play-rows > 0 ? "YOUR PLAYS" : "DISCOGRAPHY")
+                                text: root.page-kind == "artist" ? (root.artist-play-rows > 0 ? "YOUR PLAYS" : "DISCOGRAPHY")
                                     : root.page-kind == "album" ? "TRACKS" : root.page-kind == "picker" ? "MANUAL PLAYLISTS"
                                     : root.saved-view ? "DOWNLOADED MUSIC" : "";
                             }
@@ -1295,26 +1315,33 @@ export component AppWindow inherits Window {
                                         property <BrowseRow> entry: root.browse-rows[i];
                                         spacing: 4px;
                                         if shelf-row.entry.section != "": Eyebrow { text: shelf-row.entry.section; height: 27px; }
-                                        BrowseLine {
-                                            entry: shelf-row.entry; index: i;
-                                            page-kind: root.page-kind; is-playlist: false;
-                                            paint-left: main.inset; paint-right: main.inset;
-                                            artwork: root.row-cover(i, false);
-                                        first-artwork-row(index) => { root.artwork-first = index; }
-                                            compact: main.width < 435px; window-height: root.height;
-                                            menu-key: root.page-key + "|" + root.browse-model-key + "|" + i;
-                                            property <length> row-y: catalog-list.top + other-rows.y + shelf-row.y + self.y;
-                                            row-viewport-y: self.row-y + catalog-scroll.content-y;
-                                            play-viewport-height: catalog-list.visible && history-pane.visible && catalog-scroll.visible
-                                                ? catalog-scroll.visible-height : 0px;
-                                            play-focus-evicted => { catalog-list.focus(); }
-                                            focused => { catalog-scroll.reveal(self.row-y, self.height); }
-                                            action(op) => {
-                                                if root.page-kind == "playlists" && (op == "rename" || op == "rules" || op == "delete") {
-                                                    shell.browse("edit-" + op, i);
-                                                } else { shell.browse(op, i); }
+                                        shelf := MediaSlot {
+                                            row-y: catalog-list.top + other-rows.y + shelf-row.y + self.y;
+                                            scroll-y: catalog-scroll.content-y; viewport: catalog-scroll.visible-height;
+                                            credits: (root.page-kind == "playlists" && shelf-row.entry.kind == "playlist")
+                                                || shelf-row.entry.credits.length > 0 || shelf-row.entry.subtitle != "";
+                                            album: Copy.show-browse-album(root.page-kind, shelf-row.entry.kind, shelf-row.entry.album-name);
+                                            if self.near-viewport: BrowseLine {
+                                                width: parent.width; height: parent.height;
+                                                entry: shelf-row.entry; index: i;
+                                                page-kind: root.page-kind; is-playlist: false;
+                                                paint-left: main.inset; paint-right: main.inset;
+                                                artwork: root.row-cover(i, false);
+                                                first-artwork-row(index) => { root.artwork-first = index; }
+                                                compact: main.width < 435px; window-height: root.height;
+                                                menu-key: root.page-key + "|" + root.browse-model-key + "|" + i;
+                                                row-viewport-y: shelf.visible-y;
+                                                play-viewport-height: catalog-list.visible && history-pane.visible && catalog-scroll.visible
+                                                    ? catalog-scroll.visible-height : 0px;
+                                                play-focus-evicted => { catalog-list.focus(); }
+                                                focused => { catalog-scroll.reveal(shelf.row-y, self.height); }
+                                                action(op) => {
+                                                    if root.page-kind == "playlists" && (op == "rename" || op == "rules" || op == "delete") {
+                                                        shell.browse("edit-" + op, i);
+                                                    } else { shell.browse(op, i); }
+                                                }
+                                                page-action(op, id) => { shell.entity(op, id, -1); }
                                             }
-                                            page-action(op, id) => { shell.entity(op, id, -1); }
                                         }
                                     }
                                 }
@@ -1626,38 +1653,45 @@ export component AppWindow inherits Window {
                                                 color: phase == "current" ? Theme.primary : Theme.muted;
                                             }
                                         }
-                                        if self.member: MediaLine {
-                                            title: row.title; subtitle: row.subtitle; kind: "track";
-                                            track-id: row.track-id;
-                                            show-playback-marker: row.current;
-                                            credits: row.credits; metadata-enabled: !root.editor-open;
-                                            title-opens-album: true;
-                                            album-id: row.album-id; album-name: row.album-name; current-album-id: root.page-album-id;
-                                            artwork: row.current && TrackPlayback.matches(row.track-id) ? root.cover-art : root.no-artwork;
-                                            can-open: false; compact: true; queue-row: true;
-                                            occurrence-description: row.current ? "" : row.upcoming ? "Up next" : "Played";
-                                            paint-left: queue-pane.inset-left; paint-right: queue-pane.inset-right;
-                                            paint-surface: Theme.rail;
-                                            playable: !row.current && row.upcoming && root.queue-shown && queue-lane.visible && root.queue-controls && !root.editor-open;
-                                            selectable: self.playable;
-                                            actions: self.playable ? ["play", "remove"] : [];
-                                            window-height: root.height; menu-key: row.key;
-                                            title-focus-key: root.queue-room-key + "/" + row.key;
-                                            property <length> row-y: phase-list.y + queue-group.y + self.y;
-                                            row-viewport-y: self.row-y + queue-scroll.content-y;
-                                            play-viewport-height: root.queue-shown && queue-lane.visible && !root.editor-open
-                                                ? queue-scroll.visible-height : 0px;
-                                            play-focus-evicted => { queue-lane.focus(); }
-                                            property <int> return-focus: shell.queue-title-focus-serial;
-                                            changed return-focus => {
-                                                if self.member-match { self.restore-focus("album", root.title-return-album); }
-                                            }
-                                            property <bool> member-match: root.queue-shown && root.queue-room-key == root.title-return-room
+                                        if self.member: queued := MediaSlot {
+                                            row-y: phase-list.y + queue-group.y + self.y;
+                                            scroll-y: queue-scroll.content-y;
+                                            viewport: root.queue-shown && queue-lane.visible ? queue-scroll.visible-height : 0px;
+                                            credits: row.credits.length > 0 || row.subtitle != "";
+                                            // Back may restore the title of a moved occurrence beyond the viewport.
+                                            property <bool> returning: root.queue-shown && root.queue-room-key == root.title-return-room
                                                 && row.key == root.title-return-key && row.track-id == root.title-return-track
                                                 && row.album-id == root.title-return-album && row.album-id != root.page-album-id;
-                                            focused => { queue-scroll.reveal(self.row-y, self.height); }
-                                            action(op) => { if op != "open" { root.queue-action(op, row.key); } }
-                                            page-action(op, id) => { shell.title-entity(op, id, "queue", row.key, -1); }
+                                            if self.near-viewport || self.returning: MediaLine {
+                                                width: parent.width; height: parent.height;
+                                                title: row.title; subtitle: row.subtitle; kind: "track";
+                                                track-id: row.track-id;
+                                                show-playback-marker: row.current;
+                                                credits: row.credits; metadata-enabled: !root.editor-open;
+                                                title-opens-album: true;
+                                                album-id: row.album-id; album-name: row.album-name; current-album-id: root.page-album-id;
+                                                artwork: row.current && TrackPlayback.matches(row.track-id) ? root.cover-art : root.no-artwork;
+                                                can-open: false; compact: true; queue-row: true;
+                                                occurrence-description: row.current ? "" : row.upcoming ? "Up next" : "Played";
+                                                paint-left: queue-pane.inset-left; paint-right: queue-pane.inset-right;
+                                                paint-surface: Theme.rail;
+                                                playable: !row.current && row.upcoming && root.queue-shown && queue-lane.visible && root.queue-controls && !root.editor-open;
+                                                selectable: self.playable;
+                                                actions: self.playable ? ["play", "remove"] : [];
+                                                window-height: root.height; menu-key: row.key;
+                                                title-focus-key: root.queue-room-key + "/" + row.key;
+                                                row-viewport-y: queued.visible-y;
+                                                play-viewport-height: root.queue-shown && queue-lane.visible && !root.editor-open
+                                                    ? queue-scroll.visible-height : 0px;
+                                                play-focus-evicted => { queue-lane.focus(); }
+                                                property <int> return-focus: shell.queue-title-focus-serial;
+                                                changed return-focus => {
+                                                    if queued.returning { self.restore-focus("album", root.title-return-album); }
+                                                }
+                                                focused => { queue-scroll.reveal(queued.row-y, self.height); }
+                                                action(op) => { if op != "open" { root.queue-action(op, row.key); } }
+                                                page-action(op, id) => { shell.title-entity(op, id, "queue", row.key, -1); }
+                                            }
                                         }
                                     }
                                 }
@@ -1689,6 +1723,7 @@ export component AppWindow inherits Window {
             has-track: root.now-track-id != "";
             locked: root.editor-open;
             track: root.now-title; track-id: root.now-track-id; subtitle: root.now-detail; output: root.output-name;
+            occurrence: root.media-track-token;
             devices: root.device-rows;
             device-status: root.connection-unavailable ? "Offline" : root.reconnecting ? "Connecting…" : root.device-status;
             device-picker-context: root.page-kind + "|" + root.page-key + "|" + root.account-label;

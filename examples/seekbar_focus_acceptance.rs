@@ -277,6 +277,49 @@ fn check_timeline(ui: &AppWindow, frames: &Path, label: &str, crop: Crop) -> u32
     thumb_x
 }
 
+fn check_seek_preview(ui: &AppWindow) {
+    let seeks = std::rc::Rc::new(std::cell::Cell::new(0));
+    let observed = seeks.clone();
+    ui.on_seek(move |_| observed.set(observed.get() + 1));
+    ui.set_can_seek(true);
+    ui.set_elapsed(96.);
+    ui.set_media_track_token("visit-1".into());
+    let clock = |ui: &AppWindow| image::imageops::crop_imm(&frame(ui), 350, 638, 50, 22).to_image();
+    let initial = clock(ui);
+    let position = LogicalPosition::new(730., SEEK_Y as f32);
+    let window = ui.window();
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    window.dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: Left,
+    });
+    let preview = clock(ui);
+    assert_ne!(initial, preview, "elapsed clock did not preview the target");
+    ui.set_elapsed(97.);
+    assert_eq!(clock(ui), preview, "playback tick interrupted the preview");
+    assert_eq!(seeks.get(), 0, "pointer press committed before release");
+
+    // Same track, duration and artwork, but a different queue occurrence.
+    ui.set_media_track_token("visit-2".into());
+    ui.set_elapsed(96.);
+    assert_eq!(clock(ui), initial, "new occurrence kept a stale preview");
+    window.dispatch_event(WindowEvent::PointerReleased {
+        position,
+        button: Left,
+    });
+    assert_eq!(seeks.get(), 0, "old drag sought the new occurrence");
+    window.dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: Left,
+    });
+    window.dispatch_event(WindowEvent::PointerReleased {
+        position,
+        button: Left,
+    });
+    assert_eq!(seeks.get(), 1, "fresh seek did not commit exactly once");
+    println!("PASS seek preview survives ticks and retires on a new occurrence");
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let frames = std::path::PathBuf::from(args.next().expect("new frame directory"));
@@ -376,6 +419,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         println!("PASS disabled dock timeline: muted thumb and skipped by Tab");
+        check_seek_preview(&ui);
         slint::quit_event_loop().unwrap();
     });
     ui.run()?;
