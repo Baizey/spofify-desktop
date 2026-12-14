@@ -22,6 +22,33 @@ pub(crate) const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC);
 const PRIVATE_DIR: Mode = Mode::RWXU;
 
+pub(crate) const PRIVATE_FILE: Mode = Mode::RUSR.union(Mode::WUSR);
+pub(crate) const FILE_FLAGS: OFlags = OFlags::NOFOLLOW
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NONBLOCK);
+
+// Local stores use lowercase hexadecimal digests and opaque token names.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut result = String::with_capacity(2 * bytes.len());
+    for &byte in bytes {
+        result.push(HEX[(byte >> 4) as usize] as char);
+        result.push(HEX[(byte & 15) as usize] as char);
+    }
+    result
+}
+
+pub(crate) fn hex_id(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn hex_digest(value: &str) -> bool {
+    hex_id(value, 64)
+}
+
 pub(crate) fn open_default(app_dir: &str) -> Result<OwnedFd> {
     open_data_dir(&default_base()?, app_dir, true)
 }
@@ -171,6 +198,17 @@ mod tests {
         fn drop(&mut self) {
             stdfs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn local_storage_hex_names_are_canonical() {
+        assert_eq!(hex(&[0, 15, 16, 255]), "000f10ff");
+        let digest = hex(&[0xab; 32]);
+        assert!(hex_digest(&digest));
+        assert!(!hex_digest(&digest.to_uppercase()));
+        assert!(!hex_digest(&digest[1..]));
+        assert!(hex_id("abcd", 4));
+        assert!(!hex_id("abcg", 4));
     }
 
     #[test]
