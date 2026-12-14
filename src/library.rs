@@ -1,14 +1,19 @@
 //! Account personal wire projections.
 
-#[cfg(test)]
 use std::collections::HashSet;
 
+use reqwest::{Method, header};
 use serde::{Deserialize, Serialize};
 
 use super::catalog::{
     CatalogItem, CatalogKind, WireItem, derived_id, opaque_token, safe_timestamp,
 };
-use super::{ApiError, INVALID_INPUT, INVALID_RESPONSE, valid_id};
+use super::{Api, ApiError, INVALID_INPUT, INVALID_RESPONSE, Session, valid_id, valid_text};
+
+pub(super) const PREVIEW_PATH: &str = "/api/me/playlists/preview";
+const SOURCES_PATH: &str = "/api/me/playlists/sources";
+const SOURCE_LIMIT: u32 = 100;
+const PREVIEW_LIMIT: u32 = 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -83,7 +88,6 @@ pub struct ManualEntry {
     pub track: CatalogItem,
 }
 
-#[cfg(test)]
 #[derive(Clone, PartialEq, Eq)]
 pub struct DerivedEntry {
     pub occurrence_id: String,
@@ -93,7 +97,6 @@ pub struct DerivedEntry {
     pub track: CatalogItem,
 }
 
-#[cfg(test)]
 #[derive(Clone, PartialEq, Eq)]
 pub struct DerivedPage {
     pub items: Vec<DerivedEntry>,
@@ -107,6 +110,30 @@ pub struct DerivedPage {
     pub complete: bool,
     pub evaluation_state: Option<EvaluationState>,
     pub evaluation_error_code: Option<String>,
+}
+
+impl DerivedPage {
+    /// Prevention of accidental joins across evaluations. Positions describe
+    /// occurrences in the final ordered result, even when track IDs repeat.
+    pub(crate) fn check_preview(
+        &self,
+        start: u64,
+        previous: Option<(&str, u64)>,
+    ) -> Result<(), ApiError> {
+        if previous.is_some_and(|(fence, total)| fence != self.fence || total != self.total)
+            || self
+                .items
+                .iter()
+                .enumerate()
+                .any(|(i, row)| row.position != start + i as u64)
+            || self.items.len() as u64 != self.total.saturating_sub(start).min(self.limit.into())
+            || self.next_cursor.is_some() != (start + (self.items.len() as u64) < self.total)
+            || (start > 0 && start >= self.total)
+        {
+            return Err(INVALID_RESPONSE);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,7 +369,6 @@ impl WireManualEntry {
     }
 }
 
-#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WireDerivedEntry {
@@ -352,7 +378,6 @@ struct WireDerivedEntry {
     track: WireItem,
 }
 
-#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WireDerivedPage {
@@ -368,14 +393,13 @@ struct WireDerivedPage {
     evaluation_error_code: Option<String>,
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy)]
 enum DerivedMode {
+    #[cfg_attr(not(test), allow(dead_code))] // Saved rows now arrive on the account socket.
     Saved,
     Preview(Option<u64>),
 }
 
-#[cfg(test)]
 impl WireDerivedPage {
     fn project(
         self,
@@ -450,7 +474,115 @@ impl WireDerivedPage {
     }
 }
 
-#[cfg(test)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TrackedSource {
+    pub id: String,
+    pub name: String,
+    state: String,
+    pub track_count: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TrackedSources {
+    pub items: Vec<TrackedSource>,
+    pub total: u32,
+    offset: u32,
+    limit: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Preview<'a> {
+    definition: &'a RuleDefinition,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_playlist_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor: Option<&'a str>,
+    limit: u32,
+}
+
+impl Api {
+    /// Tracked playlists belong to the catalog. Personal playlists come from
+    /// the authenticated account replica, never the administrator's Sources.
+    pub(crate) async fn rule_sources(
+        &self,
+        session: &Session,
+        offset: u32,
+    ) -> Result<TrackedSources, ApiError> {
+        self.with_authenticated_network(session, async {
+            let request = self
+                .request(self.origin.endpoint(SOURCES_PATH))?
+                .header(header::COOKIE, session.cookie()?.clone())
+                .header(header::CACHE_CONTROL, "no-cache, no-store")
+                .query(&[("limit", SOURCE_LIMIT), ("offset", offset)]);
+            let page: TrackedSources = self.personal_send(session, request).await?;
+            if page.limit != SOURCE_LIMIT
+                || page.offset != offset
+                || page.items.len() != page.total.saturating_sub(offset).min(page.limit) as usize
+                || page.items.iter().any(|source| {
+                    !valid_rule_id(&source.id)
+                        || (!source.name.is_empty() && !valid_text(&source.name, 1024))
+                        || !matches!(
+                            (source.state.as_str(), source.track_count),
+                            ("ready", Some(_)) | ("not-ready", None)
+                        )
+                })
+            {
+                return Err(INVALID_RESPONSE);
+            }
+            unique(page.items.iter().map(|source| source.id.as_str()))?;
+            Ok(page)
+        })
+        .await
+    }
+
+    pub(crate) async fn rule_preview(
+        &self,
+        session: &Session,
+        target: Option<(&str, u64)>,
+        definition: &RuleDefinition,
+        cursor: Option<&str>,
+    ) -> Result<DerivedPage, ApiError> {
+        self.with_authenticated_network(session, async {
+            if !definition.is_valid()
+                || target.is_some_and(|(id, revision)| !derived_id(id) || !revision_ok(revision))
+                || cursor.is_some_and(|s| !opaque_token(s, 4096))
+            {
+                return Err(INVALID_INPUT);
+            }
+            let (target_playlist_id, expected_revision) = target.unzip();
+            let body = serde_json::to_vec(&Preview {
+                definition,
+                target_playlist_id,
+                expected_revision,
+                cursor,
+                limit: PREVIEW_LIMIT,
+            })
+            .map_err(|_| INVALID_INPUT)?;
+            if body.len() > 64 * 1024 {
+                return Err(INVALID_INPUT);
+            }
+            let request = self
+                .request_with_method(Method::POST, self.origin.endpoint(PREVIEW_PATH))?
+                .header(header::COOKIE, session.cookie()?.clone())
+                .header("X-CSRF-Token", session.csrf()?.clone())
+                .header(header::CACHE_CONTROL, "no-cache, no-store")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body);
+            let page: WireDerivedPage = self.personal_send(session, request).await?;
+            page.project(
+                PREVIEW_LIMIT,
+                cursor,
+                DerivedMode::Preview(expected_revision),
+            )
+        })
+        .await
+    }
+}
+
 impl RuleDefinition {
     /// Local structural limits only. Go owns normalization, ownership checks,
     /// cycle detection, and publication admission.
@@ -489,7 +621,6 @@ impl RuleDefinition {
     }
 }
 
-#[cfg(test)]
 impl RulePredicate {
     fn valid_at(&self, depth: u8, leaves: &mut u8) -> bool {
         if depth > 4 {
@@ -519,7 +650,6 @@ impl RulePredicate {
     }
 }
 
-#[cfg(test)]
 fn slot_ok(id: &str) -> bool {
     id.strip_prefix("s_").is_some_and(|rest| {
         rest.len() == 32
@@ -529,11 +659,9 @@ fn slot_ok(id: &str) -> bool {
     })
 }
 
-#[cfg(test)]
 fn valid_rule_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 512 && id.trim() == id && !id.chars().any(char::is_control)
 }
-#[cfg(test)]
 fn take_ok(take: Option<RuleTake>) -> bool {
     take.is_none_or(|t| (1..=i32::MAX as u32).contains(&t.count))
 }
@@ -565,7 +693,6 @@ fn metadata<'a>(name: &'a str, description: &str) -> Result<&'a str, ApiError> {
     Ok(name)
 }
 
-#[cfg(test)]
 fn unique<'a>(ids: impl Iterator<Item = &'a str>) -> Result<(), ApiError> {
     let mut seen = HashSet::new();
     for id in ids {

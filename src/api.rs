@@ -87,6 +87,12 @@ impl ApiError {
         !self.expired && self.can_retry_restore()
     }
 
+    pub(crate) fn can_retry_rule_read(self) -> bool {
+        // Catalog searches map transport failures to NETWORK. Personal pages
+        // classify transient errors before redacting the transport details.
+        !self.expired && (self == NETWORK || self.can_retry_restore())
+    }
+
     pub(crate) fn interrupts_media(self) -> bool {
         self.expired || self == OFFLINE || self == NETWORK || self.can_retry_restore()
     }
@@ -895,7 +901,7 @@ impl Api {
         use crate::history_calendar::WireTop;
         self.with_authenticated_network(session, async {
             let request = self.history_top_request(session, period, kind, zone)?;
-            let wire = self.calendar_send::<WireTop>(session, request).await?;
+            let wire = self.personal_send::<WireTop>(session, request).await?;
             if wire.artist_id.is_some() {
                 return Err(INVALID_RESPONSE);
             }
@@ -915,7 +921,7 @@ impl Api {
             let request = self
                 .history_top_request(session, "all", Kind::Tracks, &zone)?
                 .query(&[("artistId", artist)]);
-            let wire = self.calendar_send::<WireTop>(session, request).await?;
+            let wire = self.personal_send::<WireTop>(session, request).await?;
             if wire.artist_id.as_deref() != Some(artist) {
                 return Err(INVALID_RESPONSE);
             }
@@ -948,7 +954,7 @@ impl Api {
             ]))
     }
 
-    async fn calendar_send<T: serde::de::DeserializeOwned>(
+    async fn personal_send<T: serde::de::DeserializeOwned>(
         &self,
         session: &Session,
         request: RequestBuilder,
@@ -1457,10 +1463,12 @@ impl Api {
     ) -> Result<Response, ApiError> {
         let (client, request) = request.build_split();
         let mut request = request.map_err(transport_error)?;
+        // The preview POST is a read. Never replay any other POST, including saves.
+        let read = request.method() == reqwest::Method::GET
+            || request.method() == reqwest::Method::POST
+                && request.url().path() == library::PREVIEW_PATH;
         let mut fence = match session {
-            Some(session) if !login && !upgrading && request.method() == reqwest::Method::GET => {
-                Some(NetworkFence::new(session)?)
-            }
+            Some(session) if !login && !upgrading && read => Some(NetworkFence::new(session)?),
             _ => None,
         };
         let mut attempt = 0;
@@ -1822,6 +1830,11 @@ pub(crate) mod tests {
     mod calendar {
         use super::*;
         include!("api_history_calendar_tests.rs");
+    }
+
+    mod rules {
+        use super::*;
+        include!("api_rule_tests.rs");
     }
 
     const SUMMARY: &str = r#"{"accountId":"a1","username":"listener","role":"user","csrfToken":"csrf-secret","futureField":true}"#;

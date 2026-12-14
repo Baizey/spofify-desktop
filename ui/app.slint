@@ -1,3 +1,5 @@
+import { Filters, RuleEditor, RuleLine, RuleChip, RuleSourceRow, RuleOption, RuleTrack } from "rule-editor.slint";
+export { Filters, RuleLine, RuleChip, RuleSourceRow, RuleOption, RuleTrack }
 import { ScrollView } from "std-widgets.slint";
 import { Action, Caption, Divider, Eyebrow, Field, Notice, Theme } from "theme.slint";
 import { Copy, EmptyState, Hero, MediaLine, TrackPlayback } from "catalog.slint";
@@ -253,7 +255,9 @@ export component AppWindow inherits Window {
     in-out property <string> form-value;
     in-out property <string> form-error;
     in property <bool> form-busy;
-    in-out property <string> form-help;
+    property <bool> rule-editing: form-mode == "new-rules" || form-mode == "rules";
+    changed rule-editing => { if !root.rule-editing { Filters.close(); } }
+    public function start-new-filters() { Filters.begin("", ""); }
 
     in-out property <string> now-track-id <=> TrackPlayback.track-id;
     in property <string> now-album-id;
@@ -385,16 +389,16 @@ export component AppWindow inherits Window {
         root.form-mode = mode;
         if mode != "remove-saved" { root.page-action("prepare-" + mode, ""); }
     }
-    public function show-playlist-editor(key: string, mode: string, name: string, description: string, rules: string, help: string) {
+    public function show-playlist-editor(key: string, mode: string, name: string, description: string, rules: string, target: string, revision: string) {
         if root.page-key == key && root.is-playlist && !root.editor-open && !root.compact-queue-open && !root.local-mode {
             root.form-return = mode;
             root.confirmation-title = mode == "delete" ? root.catalog-title : "";
             root.form-name = name;
             root.form-description = description;
             root.form-value = rules;
-            root.form-help = mode == "rules" ? help : "";
             root.form-error = "";
             root.form-mode = mode;
+            if mode == "rules" { Filters.begin(target, revision); }
         }
     }
     function confirm-saved-removal(action: string) {
@@ -748,6 +752,7 @@ export component AppWindow inherits Window {
         work := Rectangle {
             x: 0px; y: session-notice.height; width: parent.width; height: parent.height - self.y - root.player-height;
             rail := WorkspaceRail {
+                visible: !root.rule-editing;
                 x: 0px; y: 0px; width: root.rail-width; height: parent.height;
                 kind: root.page-kind; account: root.account-label; compact: root.compact;
                 locked: root.editor-open;
@@ -759,6 +764,7 @@ export component AppWindow inherits Window {
                 navigate(target) => { shell.route(target); }
             }
             main := Rectangle {
+                visible: !root.rule-editing;
                 x: root.rail-width; y: 0px; height: parent.height;
                 width: parent.width - self.x - (root.wide && root.queue-shown ? root.queue-width : 0px);
                 property <length> inset: clamp(self.width * 0.038, 14px, 38px);
@@ -1524,17 +1530,17 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
-                if root.editor-open: Editor {
+                if root.editor-open && !root.rule-editing: Editor {
                     x: 0px; y: root.toolbar-height; width: parent.width; height: parent.height - self.y;
                     confirm-subject: root.confirmation-title;
                     remove-offline-save: root.form-return == "unpin-playlist";
-                    mode: root.form-mode; name <=> root.form-name; description <=> root.form-description; definition <=> root.form-value;
-                    error: root.form-error; help: root.form-help; busy: root.form-busy;
+                    mode: root.form-mode; name <=> root.form-name; description <=> root.form-description;
+                    error: root.form-error; busy: root.form-busy;
                     cancel => { root.cancel-form(); } save => { root.submit-form(); }
                 }
             }
             queue-pane := Rectangle {
-                visible: root.queue-shown;
+                visible: root.queue-shown && !root.rule-editing;
                 x: root.wide ? work.width - root.queue-width : root.rail-width;
                 y: root.wide ? 0px : root.toolbar-height;
                 width: root.wide ? root.queue-width : work.width - root.rail-width;
@@ -1710,6 +1716,13 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
+            }
+            if root.rule-editing: RuleEditor {
+                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                creating: root.form-mode == "new-rules";
+                name <=> root.form-name; description <=> root.form-description;
+                error: root.form-error; busy: root.form-busy; prepared: root.form-value != "";
+                cancel => { root.cancel-form(); } save => { root.submit-form(); }
             }
         }
         player := PlayerBar {

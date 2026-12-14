@@ -1,28 +1,4 @@
-//! Playlist forms submit a JSON envelope with `name`, `description`, and a
-//! `definition` string. The definition is human-readable, one directive per line;
-//! it is not raw JSON. `prepare` returns the same fields for prefilling the form.
-//!
-//! Example:
-//! ```text
-//! Source: Saved library
-//! Sort: Title
-//! Duplicates: Keep one copy
-//! Include:
-//!   Any:
-//!     Genre: jazz
-//!     Genre: soul
-//! Exclude:
-//!   Availability: Unavailable
-//! Limit: First 50
-//! ```
-//! Use two spaces per nesting level. Choices: Source = Saved library, Playlist <ID>, Tracked playlist <ID>; Sort = Source order or Title;
-//! Duplicates = Keep all or Keep one copy; Limit = First/Last <count>. A source
-//! can have its own indented Limit. Include and Exclude each take one condition:
-//! All, Any, Not, Genre, Genre known (Yes/No), Artist <ID>, Album <ID>,
-//! Availability (Available/Unavailable), or In (Playlist <ID>/
-//! Tracked playlist <ID>). Conditions with a value use `Label: value`.
-
-use std::{collections::HashSet, fmt::Write as _};
+//! The hidden form value carries the exact typed rules, including occurrence slots.
 
 use serde::Deserialize;
 use uuid::Uuid;
@@ -30,19 +6,12 @@ use uuid::Uuid;
 use crate::{
     api::{
         ApiError,
-        library::{
-            PlaylistKind, RuleAvailability, RuleDefinition, RuleDuplicates, RuleMembership,
-            RulePredicate, RuleSide, RuleSort, RuleSource, RuleTake,
-        },
+        library::{PlaylistKind, RuleDefinition, RuleDuplicates, RuleSort, RuleSource},
     },
     pages::{Page, PlaylistMetadata, Route, Row, RowKey},
     personal::PersonalCommand,
     personal_bridge::{Effect, Mutation},
 };
-
-pub const DEFAULT_RULES: &str =
-    "Source: Saved library\nSort: Source order\nDuplicates: Keep one copy";
-pub const RULES_HELP: &str = "Use one rule per line. Try ‘Source: Saved library’ or ‘Source: Playlist’ followed by its ID. Optional: ‘Sort: Title’, ‘Duplicates: Keep one copy’, and ‘Limit: First 50’. Add ‘Include:’ on its own line, then ‘  Genre: jazz’ (two spaces). Use ‘Exclude:’ to leave matches out.";
 
 const DRAFT_MAX: usize = 32 * 1024;
 const STALE_VIEW: ApiError = ApiError {
@@ -96,465 +65,37 @@ fn metadata(draft: &Draft) -> Result<(&str, &str), ApiError> {
     Ok((name, description))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SourceChoice<'a> {
-    Saved,
-    Playlist(&'a str),
-    Tracked(&'a str),
+pub fn new_slot() -> String {
+    format!("s_{}", Uuid::new_v4().simple())
 }
 
-impl SourceChoice<'_> {
-    fn write(self, out: &mut String) {
-        match self {
-            Self::Saved => out.push_str("Saved library"),
-            Self::Playlist(id) => {
-                let _ = write!(out, "Playlist {id}");
-            }
-            Self::Tracked(id) => {
-                let _ = write!(out, "Tracked playlist {id}");
-            }
-        }
+fn new_definition() -> RuleDefinition {
+    RuleDefinition {
+        version: 1,
+        sources: vec![RuleSource::AllSaved {
+            slot_id: new_slot(),
+            take: None,
+        }],
+        include: None,
+        exclude: None,
+        duplicates: RuleDuplicates::Unique,
+        sort: RuleSort::SourceOrder,
+        take: None,
     }
 }
 
-fn source_parts(source: &RuleSource) -> (SourceChoice<'_>, &str, Option<RuleTake>) {
-    match source {
-        RuleSource::AllSaved { slot_id, take } => (SourceChoice::Saved, slot_id, *take),
-        RuleSource::Playlist {
-            slot_id,
-            playlist_id,
-            take,
-        } => (SourceChoice::Playlist(playlist_id), slot_id, *take),
-        RuleSource::TrackedPlaylist {
-            slot_id,
-            playlist_id,
-            take,
-        } => (SourceChoice::Tracked(playlist_id), slot_id, *take),
-    }
-}
-
-fn parse_source(value: &str) -> Result<SourceChoice<'_>, ApiError> {
-    let tail = |prefix: &str| {
-        let head = value.get(..prefix.len())?;
-        let rest = value.get(prefix.len()..)?.strip_prefix(' ')?;
-        head.eq_ignore_ascii_case(prefix)
-            .then(|| rest.trim_start_matches(' '))
-    };
-    if value.eq_ignore_ascii_case("Saved library") {
-        Ok(SourceChoice::Saved)
-    } else if let Some(id) = tail("Playlist") {
-        Ok(SourceChoice::Playlist(rule_id(id)?))
-    } else if let Some(id) = tail("Tracked playlist") {
-        Ok(SourceChoice::Tracked(rule_id(id)?))
-    } else {
-        Err(error(
-            "Choose Saved library, Playlist followed by its ID, or Tracked playlist followed by its ID.",
-        ))
-    }
-}
-
-fn rule_id(value: &str) -> Result<&str, ApiError> {
-    if value.is_empty()
-        || value.len() > 512
-        || value.trim() != value
-        || value.chars().any(char::is_control)
-    {
-        return Err(error(
-            "Enter the ID of the playlist, artist, or album after its label.",
-        ));
-    }
-    Ok(value)
-}
-
-fn amount(value: &str) -> Result<RuleTake, ApiError> {
-    const BAD_LIMIT: ApiError =
-        error("Write the limit as First or Last followed by a whole number from 1 to 2147483647.");
-    let (side, count) = value.split_once(' ').ok_or(BAD_LIMIT)?;
-    let count = count
-        .trim()
-        .parse::<u32>()
+fn read_rules(value: &str) -> Result<RuleDefinition, ApiError> {
+    serde_json::from_str::<RuleDefinition>(value)
         .ok()
-        .filter(|count| (1..=i32::MAX as u32).contains(count))
-        .ok_or(BAD_LIMIT)?;
-    let side = if side.eq_ignore_ascii_case("first") {
-        RuleSide::First
-    } else if side.eq_ignore_ascii_case("last") {
-        RuleSide::Last
-    } else {
-        return Err(BAD_LIMIT);
-    };
-    Ok(RuleTake { side, count })
+        .filter(RuleDefinition::is_valid)
+        .ok_or(error("Check the sources, filters and limits."))
 }
 
-const BAD_INDENT: ApiError =
-    error("Use two spaces for each level of rules, and place conditions below Include or Exclude.");
-
-#[derive(Clone, Copy)]
-struct Line<'a> {
-    level: usize,
-    label: &'a str,
-    value: &'a str,
-}
-
-struct RecipeParser<'a> {
-    lines: std::iter::Peekable<std::vec::IntoIter<Line<'a>>>,
-    leaves: usize,
-}
-
-impl<'a> RecipeParser<'a> {
-    fn new(text: &'a str) -> Result<Self, ApiError> {
-        if text.len() > DRAFT_MAX {
-            return Err(error("These rules are too long."));
-        }
-        let mut lines = Vec::new();
-        for line in text.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let line = line.trim_end();
-            let content = line.trim_start_matches(' ');
-            let spaces = line.len() - content.len();
-            if spaces % 2 != 0 || spaces > 8 || content.starts_with(char::is_whitespace) {
-                return Err(BAD_INDENT);
-            }
-            let (label, value) = content.split_once(':').ok_or(error(
-                "Put a colon after each rule label, for example ‘Genre: jazz’.",
-            ))?;
-            lines.push(Line {
-                level: spaces / 2,
-                label: label.trim_end(),
-                value: value.trim(),
-            });
-        }
-        Ok(Self {
-            lines: lines.into_iter().peekable(),
-            leaves: 0,
-        })
-    }
-
-    fn has_child(&mut self, level: usize) -> bool {
-        self.lines.peek().is_some_and(|line| line.level > level)
-    }
-
-    fn parse(mut self, previous: Option<&RuleDefinition>) -> Result<RuleDefinition, ApiError> {
-        let mut choices = Vec::new();
-        let (mut sort, mut duplicates, mut take, mut include, mut exclude) =
-            (None, None, None, None, None);
-        while let Some(Line {
-            level,
-            label,
-            value,
-        }) = self.lines.next()
-        {
-            if level != 0 {
-                return Err(BAD_INDENT);
-            }
-            match label.to_ascii_lowercase().as_str() {
-                "source" => {
-                    if choices.len() == 4 {
-                        return Err(error("Choose up to four sources."));
-                    }
-                    let choice = parse_source(value)?;
-                    let source_take = if self.has_child(0) {
-                        let child = self.lines.next().expect("peeked child");
-                        if child.level != 1 || !child.label.eq_ignore_ascii_case("limit") {
-                            return Err(error(
-                                "Only an indented Limit belongs directly below Source.",
-                            ));
-                        }
-                        Some(amount(child.value)?)
-                    } else {
-                        None
-                    };
-                    choices.push((choice, source_take));
-                }
-                "sort" if sort.is_none() => {
-                    sort = Some(if value.eq_ignore_ascii_case("source order") {
-                        RuleSort::SourceOrder
-                    } else if value.eq_ignore_ascii_case("title") {
-                        RuleSort::Title
-                    } else {
-                        return Err(error("Choose ‘Sort: Source order’ or ‘Sort: Title’."));
-                    });
-                }
-                "duplicates" if duplicates.is_none() => {
-                    duplicates = Some(if value.eq_ignore_ascii_case("keep all") {
-                        RuleDuplicates::Keep
-                    } else if value.eq_ignore_ascii_case("keep one copy") {
-                        RuleDuplicates::Unique
-                    } else {
-                        return Err(error(
-                            "Choose ‘Duplicates: Keep all’ or ‘Duplicates: Keep one copy’.",
-                        ));
-                    });
-                }
-                "limit" if take.is_none() => take = Some(amount(value)?),
-                "include" if include.is_none() => include = Some(self.section(value)?),
-                "exclude" if exclude.is_none() => exclude = Some(self.section(value)?),
-                "sort" | "duplicates" | "limit" | "include" | "exclude" => {
-                    return Err(error(
-                        "Write only one of each Sort, Duplicates, Limit, Include, and Exclude section.",
-                    ));
-                }
-                _ => {
-                    return Err(error(
-                        "At the start of a line use Source, Sort, Duplicates, Limit, Include, or Exclude.",
-                    ));
-                }
-            }
-        }
-        if choices.is_empty() {
-            return Err(error(
-                "Add at least one source, for example ‘Source: Saved library’.",
-            ));
-        }
-        Ok(RuleDefinition {
-            version: 1,
-            sources: assign_slots(choices, previous),
-            sort: sort.unwrap_or(RuleSort::SourceOrder),
-            duplicates: duplicates.unwrap_or(RuleDuplicates::Unique),
-            take,
-            include,
-            exclude,
-        })
-    }
-
-    fn section(&mut self, value: &str) -> Result<RulePredicate, ApiError> {
-        const BAD_SECTION: ApiError = error(
-            "Place one indented condition below Include or Exclude. Use All or Any to group several conditions.",
-        );
-        if !value.is_empty() || !self.has_child(0) {
-            return Err(BAD_SECTION);
-        }
-        let condition = self.condition(1)?;
-        if self.has_child(0) {
-            return Err(BAD_SECTION);
-        }
-        Ok(condition)
-    }
-
-    fn condition(&mut self, level: usize) -> Result<RulePredicate, ApiError> {
-        let Line {
-            level: actual,
-            label,
-            value,
-        } = self.lines.next().ok_or(BAD_INDENT)?;
-        if level != actual || level > 4 {
-            return Err(BAD_INDENT);
-        }
-        let label = label.to_ascii_lowercase();
-        match label.as_str() {
-            "all" | "any" | "not" => {
-                if !value.is_empty() || !self.has_child(level) || level == 4 {
-                    return Err(error(
-                        "Put indented conditions below All, Any, or Not; conditions can nest up to four levels.",
-                    ));
-                }
-                let arg = self.condition(level + 1)?;
-                if label == "not" {
-                    if self.has_child(level) {
-                        return Err(error("Not takes exactly one condition."));
-                    }
-                    return Ok(RulePredicate::Not { arg: Box::new(arg) });
-                }
-                let mut args = vec![arg];
-                while self.has_child(level) {
-                    args.push(self.condition(level + 1)?);
-                }
-                return Ok(if label == "all" {
-                    RulePredicate::All { args }
-                } else {
-                    RulePredicate::Any { args }
-                });
-            }
-            _ => {}
-        }
-        self.leaves += 1;
-        if self.leaves > 32 {
-            return Err(error("Use up to 32 conditions across Include and Exclude."));
-        }
-        let condition = match label.as_str() {
-            "genre"
-                if !value.is_empty()
-                    && value.len() <= 200
-                    && value.chars().count() <= 100
-                    && !value.contains(',')
-                    && !value.chars().any(char::is_control) =>
-            {
-                RulePredicate::Genre {
-                    value: value.to_owned(),
-                }
-            }
-            "genre" => {
-                return Err(error(
-                    "Enter a single genre, for example ‘Genre: jazz’. Use Any to match several genres.",
-                ));
-            }
-            "genre known"
-                if value.eq_ignore_ascii_case("yes") || value.eq_ignore_ascii_case("no") =>
-            {
-                RulePredicate::GenreKnown {
-                    value: value.eq_ignore_ascii_case("yes"),
-                }
-            }
-            "genre known" => return Err(error("Write ‘Genre known: Yes’ or ‘Genre known: No’.")),
-            "artist" => RulePredicate::Artist {
-                artist_id: rule_id(value)?.to_owned(),
-            },
-            "album" => RulePredicate::Album {
-                album_id: rule_id(value)?.to_owned(),
-            },
-            "availability"
-                if value.eq_ignore_ascii_case("available")
-                    || value.eq_ignore_ascii_case("unavailable") =>
-            {
-                RulePredicate::Availability {
-                    value: if value.eq_ignore_ascii_case("available") {
-                        RuleAvailability::Available
-                    } else {
-                        RuleAvailability::Unavailable
-                    },
-                }
-            }
-            "availability" => {
-                return Err(error(
-                    "Choose ‘Availability: Available’ or ‘Availability: Unavailable’.",
-                ));
-            }
-            "in" => RulePredicate::Membership {
-                source: match parse_source(value)? {
-                    SourceChoice::Playlist(id) => RuleMembership::Playlist {
-                        playlist_id: id.to_owned(),
-                    },
-                    SourceChoice::Tracked(id) => RuleMembership::TrackedPlaylist {
-                        playlist_id: id.to_owned(),
-                    },
-                    SourceChoice::Saved => {
-                        return Err(error(
-                            "Choose Playlist or Tracked playlist for an In condition.",
-                        ));
-                    }
-                },
-            },
-            _ => {
-                return Err(error(
-                    "Unknown condition. Choose All, Any, Not, Genre, Genre known, Artist, Album, Availability, or In.",
-                ));
-            }
-        };
-        if self.has_child(level) {
-            return Err(BAD_INDENT);
-        }
-        Ok(condition)
-    }
-}
-
-// A source slot is a server identity, not just a line number. First reserve
-// unchanged sources (including limits), then preserve the slot of sources whose
-// limits were edited. Never reuse another kind's slot or one already used here.
-fn assign_slots(
-    choices: Vec<(SourceChoice<'_>, Option<RuleTake>)>,
-    previous: Option<&RuleDefinition>,
-) -> Vec<RuleSource> {
-    let originals: Vec<_> = previous
-        .into_iter()
-        .flat_map(|d| &d.sources)
-        .map(source_parts)
-        .collect();
-    let mut used = HashSet::new();
-    let mut assignments = vec![None; choices.len()];
-    for exact in [true, false] {
-        for ((choice, take), slot) in choices.iter().zip(&mut assignments) {
-            if slot.is_some() {
-                continue;
-            }
-            if let Some((_, id, _)) = originals.iter().find(|(old_choice, id, old_take)| {
-                old_choice == choice && (!exact || old_take == take) && !used.contains(id)
-            }) {
-                used.insert(*id);
-                *slot = Some((*id).to_owned());
-            }
-        }
-    }
-    choices
-        .into_iter()
-        .zip(assignments)
-        .map(|((choice, take), slot)| {
-            let slot_id = slot.unwrap_or_else(|| format!("s_{}", Uuid::new_v4().simple()));
-            match choice {
-                SourceChoice::Saved => RuleSource::AllSaved { slot_id, take },
-                SourceChoice::Playlist(id) => RuleSource::Playlist {
-                    slot_id,
-                    playlist_id: id.to_owned(),
-                    take,
-                },
-                SourceChoice::Tracked(id) => RuleSource::TrackedPlaylist {
-                    slot_id,
-                    playlist_id: id.to_owned(),
-                    take,
-                },
-            }
-        })
-        .collect()
-}
-
-pub fn format_definition(definition: &RuleDefinition) -> String {
-    let mut out = String::new();
-    for source in &definition.sources {
-        let (choice, _, take) = source_parts(source);
-        out.push_str("Source: ");
-        choice.write(&mut out);
-        out.push('\n');
-        if let Some(take) = take {
-            write_limit(&mut out, "  ", take);
-        }
-    }
-    let _ = writeln!(
-        out,
-        "Sort: {}",
-        match definition.sort {
-            RuleSort::SourceOrder => "Source order",
-            RuleSort::Title => "Title",
-        }
-    );
-    let _ = writeln!(
-        out,
-        "Duplicates: {}",
-        match definition.duplicates {
-            RuleDuplicates::Keep => "Keep all",
-            RuleDuplicates::Unique => "Keep one copy",
-        }
-    );
-    for (label, condition) in [
-        ("Include", &definition.include),
-        ("Exclude", &definition.exclude),
-    ] {
-        if let Some(condition) = condition {
-            let _ = writeln!(out, "{label}:");
-            write_condition(&mut out, 1, condition);
-        }
-    }
-    if let Some(take) = definition.take {
-        write_limit(&mut out, "", take);
-    }
-    out.trim_end().to_owned()
-}
-
-fn write_limit(out: &mut String, indent: &str, take: RuleTake) {
-    let side = match take.side {
-        RuleSide::First => "First",
-        RuleSide::Last => "Last",
-    };
-    let _ = writeln!(out, "{indent}Limit: {side} {}", take.count);
-}
-
-/// Prefill from the retained page so the form and its local edit basis describe
-/// the same snapshot. No reads are needed to open a form.
 pub fn prepare(route: &Route, page: &Page, op: &str) -> Result<Draft, ApiError> {
     match op.strip_prefix("prepare-").unwrap_or(op) {
         "new-manual" => Ok(Draft::default()),
         "new-rules" => Ok(Draft {
-            definition: DEFAULT_RULES.into(),
+            definition: serde_json::to_string(&new_definition()).unwrap(),
             ..Draft::default()
         }),
         "rename" => {
@@ -575,7 +116,7 @@ pub fn prepare(route: &Route, page: &Page, op: &str) -> Result<Draft, ApiError> 
             Ok(Draft {
                 name: playlist.name.clone(),
                 description: page.description.clone(),
-                definition: format_definition(definition),
+                definition: serde_json::to_string(definition).unwrap(),
             })
         }
         "copy" => {
@@ -616,9 +157,7 @@ pub fn mutation(
             } else {
                 None
             };
-            let definition = rules
-                .then(|| RecipeParser::new(&draft.definition)?.parse(None))
-                .transpose()?;
+            let definition = rules.then(|| read_rules(&draft.definition)).transpose()?;
             let effect = Effect::Create {
                 name: name.into(),
                 description: description.into(),
@@ -663,9 +202,9 @@ pub fn mutation(
         }
         "rules" => {
             let playlist = current_playlist(route, page)?;
-            let previous = current_definition(route, page)?;
+            current_definition(route, page)?;
             let draft = read_draft(value)?;
-            let definition = RecipeParser::new(&draft.definition)?.parse(Some(previous))?;
+            let definition = read_rules(&draft.definition)?;
             (
                 PersonalCommand::SetPlaylistRules {
                     playlist_id: playlist.id.clone(),
@@ -927,62 +466,6 @@ impl<'a> PlaylistOrder<'a> {
     }
 }
 
-fn write_condition(out: &mut String, level: usize, condition: &RulePredicate) {
-    for _ in 0..level {
-        out.push_str("  ");
-    }
-    match condition {
-        RulePredicate::All { args } | RulePredicate::Any { args } => {
-            let label = if matches!(condition, RulePredicate::All { .. }) {
-                "All"
-            } else {
-                "Any"
-            };
-            let _ = writeln!(out, "{label}:");
-            for arg in args {
-                write_condition(out, level + 1, arg);
-            }
-        }
-        RulePredicate::Not { arg } => {
-            out.push_str("Not:\n");
-            write_condition(out, level + 1, arg);
-        }
-        RulePredicate::Genre { value } => {
-            let _ = writeln!(out, "Genre: {value}");
-        }
-        RulePredicate::GenreKnown { value } => {
-            let _ = writeln!(out, "Genre known: {}", if *value { "Yes" } else { "No" });
-        }
-        RulePredicate::Artist { artist_id } => {
-            let _ = writeln!(out, "Artist: {artist_id}");
-        }
-        RulePredicate::Album { album_id } => {
-            let _ = writeln!(out, "Album: {album_id}");
-        }
-        RulePredicate::Availability { value } => {
-            let _ = writeln!(
-                out,
-                "Availability: {}",
-                match value {
-                    RuleAvailability::Available => "Available",
-                    RuleAvailability::Unavailable => "Unavailable",
-                }
-            );
-        }
-        RulePredicate::Membership { source } => {
-            out.push_str("In: ");
-            match source {
-                RuleMembership::Playlist { playlist_id } => SourceChoice::Playlist(playlist_id),
-                RuleMembership::TrackedPlaylist { playlist_id } => {
-                    SourceChoice::Tracked(playlist_id)
-                }
-            }
-            .write(out);
-            out.push('\n');
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -993,13 +476,9 @@ mod tests {
         serde_json::to_value(&mutation.command).unwrap()
     }
 
-    fn parse(text: &str) -> Result<RuleDefinition, ApiError> {
-        RecipeParser::new(text)?.parse(None)
-    }
-
     #[test]
     fn friendly_default_builds_real_version_one_definition() {
-        let recipe = parse(DEFAULT_RULES).unwrap();
+        let recipe = new_definition();
         let wire = serde_json::to_value(&recipe).unwrap();
         assert_eq!(wire["version"], 1);
         assert_eq!(wire["duplicates"], "unique");
@@ -1013,85 +492,22 @@ mod tests {
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         );
-        assert_eq!(format_definition(&recipe), DEFAULT_RULES);
     }
 
     #[test]
-    fn existing_definition_round_trips_through_guided_editor_without_identity_loss() {
-        let input = "Source: Playlist own:playlist\n  Limit: First 10\nSource: Tracked playlist spotify-id\nSource: Saved library\nSource: Playlist another-id\nInclude:\n  All:\n    Genre: jazz fusion\n    Any:\n      Artist: artist:123\n      Album: album:789\n    Not:\n      Genre known: No\nExclude:\n  Any:\n    In: Tracked playlist spotify-id\n    In: Playlist other-id\n    Availability: Unavailable\nSort: Title\nDuplicates: Keep all\nLimit: Last 100";
-        let recipe = parse(input).unwrap();
-        let out = format_definition(&recipe);
-        let again = RecipeParser::new(&out)
-            .unwrap()
-            .parse(Some(&recipe))
-            .unwrap();
-        assert_eq!(again, recipe);
-        let wire = serde_json::to_value(&recipe).unwrap();
-        assert_eq!(wire["sources"][0]["playlistId"], "own:playlist");
-        assert_eq!(
-            wire["sources"][0]["take"],
-            json!({"side":"first","count":10})
-        );
-        assert_eq!(
-            wire["include"]["args"][1]["args"][0],
-            json!({"op":"artist","artistId":"artist:123"})
-        );
-        assert_eq!(
-            wire["include"]["args"][2]["arg"],
-            json!({"op":"genreKnown", "value":false})
-        );
-        assert_eq!(
-            wire["exclude"]["args"][0],
-            json!({"op":"membership","source":{"kind":"trackedPlaylist","playlistId":"spotify-id"}})
-        );
-    }
-
-    #[test]
-    fn preserving_duplicate_source_slots_prefers_the_unchanged_limit() {
-        let previous = parse("Source: Saved library\n  Limit: First 5\nSource: Saved library\n  Limit: First 10\nSource: Playlist removed").unwrap();
-        let edited = RecipeParser::new("Source: Saved library\n  Limit: First 10\nSource: Saved library\n  Limit: First 15\nSource: Playlist new")
-            .unwrap().parse(Some(&previous)).unwrap();
-        assert_eq!(
-            source_parts(&edited.sources[0]).1,
-            source_parts(&previous.sources[1]).1
-        );
-        assert_eq!(
-            source_parts(&edited.sources[1]).1,
-            source_parts(&previous.sources[0]).1
-        );
-        assert_ne!(
-            source_parts(&edited.sources[2]).1,
-            source_parts(&previous.sources[2]).1
-        );
-    }
-
-    #[test]
-    fn invalid_directives_and_structure_do_not_fall_back_to_broader_rules() {
-        for body in [
-            "",
-            "Source: unknown",
-            "Source: Liked tracks",
-            "Source: Saved library\nInclude:\n  In: Liked tracks",
-            "Source: Saved library\nSort: Shuffle",
-            "Source: Saved library\nSort: Title\nSort: Source order",
-            "Source: Saved library\nInclude:\n Genre: jazz",
-            "Source: Saved library\nInclude:\n  Not:\n    Genre: jazz\n    Genre: rock",
-            "Source: Saved library\nInclude:\n  All:\n    All:\n      All:\n        All:\n          Genre: jazz",
-            "Source: Saved library\nInclude:\n  Genre: jazz\n  Genre: rock",
-            "Source: Saved library\nExclude:\n  In: Saved library",
-            "Source: Saved library\nLimit: Last 2147483648",
-            "Source: Saved library\n  Sort: Title",
+    fn invalid_filters_do_not_fall_back_to_broader_rules() {
+        let mut malformed = serde_json::to_value(new_definition()).unwrap();
+        for condition in [
+            json!({"op":"any","args":[]}),
+            json!({"op":"genre","value":"jazz,soul"}),
+            json!({"op":"artist","artistId":""}),
+            json!({"op":"not","arg":null}),
+            json!({"op":"unknown"}),
         ] {
-            assert!(parse(body).is_err(), "accepted {body:?}");
+            malformed["include"] = condition;
+            assert!(read_rules(&malformed.to_string()).is_err());
         }
-        assert!(parse(&"Source: Saved library\n".repeat(5)).is_err());
-        assert!(
-            parse(&format!(
-                "Source: Saved library\nInclude:\n  Any:\n{}",
-                "    Genre: jazz\n".repeat(33)
-            ))
-            .is_err()
-        );
+        assert!(read_rules("").is_err());
     }
 
     fn playlist(kind: PlaylistKind) -> PlaylistMetadata {
@@ -1118,7 +534,7 @@ mod tests {
     #[test]
     fn forms_prefill_existing_details_without_defaulting_missing_rules() {
         let route = Route::Playlist("list".into());
-        let definition = parse("Source: Saved library\nLimit: First 50").unwrap();
+        let definition = new_definition();
         let mut page = Page {
             title: "Rendered title".into(),
             description: "Existing description".into(),
@@ -1131,18 +547,13 @@ mod tests {
         assert_eq!(rename.description, page.description);
         assert_eq!(
             prepare(&route, &page, "rules").unwrap().definition,
-            format_definition(&definition)
+            serde_json::to_string(&definition).unwrap()
         );
         page.definition = None;
         assert!(prepare(&route, &page, "rules").is_err());
-        assert_eq!(
-            prepare(&Route::Playlists, &Page::default(), "new-rules")
-                .unwrap()
-                .definition,
-            DEFAULT_RULES
-        );
+        let draft = prepare(&Route::Playlists, &Page::default(), "new-rules").unwrap();
         assert!(matches!(
-            parse(DEFAULT_RULES).unwrap().sources.as_slice(),
+            read_rules(&draft.definition).unwrap().sources.as_slice(),
             [RuleSource::AllSaved { .. }]
         ));
     }
@@ -1376,7 +787,7 @@ mod tests {
 
     #[test]
     fn create_uses_definition_or_picker_track_as_appropriate() {
-        let envelope = json!({"name": "  A new list  ", "description": "Description", "definition": DEFAULT_RULES}).to_string();
+        let envelope = json!({"name": "  A new list  ", "description": "Description", "definition": serde_json::to_string(&new_definition()).unwrap()}).to_string();
         let page = Page::default();
         let manual = mutation(&Route::Playlists, &page, "new-manual", None, &envelope).unwrap();
         let metadata =
@@ -1417,19 +828,19 @@ mod tests {
 
     #[test]
     fn rules_edit_keeps_slots_and_uses_the_v3_definition_command() {
-        let previous = parse(DEFAULT_RULES).unwrap();
+        let previous = new_definition();
         let route = Route::Playlist("list".into());
         let page = Page {
             playlist: Some(playlist(PlaylistKind::Derived)),
             definition: Some(previous.clone()),
             ..Page::default()
         };
-        let envelope = json!({"definition": "Source: Saved library\nSort: Title"}).to_string();
-        let edit = mutation(&route, &page, "rules", None, &envelope).unwrap();
         let expected = RuleDefinition {
             sort: RuleSort::Title,
             ..previous
         };
+        let envelope = json!({"definition": serde_json::to_string(&expected).unwrap()}).to_string();
+        let edit = mutation(&route, &page, "rules", None, &envelope).unwrap();
         assert_eq!(
             wire(&edit),
             json!({"type":"setPlaylistRules", "playlistId":"list", "definition":expected})

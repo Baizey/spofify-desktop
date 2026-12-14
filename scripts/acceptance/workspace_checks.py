@@ -49,7 +49,7 @@ def playlist_option_trigger(title):
 
 
 EDITORS = {"Rename": ("Rename playlist", "Playlist name"),
-           "Edit rules": ("Edit playlist rules", "Playlist rules definition"),
+           "Edit rules": ("Edit playlist rules", None),
            "Delete": ("Delete this playlist?", None)}
 DETAIL_ACTIONS = ("Play", "Add to queue", "Save offline", "Remove offline save",
                   "Remove from Saved", *EDITORS)
@@ -122,6 +122,8 @@ def cancel_and_reopen_editor(window, title, action, activate):
     def opened():
         window.title(heading)
         check(dock_identity(window) == dock, f"opening {action} moved or replaced the dock")
+        if action == "Edit rules":
+            window.find("Add include filter", roles=("Button",))
         if field:
             item = window.find(field, roles=("TextInput",))
             if action == "Rename":
@@ -469,15 +471,27 @@ def rules_editor(window, capture=None):
     window.click("New rules playlist")
     window.title("New rules playlist")
     check(dock_identity(window) == dock, "opening the new rules editor moved or replaced the dock")
-    window.find("Playlist rules definition", roles=("TextInput",))
+    window.find("Add source", roles=("Button",))
+    window.find("Add include filter", roles=("Button",))
+    window.find("Add exclude filter", roles=("Button",))
     window.absent(OFFLINE_SWITCH, roles=("Button", "Checkbox"))
     window.fill("Playlist name", "Cancelled synthetic draft")
+    window.click("Add include filter")
+    window.fill("Genre", "Downtempo")
+    window.click("Add")
+    window.find("Edit Genre · Downtempo", roles=("Button",))
+    window.click("Undo filter change")
+    window.absent("Edit Genre · Downtempo", roles=("Button",))
+    window.click("Add source")
+    window.find("Search playlists", roles=("TextInput",))
+    window.key(ESCAPE)
+    window.find("Add source", roles=("Button",))
     if capture:
         window.pixels(capture)
     window.click("Cancel")
     window.find(f"Open {PLAYLIST}", roles=("Button",))
     window.find("New rules playlist", roles=("Button",))
-    window.absent("Playlist rules definition")
+    window.absent("Add include filter")
     window.absent("Open Cancelled synthetic draft")
     window.absent(OFFLINE_SWITCH, roles=("Button", "Checkbox"))
     check(dock_identity(window) == dock, "cancelling the new rules editor moved or replaced the dock")

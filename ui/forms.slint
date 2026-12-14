@@ -78,72 +78,21 @@ export component SignInView inherits Rectangle {
     }
 }
 
-component RulesField inherits Rectangle {
-    in-out property <string> text <=> input.text;
-    in property <bool> enabled: true;
-    public function take-focus() { input.focus(); }
-    forward-focus: input;
-    height: 178px;
-    background: Theme.bg;
-    border-radius: Theme.control-radius;
-    border-width: input.has-focus ? 2px : 1px;
-    border-color: Theme.field-border(input.has-focus);
-    opacity: enabled ? 1 : 0.55;
-
-    ContextMenuArea {
-        enabled: root.enabled;
-        Menu {
-            MenuItem { title: @tr("Cut"); enabled: input.text != ""; activated => { input.cut(); } }
-            MenuItem { title: @tr("Copy"); enabled: input.text != ""; activated => { input.copy(); } }
-            MenuItem { title: @tr("Paste"); activated => { input.paste(); } }
-            MenuItem { title: @tr("Select All"); enabled: input.text != ""; activated => { input.select-all(); } }
-        }
-        scroll := ScrollView {
-            x: 12px; y: 12px; width: parent.width - 24px; height: parent.height - 24px;
-            content-width: self.visible-width;
-            content-height: max(self.visible-height, input.preferred-height);
-            input := TextInput {
-                width: scroll.visible-width; height: scroll.content-height;
-                enabled: root.enabled;
-                single-line: false; wrap: word-wrap;
-                page-height: scroll.visible-height;
-                font-family: "JetBrains Mono"; font-size: 13px * Theme.density;
-                color: Theme.text;
-                selection-background-color: Theme.primary.with-alpha(0.3);
-                selection-foreground-color: Theme.text;
-                accessible-label: "Playlist rules definition";
-                cursor-position-changed(position) => {
-                    let cursor-y = position.y + scroll.content-y;
-                    let line-height = self.font-size * 1.55;
-                    if cursor-y < 0px {
-                        scroll.content-y = clamp(-position.y, scroll.visible-height - self.height, 0px);
-                    } else if cursor-y + line-height > scroll.visible-height {
-                        scroll.content-y = clamp(scroll.visible-height - position.y - line-height, scroll.visible-height - self.height, 0px);
-                    }
-                }
-            }
-        }
-    }
-}
-
 export component Editor inherits Rectangle {
     in property <string> mode;
     in property <string> confirm-subject;
     in property <bool> remove-offline-save;
-    in property <string> help;
     in property <string> error;
     in property <bool> busy;
     in-out property <string> name;
     in-out property <string> description;
-    in-out property <string> definition;
     callback save();
     callback cancel();
     property <bool> deleting: mode == "delete" || mode == "remove-saved";
-    property <bool> editing-rules: mode == "rules" || mode == "new-rules";
-    property <bool> editing-name: mode == "new-manual" || mode == "new-rules" || mode == "rename";
-    property <bool> creating: mode == "new-manual" || mode == "new-rules";
+    property <bool> editing-name: mode == "new-manual" || mode == "rename";
+    property <bool> creating: mode == "new-manual";
     property <bool> editing-description: creating || mode == "rename";
-    property <bool> ready: !busy && (!editing-name || name != "") && (!editing-rules || definition != "");
+    property <bool> ready: !busy && (!editing-name || name != "");
     background: Theme.bg;
     FocusScope {
         focus-on-tab-navigation: false;
@@ -171,7 +120,6 @@ export component Editor inherits Rectangle {
                             text: root.deleting && root.confirm-subject != ""
                                 ? (root.mode == "delete" ? "Delete “" : root.remove-offline-save ? "Remove offline save for “" : "Remove from Saved: “") + root.confirm-subject + "”?"
                                 : root.mode == "remove-saved" ? "Remove this saved collection?" : root.mode == "delete" ? "Delete this playlist?" : root.mode == "rename" ? "Rename playlist"
-                                : root.mode == "rules" ? "Edit playlist rules" : root.mode == "new-rules" ? "New rules playlist"
                                 : "New playlist";
                             color: Theme.text; font-weight: 700; font-size: 25px; wrap: word-wrap;
                         }
@@ -187,16 +135,10 @@ export component Editor inherits Rectangle {
                             field-label: "Playlist name";
                             enabled: !root.busy;
                             init => { self.select-all(); }
-                            accepted => { if root.ready && !root.editing-rules { root.save(); } }
+                            accepted => { if root.ready { root.save(); } }
                         }
                         if root.editing-description: Caption { text: "Description (optional)"; color: Theme.text; }
                         if root.editing-description: Field { text <=> root.description; field-label: "Playlist description"; enabled: !root.busy; }
-                        if root.editing-rules: Caption { text: "Rules"; color: Theme.text; }
-                        if root.editing-rules: Caption { text: root.help == "" ? "Write one directive per line. Use two spaces to indent conditions." : root.help; wrap: word-wrap; }
-                        if root.editing-rules: RulesField {
-                            text <=> root.definition; enabled: !root.busy;
-                            init => { if !root.editing-name { self.take-focus(); } }
-                        }
                         if root.error != "": Notice { text: root.error; error: true; }
                         Divider { }
                         FlexboxLayout {
