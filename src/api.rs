@@ -416,22 +416,44 @@ impl SessionLifetime {
     }
 }
 
-struct NetworkFence {
+/// Captures an online generation so even an offline-to-online transition
+/// invalidates previously admitted work.
+#[derive(Clone)]
+pub(crate) struct NetworkFence {
     changes: watch::Receiver<u64>,
     generation: u64,
+    offline_error: ApiError,
 }
 
 impl NetworkFence {
     fn new(session: &Session) -> Result<Self, ApiError> {
+        Self::with_error(session, OFFLINE)
+    }
+
+    pub(crate) fn with_error(session: &Session, offline_error: ApiError) -> Result<Self, ApiError> {
         let mut changes = session.network_changes();
         let generation = *changes.borrow_and_update();
         if generation & 1 != 0 {
-            return Err(OFFLINE);
+            return Err(offline_error);
         }
         Ok(Self {
             changes,
             generation,
+            offline_error,
         })
+    }
+
+    pub(crate) fn check(&self) -> Result<(), ApiError> {
+        if *self.changes.borrow() == self.generation {
+            Ok(())
+        } else {
+            Err(self.offline_error)
+        }
+    }
+
+    pub(crate) async fn changed(&mut self) -> ApiError {
+        let _ = self.changes.changed().await;
+        self.offline_error
     }
 
     async fn run<T>(
@@ -440,13 +462,10 @@ impl NetworkFence {
     ) -> Result<T, ApiError> {
         tokio::select! {
             biased;
-            _ = self.changes.changed() => Err(OFFLINE),
+            error = self.changed() => Err(error),
             result = operation => {
-                if *self.changes.borrow() == self.generation {
-                    result
-                } else {
-                    Err(OFFLINE)
-                }
+                self.check()?;
+                result
             }
         }
     }
@@ -511,8 +530,7 @@ pub(crate) struct AudioBody {
     response: Response,
     kind: AudioRequest,
     session: Session,
-    changes: watch::Receiver<u64>,
-    generation: u64,
+    fence: NetworkFence,
     remaining: u64,
     len: u64,
 }
@@ -527,14 +545,11 @@ impl AudioBody {
         + 'static,
     ) -> Self {
         let response = hyper::Response::new(reqwest::Body::wrap_stream(chunks)).into();
-        let mut changes = session.network_changes();
-        let generation = *changes.borrow_and_update();
         Self {
             response,
             kind: AudioRequest::Offline,
             session: session.clone(),
-            changes,
-            generation,
+            fence: NetworkFence::new(session).unwrap(),
             remaining: len,
             len,
         }
@@ -546,17 +561,14 @@ impl AudioBody {
 
     pub(crate) fn live(&self) -> Result<(), ApiError> {
         self.session.lifetime().check_live()?;
-        if *self.changes.borrow() != self.generation {
-            return Err(OFFLINE);
-        }
-        Ok(())
+        self.fence.check()
     }
 
     pub(crate) async fn chunk(&mut self) -> Result<Option<hyper::body::Bytes>, ApiError> {
         self.live()?;
         let chunk = tokio::select! {
             biased;
-            _ = self.changes.changed() => return Err(OFFLINE),
+            error = self.fence.changed() => return Err(error),
             chunk = tokio::time::timeout(BODY_STALL, self.response.chunk()) => {
                 chunk.map_err(|_| self.kind.timeout_error())?.map_err(self.kind.transport_error())?
             },
@@ -772,7 +784,7 @@ impl Api {
         kind: AudioRequest,
     ) -> Result<AudioBody, ApiError> {
         let fence = NetworkFence::new(session)?;
-        let (changes, generation) = (fence.changes.clone(), fence.generation);
+        let body_fence = fence.clone();
         fence
             .run(async {
                 let response = self.send_audio_headers(session, url, accept, kind).await?;
@@ -792,8 +804,7 @@ impl Api {
                     response,
                     kind,
                     session: session.clone(),
-                    changes,
-                    generation,
+                    fence: body_fence,
                     remaining: len,
                     len,
                 })
@@ -864,22 +875,9 @@ impl Api {
     ) -> Result<Vec<library::HistoryEntry>, ApiError> {
         self.with_authenticated_network(session, async {
             let request = self.history_recent_request(session)?;
-            let transport = api_auth::auth_probe_transport;
-            let response = self
-                .send_inner(request, Some(session), false, false, transport, None)
-                .await?;
-            if response.status() != 200 {
-                return Err(INVALID_RESPONSE);
-            }
-            tokio::time::timeout(
-                BODY_STALL,
-                decode_with(response, catalog::CATALOG_BODY, transport),
-            )
-            .await
-            .map_err(|_| api_auth::TRANSIENT_NETWORK)?
-            .and_then(|envelope: crate::history_recent::Envelope| {
-                envelope.project(INVALID_RESPONSE)
-            })
+            let envelope: crate::history_recent::Envelope =
+                self.personal_send(session, request).await?;
+            envelope.project(INVALID_RESPONSE)
         })
         .await
     }
@@ -1513,7 +1511,7 @@ impl Api {
                 drop(response);
                 tokio::select! {
                     biased;
-                    _ = fence.changes.changed() => return Err(OFFLINE),
+                    error = fence.changed() => return Err(error),
                     _ = tokio::time::sleep_until(wake) => (),
                 }
                 request = next;
@@ -2496,6 +2494,35 @@ pub(crate) mod tests {
             Err(error) => error,
             Ok(_) => panic!("Unexpected API success"),
         }
+    }
+
+    #[tokio::test]
+    async fn network_fence_preserves_operation_error_across_offline_round_trip() {
+        let api = Api::new(Origin::parse("https://fixture.invalid").unwrap()).unwrap();
+        let session = api.test_session();
+        let offline = error("Collection operation interrupted.");
+        let fence = NetworkFence::with_error(&session, offline).unwrap();
+        let mut copy = fence.clone();
+        assert_eq!(fence.check(), Ok(()));
+        // Change modes within one poll so only the post-operation check can catch it.
+        let result = fence
+            .run(async {
+                session.set_offline(true);
+                assert_eq!(
+                    failure(NetworkFence::with_error(&session, offline)),
+                    offline
+                );
+                session.set_offline(false);
+                Ok(())
+            })
+            .await;
+        assert_eq!(result, Err(offline));
+        assert_eq!(copy.check(), Err(offline));
+        let changed = tokio::time::timeout(Duration::from_secs(1), copy.changed())
+            .await
+            .expect("a completed mode round trip still invalidates the old fence");
+        assert_eq!(changed, offline);
+        assert!(NetworkFence::with_error(&session, offline).is_ok());
     }
 
     #[tokio::test]
