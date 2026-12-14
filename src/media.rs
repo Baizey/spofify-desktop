@@ -411,6 +411,12 @@ pub struct Envelope {
 }
 
 impl Envelope {
+    pub(crate) fn matches_duration(&self, duration: Duration) -> bool {
+        !duration.is_zero()
+            && !self.bins.is_empty()
+            && self.duration.abs_diff(duration) <= self.duration_tolerance()
+    }
+
     /// The visual envelope may differ from playback by up to one bin, with
     /// a small allowance for rounded duration metadata.
     pub(crate) fn duration_tolerance(&self) -> Duration {

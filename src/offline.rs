@@ -63,6 +63,7 @@ pub(crate) struct SavedProof {
     stat: Stat,
     track_id: String,
     recording: Recording,
+    audio_bytes: u64,
     supplemental: Option<(u64, usize)>,
 }
 
@@ -70,6 +71,13 @@ impl SavedProof {
     pub(crate) fn current(&self) -> bool {
         fs::statat(&self.root, self.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
             .is_ok_and(|after| unchanged_entry(&self.stat, &after))
+    }
+
+    fn scoped(&self, api: &Api, session: &Session) -> bool {
+        Scope::new(api, session)
+            .and_then(|scope| scope.name(&self.track_id))
+            .as_ref()
+            == Ok(&self.name)
     }
 }
 
@@ -91,9 +99,8 @@ impl SavedContent {
     /// needed even while the decoder keeps it open. Treat any event as final.
     pub(crate) fn retirement_events(&self) -> rustix::io::Result<Option<OwnedFd>> {
         use fs::inotify::{self, CreateFlags, WatchFlags};
-        if self.proof.supplemental.is_none() {
-            return Ok(None);
-        }
+        // Even a fresh download can have no trailer when the server only
+        // permits online display. Watch that file for removal too.
         let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
         inotify::add_watch(
             &fd,
@@ -113,14 +120,44 @@ impl SavedContent {
         }
     }
 
+    /// A valid display product may lack the stronger proof needed for
+    /// offline transfer. Check that the product is stable across a fresh
+    /// recording digest lookup, then use it only in memory while online.
+    pub(crate) async fn display_waveform(
+        &self,
+        api: &Api,
+        session: &Session,
+        duration: Duration,
+    ) -> Result<Option<crate::media::Waveform>, ApiError> {
+        let proof = &self.proof;
+        if !proof.scoped(api, session) || session.is_offline() {
+            return Ok(None);
+        }
+        let id = &proof.track_id;
+        let before = crate::media::waveform(api, session, id).await?;
+        if !before
+            .envelope
+            .as_ref()
+            .is_some_and(|e| e.matches_duration(duration))
+        {
+            return Ok(None);
+        }
+        let body = api.offline_manifest(session, id).await?;
+        let Ok(manifest) = Manifest::parse(&body, id) else {
+            return Ok(None);
+        };
+        if manifest.byte_length != proof.audio_bytes
+            || Recording::from_validated_hex(&manifest.sha256) != proof.recording
+        {
+            return Ok(None);
+        }
+        let after = crate::media::waveform(api, session, id).await?;
+        Ok((before == after).then_some(after))
+    }
+
     pub(crate) fn read(&self, api: &Api, session: &Session) -> SavedExtras {
         let proof = &self.proof;
-        let scoped = || {
-            Scope::new(api, session)
-                .and_then(|scope| scope.name(&proof.track_id))
-                .as_ref()
-                == Ok(&proof.name)
-        };
+        let scoped = || proof.scoped(api, session);
         let Some((offset, len)) = proof.supplemental.filter(|_| scoped() && proof.current()) else {
             return SavedExtras::default();
         };
@@ -867,6 +904,7 @@ impl OfflineStore {
             stat,
             track_id: track_id.to_owned(),
             recording: actual_recording,
+            audio_bytes: header.bytes,
             supplemental,
         };
         if !proof.current() {
@@ -2714,6 +2752,93 @@ mod tests {
         bundle["media"] = serde_json::Value::Null;
         assert!(matches!(prepared(&bundle), Err(Error::InvalidMedia)));
         assert!(Bundle::prepare(b"not a bundle", "track").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn fresh_download_with_display_only_peaks_requires_a_stable_matching_recording() {
+        use crate::api::tests::{Wire, json};
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let id = "track";
+        let audio: Vec<_> = wav_header(16_000).into_iter().chain([0; 16_000]).collect();
+        let hash = hex(digest(&SHA256, &audio).as_ref());
+        let media = |hash: &str, size: usize| {
+            serde_json::json!({
+                "version":1,"trackId":id,"mediaVersion":format!("sha256:{hash}"),
+                "sha256":hash,"byteLength":size,"format":"wav","contentType":"audio/wav"
+            })
+        };
+        let manifest = media(&hash, audio.len());
+        let bundle = serde_json::json!({"media":manifest, "content":{}});
+        let mut payload = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nETag: \"sha256:{hash}\"\r\nConnection: close\r\n\r\n",
+            audio.len()
+        ).into_bytes();
+        payload.extend_from_slice(&audio);
+        let mut details = extras::tests::content(id);
+        let wave = json(&details["waveform"].to_string());
+        details["waveform"]["sourceGeneration"] = "changed".into();
+        let changed = json(&details["waveform"].to_string());
+        let wire = Wire::new(vec![
+            json(&bundle.to_string()),
+            payload,
+            wave.clone(),
+            json(&manifest.to_string()),
+            wave.clone(),
+            wave.clone(),
+            json(&media(&"1".repeat(64), audio.len()).to_string()),
+            wave.clone(),
+            json(&media(&hash, audio.len() + 1).to_string()),
+            wave,
+            json(&manifest.to_string()),
+            changed,
+        ]);
+        let api = wire.api();
+        let session = api.test_session();
+        store
+            .download(&api, &session, &track(id).item())
+            .await
+            .unwrap();
+        let saved = store
+            .read(&api, &session, id)
+            .unwrap()
+            .source
+            .saved_content()
+            .unwrap();
+        assert!(saved.read(&api, &session).waveform.is_none());
+        assert!(saved.retirement_events().unwrap().is_some());
+        let other =
+            api.test_session_for("other", std::time::Instant::now() + Duration::from_secs(60));
+        assert!(
+            saved
+                .display_waveform(&api, &other, Duration::from_secs(1))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        session.set_offline(true);
+        assert!(
+            saved
+                .display_waveform(&api, &session, Duration::from_secs(1))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        session.set_offline(false);
+        let read = || saved.display_waveform(&api, &session, Duration::from_secs(1));
+        assert_eq!(
+            read().await.unwrap().unwrap().envelope.unwrap().bins,
+            [20, 85, 200, 25]
+        );
+        assert!(read().await.unwrap().is_none(), "wrong recording");
+        assert!(read().await.unwrap().is_none(), "wrong byte length");
+        assert!(read().await.unwrap().is_none(), "changed analysis");
+        assert!(
+            saved.read(&api, &session).waveform.is_none(),
+            "display only"
+        );
+        assert!(store.remove(&api, &session, id).unwrap());
+        assert!(saved.retirement_events().unwrap().is_none());
     }
 
     #[tokio::test]
