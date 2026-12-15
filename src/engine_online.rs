@@ -2006,7 +2006,9 @@ impl Engine {
             && pos.is_some()
             && self.room_token().is_some();
         p.control = p.transport;
-        p.hold_position = !self.online.detached
+        // A private queue can be active while shared commands still arrive.
+        p.hold_position = !p.local_playback
+            && !self.online.detached
             && self.online.claim_pending.is_none()
             && self
                 .online
@@ -2478,7 +2480,7 @@ mod tests {
 
     #[tokio::test]
     async fn saved_display_survives_owned_pause_but_not_remote_ownership_or_failure() {
-        let (mut e, mut peer, _pcm) = start_fixture();
+        let (mut e, peer, _pcm) = start_fixture();
         e.local_read_slot = Arc::new(tokio::sync::Semaphore::new(0));
         let mut state = roster_snapshot(&e, Some("owner"), 2);
         peer.set_opening_snapshot(&state, true);
@@ -2487,9 +2489,15 @@ mod tests {
         assert!(paused.awaiting_input && !paused.media_track_token.is_empty());
         e.online_action(Action::Resume);
         let resuming = e.player_view();
-        assert!(resuming.awaiting_input);
+        assert!(resuming.awaiting_input && resuming.hold_position);
         assert_eq!(paused.media_track_token, resuming.media_track_token);
         assert_eq!(paused.loudness_source_token, resuming.loudness_source_token);
+        let mut private = PlayerView {
+            local_playback: true,
+            ..Default::default()
+        };
+        e.project_online(&mut private);
+        assert!(!private.hold_position);
         state.player.cursor.desired_playing = true;
         state.revision += 1;
         peer.set_opening_snapshot(&state, true);
