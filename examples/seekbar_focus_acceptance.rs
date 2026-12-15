@@ -151,6 +151,7 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
     let thumb_core = [thumb_x - 2, SEEK_Y - 2, thumb_x + 3, SEEK_Y + 3];
     let [x, y, right, bottom] = dock;
     let mut rendered = Vec::new();
+    let mut loading = Vec::new();
     for (style, name) in styles {
         ui.set_seekbar_style(style);
         let with_samples = frame(ui);
@@ -171,18 +172,47 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
         rendered.push(crop);
 
         ui.set_dock_waveform(Default::default());
+        let waiting = frame(ui);
         assert!(
-            frame(ui) == plain,
-            "{name}: missing samples did not paint Plain"
+            points(thumb_core).all(|(px, py)| *waiting.get_pixel(px, py) == PRIMARY),
+            "{name}: loading moved the thumb"
+        );
+        let crop = image::imageops::crop_imm(&waiting, x, y, right - x, bottom - y).to_image();
+        assert!(
+            !loading.contains(&crop),
+            "{name}: loading lost the selected style"
         );
         assert_eq!(
-            ui.get_seekbar_style(),
-            style,
-            "{name}: fallback reset selection"
+            waiting == with_samples,
+            style == Plain,
+            "{name}: waveform arrival"
         );
+        crop.save(frames.join(format!("loading-{name}.png")))
+            .unwrap();
+        loading.push(crop);
         ui.set_dock_waveform(waveform.clone());
     }
 
+    // The dock can paint before the first playback snapshot restores the track.
+    ui.set_now_track_id("".into());
+    let mut empty = Vec::new();
+    for (style, name) in styles {
+        ui.set_seekbar_style(style);
+        let initial = frame(ui);
+        assert!(
+            ink(&initial, dock, PRIMARY).is_empty(),
+            "{name}: progress before the track"
+        );
+        let crop = image::imageops::crop_imm(&initial, x, y, right - x, bottom - y).to_image();
+        assert!(
+            !empty.contains(&crop),
+            "{name}: initial dock lost the selected style"
+        );
+        crop.save(frames.join(format!("initial-{name}.png")))
+            .unwrap();
+        empty.push(crop);
+    }
+    ui.set_now_track_id("fixture-track".into());
     for page in ["history", "search", "appearance", "now"] {
         ui.set_page_kind(page.into());
         for ((style, name), expected) in styles.into_iter().zip(&rendered) {
@@ -208,12 +238,12 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
         ui.set_duration(duration);
         let fallback = frame(ui);
         assert_eq!(ui.get_seekbar_style(), Ribbon);
-        ui.set_seekbar_style(Plain);
+        ui.set_dock_waveform(Default::default());
         assert!(
             frame(ui) == fallback,
             "outdated waveform painted for {track} {binding} {duration}"
         );
-        ui.set_seekbar_style(Ribbon);
+        ui.set_dock_waveform(waveform.clone());
     }
     ui.set_now_track_id("fixture-track".into());
     ui.set_loudness_source_token("fixture-visit".into());

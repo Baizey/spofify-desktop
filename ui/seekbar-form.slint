@@ -15,17 +15,20 @@ export component SeekBarForm inherits Rectangle {
     property <length> rail-width: max(0px, root.width - 2 * root.inset);
     property <length> played-width: root.position-known ? root.rail-width * root.ratio : 0px;
     property <length> center: root.height / 2;
-    property <PlaybackSeekStyle> form: root.waveform.length == 0 ? PlaybackSeekStyle.plain : root.style;
-    property <length> slot: root.rail-width / max(1, root.waveform.length);
+    // Keep the selected form and spacing while loading. An even rail has
+    // no peaks from a previous track or an unverified recording.
+    property <int> slots: root.waveform.length == 0 ? 128 : root.waveform.length;
+    property <length> slot: root.rail-width / root.slots;
     property <length> baseline: root.center + 5.5px;
-    property <bool> filled-ribbon: root.form == PlaybackSeekStyle.ribbon;
-    property <bool> threaded: root.form == PlaybackSeekStyle.threaded-ribbon;
+    property <bool> filled-ribbon: root.style == PlaybackSeekStyle.ribbon;
+    property <bool> threaded: root.style == PlaybackSeekStyle.threaded-ribbon;
     property <string> curve: root.filled-ribbon
-        ? root.trace(-1) + " L " + root.point(root.waveform.length + 1, 1) + root.contour(1, -1) + " Z"
+        ? root.trace(-1) + " L " + root.point(root.slots + 1, 1) + root.contour(1, -1) + " Z"
         : root.threaded ? root.trace(-1) + root.trace(-0.5) + root.trace(0) + root.trace(0.5) + root.trace(1) : "";
 
     pure function peak(index: int) -> float {
-        return clamp(root.waveform[clamp(index, 0, root.waveform.length - 1)], 0, 1);
+        if root.waveform.length == 0 { return 0.5; }
+        return clamp(root.waveform[clamp(index, 0, root.slots - 1)], 0, 1);
     }
 
     // Tie the curve knots to the bar centers, repeating the end samples at
@@ -48,7 +51,7 @@ export component SeekBarForm inherits Rectangle {
     // path without antialiased tile seams. Desktop supplies at most 128 peaks.
     pure function segment(from: int, strand: float, direction: int) -> string {
         let to = from + direction;
-        if min(from, to) < 0 || max(from, to) > root.waveform.length + 1 { return ""; }
+        if min(from, to) < 0 || max(from, to) > root.slots + 1 { return ""; }
         let middle-x = (root.knot-x(from) + root.knot-x(to)) / 2;
         return " C " + middle-x + " " + root.knot-y(from, strand) + " "
             + middle-x + " " + root.knot-y(to, strand) + " " + root.point(to, strand);
@@ -66,7 +69,7 @@ export component SeekBarForm inherits Rectangle {
             + root.segments-16(from + 32 * direction, strand, direction) + root.segments-16(from + 48 * direction, strand, direction);
     }
     pure function contour(strand: float, direction: int) -> string {
-        let from = direction > 0 ? 0 : root.waveform.length + 1;
+        let from = direction > 0 ? 0 : root.slots + 1;
         return root.segments-64(from, strand, direction) + root.segments-64(from + 64 * direction, strand, direction)
             + root.segment(from + 128 * direction, strand, direction);
     }
@@ -76,7 +79,7 @@ export component SeekBarForm inherits Rectangle {
     background: Theme.rail;
     accessible-role: none;
 
-    if root.form == PlaybackSeekStyle.plain: Rectangle {
+    if root.style == PlaybackSeekStyle.plain: Rectangle {
         x: root.inset; y: root.center - self.height / 2; width: root.rail-width; height: 3px;
         background: Theme.line; border-radius: 2px;
         Rectangle {
@@ -87,7 +90,7 @@ export component SeekBarForm inherits Rectangle {
 
     // Both halves paint the same geometry behind adjacent clips. The waveform
     // meets the thumb precisely, even if it is between two sample centers.
-    for played in (root.form == PlaybackSeekStyle.plain ? [] : [false, true]): Rectangle {
+    for played in (root.style == PlaybackSeekStyle.plain ? [] : [false, true]): Rectangle {
         property <color> ink: played ? root.accent : Theme.subtle;
         property <float> ink-alpha: played ? 1 : 0.54;
         x: root.inset + (played ? 0px : root.played-width);
@@ -106,30 +109,30 @@ export component SeekBarForm inherits Rectangle {
                 stroke: root.threaded ? ink.with-alpha(ink-alpha) : transparent;
                 stroke-width: 1.15px;
             }
-            for sample[i] in (root.form == PlaybackSeekStyle.capsule-bars ? root.waveform : []): Rectangle {
+            for i in (root.style == PlaybackSeekStyle.capsule-bars ? root.slots : 0): Rectangle {
                 x: (i + 0.5) * root.slot - self.width / 2;
                 width: min(3.5px, root.slot * 0.70);
-                height: 3px + clamp(sample, 0, 1) * 13px;
+                height: 3px + root.peak(i) * 13px;
                 y: root.center - self.height / 2;
                 border-radius: self.width / 2;
                 background: ink.with-alpha(ink-alpha);
             }
             // Peak intensity changes opacity, not hue or thickness. Blend the
             // start/end values across each slot so the band has no tile edges.
-            for sample[i] in (root.form == PlaybackSeekStyle.intensity ? root.waveform : []): Rectangle {
-                property <float> level: clamp(sample, 0, 1);
+            for i in (root.style == PlaybackSeekStyle.intensity ? root.slots : 0): Rectangle {
+                property <float> level: root.peak(i);
                 property <float> start-alpha: ink-alpha * (0.25 + 0.75 * (root.peak(i - 1) + self.level) / 2);
                 property <float> end-alpha: ink-alpha * (0.25 + 0.75 * (self.level + root.peak(i + 1)) / 2);
                 x: i * root.slot; width: root.slot;
                 height: 6px; y: root.center - self.height / 2;
                 background: @linear-gradient(90deg, ink.with-alpha(self.start-alpha), ink.with-alpha(self.end-alpha));
             }
-            if root.form == PlaybackSeekStyle.sparse-peaks: Rectangle {
+            if root.style == PlaybackSeekStyle.sparse-peaks: Rectangle {
                 x: 0px; y: root.baseline; width: root.rail-width; height: 1px;
                 background: ink.with-alpha(0.62 * ink-alpha);
             }
-            for sample[i] in (root.form == PlaybackSeekStyle.sparse-peaks ? root.waveform : []): Rectangle {
-                property <float> crest: clamp((sample - 0.18) / 0.82, 0, 1);
+            for i in (root.style == PlaybackSeekStyle.sparse-peaks ? root.slots : 0): Rectangle {
+                property <float> crest: clamp((root.peak(i) - 0.18) / 0.82, 0, 1);
                 x: (i + 0.5) * root.slot - self.width / 2;
                 width: min(2.5px, root.slot * 0.58);
                 height: 15px * self.crest * self.crest;
