@@ -2006,6 +2006,12 @@ impl Engine {
             && pos.is_some()
             && self.room_token().is_some();
         p.control = p.transport;
+        p.hold_position = !self.online.detached
+            && self.online.claim_pending.is_none()
+            && self
+                .online
+                .projection
+                .hold_position(!self.online.owns_output(&self.device_id));
         p.elapsed = cursor.position_ms as f64 / 1000.0;
         if let Some(track) = pos.and_then(|i| state.queue.get(i)) {
             p.track = track.id.clone();

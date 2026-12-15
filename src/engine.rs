@@ -2145,6 +2145,7 @@ struct PlayerView {
     loudness_source_token: String,
     saved_playback: Option<crate::presentation::SavedPlayback>,
     awaiting_input: bool,
+    hold_position: bool,
     lyric_seek_before_ms: i32,
     playing: bool,
     wants_pause: bool,
@@ -2188,6 +2189,7 @@ impl PlayerView {
                 && !self.media_track_token.is_empty()
                 && ui.get_media_track_token() == self.media_track_token.as_str()
                 && ui.get_loudness_source_token() == self.loudness_source_token.as_str();
+            let hold_clock = same_visit && self.hold_position && ui.get_duration() > 0.0;
             let previous = saved_playback.borrow().saved.as_ref().map(|s| s.run);
             saved_playback.send_if_modified(|slot| {
                 slot.update(self.saved_playback, same_visit, self.awaiting_input)
@@ -2243,8 +2245,10 @@ impl PlayerView {
             ui.set_remote_controls(self.transport);
             ui.set_can_seek(self.transport && self.duration > 0.0);
             ui.set_lyric_seek_before_ms(self.lyric_seek_before_ms);
-            ui.set_elapsed(self.elapsed as f32);
-            ui.set_duration(measured.map_or(self.duration as f32, |d| d.as_secs_f32()));
+            if !hold_clock || previous != source {
+                ui.set_elapsed(self.elapsed as f32);
+                ui.set_duration(measured.map_or(self.duration as f32, |d| d.as_secs_f32()));
+            }
             ui.set_player_status(self.status.into());
             ui.set_queue_status(if self.queue.is_empty() {
                 "Nothing in the queue".into()
