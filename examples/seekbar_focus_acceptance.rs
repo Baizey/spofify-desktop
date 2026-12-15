@@ -11,7 +11,7 @@
 //! `--narrow` after the frames directory. This runs the paint checks only.
 use image::{Rgba, RgbaImage};
 use slint::platform::{Key, PointerEventButton::Left, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, ModelRc, Timer, VecModel};
+use slint::{ComponentHandle, LogicalPosition, Model, ModelRc, Timer, VecModel};
 use std::{path::Path, time::Duration};
 
 slint::include_modules!();
@@ -151,6 +151,8 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
     let thumb_core = [thumb_x - 2, SEEK_Y - 2, thumb_x + 3, SEEK_Y + 3];
     let [x, y, right, bottom] = dock;
     let mut rendered = Vec::new();
+    let mut thumb_only = None;
+    let mut downloads = Vec::new();
     for (style, name) in styles {
         ui.set_seekbar_style(style);
         let with_samples = frame(ui);
@@ -171,18 +173,91 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
         rendered.push(crop);
 
         ui.set_dock_waveform(Default::default());
+        let waiting = frame(ui);
         assert!(
-            frame(ui) == plain,
-            "{name}: missing samples did not paint Plain"
+            points(thumb_core).all(|(px, py)| *waiting.get_pixel(px, py) == PRIMARY),
+            "{name}: loading moved the thumb"
+        );
+        let crop = image::imageops::crop_imm(&waiting, x, y, right - x, bottom - y).to_image();
+        if style != Plain {
+            assert!(
+                ink(&waiting, dock, PRIMARY)
+                    .iter()
+                    .all(|&(px, _)| px.abs_diff(thumb_x) <= 7),
+                "{name}: progress rail appeared before the samples"
+            );
+            assert!(
+                thumb_only.get_or_insert_with(|| crop.clone()) == &crop,
+                "{name}: displayed a substitute waveform"
+            );
+        }
+        assert_eq!(
+            waiting == with_samples,
+            style == Plain,
+            "{name}: waveform arrival"
+        );
+        crop.save(frames.join(format!("local-{name}.png"))).unwrap();
+        ui.set_download_rail(ModelRc::new(VecModel::from(vec![0.5; 128])));
+        let downloading = frame(ui);
+        let online =
+            image::imageops::crop_imm(&downloading, x, y, right - x, bottom - y).to_image();
+        assert!(
+            !downloads.contains(&online),
+            "{name}: download lost the chosen style"
         );
         assert_eq!(
-            ui.get_seekbar_style(),
-            style,
-            "{name}: fallback reset selection"
+            online == crop,
+            style == Plain,
+            "{name}: local and network reads"
         );
+        assert_eq!(
+            ui.get_waveform().row_count(),
+            0,
+            "download rail counted as samples"
+        );
+        online
+            .save(frames.join(format!("loading-{name}.png")))
+            .unwrap();
+        downloads.push(online);
+        ui.set_dock_waveform(waveform.clone());
+        assert!(
+            frame(ui) == with_samples,
+            "{name}: a download replaced the measured contour"
+        );
+        // Offline mode also mutes the disabled thumb. Compare like-for-like
+        // with and without a still-pending download in that same mode.
+        ui.set_dock_waveform(Default::default());
+        ui.set_manual_offline(true);
+        let offline = frame(ui);
+        ui.set_download_rail(Default::default());
+        assert!(
+            frame(ui) == offline,
+            "{name}: download rail remained offline"
+        );
+        ui.set_manual_offline(false);
         ui.set_dock_waveform(waveform.clone());
     }
 
+    // The dock can paint before the first playback snapshot restores the track.
+    ui.set_now_track_id("".into());
+    for (style, name) in styles {
+        ui.set_seekbar_style(style);
+        let initial = frame(ui);
+        assert!(
+            ink(&initial, dock, PRIMARY).is_empty(),
+            "{name}: progress before the track"
+        );
+        let crop = image::imageops::crop_imm(&initial, x, y, right - x, bottom - y).to_image();
+        if style != Plain {
+            assert!(
+                crop.pixels().all(|px| px == crop.get_pixel(0, 0)),
+                "{name}: a waveform appeared before the first track"
+            );
+        }
+        crop.save(frames.join(format!("initial-{name}.png")))
+            .unwrap();
+    }
+    ui.set_now_track_id("fixture-track".into());
     for page in ["history", "search", "appearance", "now"] {
         ui.set_page_kind(page.into());
         for ((style, name), expected) in styles.into_iter().zip(&rendered) {
@@ -208,12 +283,12 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
         ui.set_duration(duration);
         let fallback = frame(ui);
         assert_eq!(ui.get_seekbar_style(), Ribbon);
-        ui.set_seekbar_style(Plain);
+        ui.set_dock_waveform(Default::default());
         assert!(
             frame(ui) == fallback,
             "outdated waveform painted for {track} {binding} {duration}"
         );
-        ui.set_seekbar_style(Ribbon);
+        ui.set_dock_waveform(waveform.clone());
     }
     ui.set_now_track_id("fixture-track".into());
     ui.set_loudness_source_token("fixture-visit".into());

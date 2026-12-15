@@ -2249,6 +2249,12 @@ impl PlayerView {
                 ui.set_elapsed(self.elapsed as f32);
                 ui.set_duration(measured.map_or(self.duration as f32, |d| d.as_secs_f32()));
             }
+            if changed_track
+                || previous != source
+                || !same_visit && !ui.get_now_track_id().is_empty()
+            {
+                ui.invoke_refresh_playback_media();
+            }
             ui.set_player_status(self.status.into());
             ui.set_queue_status(if self.queue.is_empty() {
                 "Nothing in the queue".into()

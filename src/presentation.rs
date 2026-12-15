@@ -228,10 +228,12 @@ async fn read_with_backoff<T>(
         .unwrap_or(Err(TIMEOUT))
 }
 
+const DISPLAY_BINS: usize = 128;
+
 // The dock is much narrower than the service's envelope. Keep evenly timed
 // peak buckets rather than overlapping thousands of individual bar items.
 fn timeline_peaks(bins: &[u8]) -> Vec<f32> {
-    let count = bins.len().min(128);
+    let count = bins.len().min(DISPLAY_BINS);
     (0..count)
         .map(|i| {
             let start = i * bins.len() / count;
@@ -360,6 +362,7 @@ pub(crate) fn clear(ui: &AppWindow) {
     ui.set_lyrics_attribution(Default::default());
     ui.set_lyrics_status(Default::default());
     ui.set_dock_waveform(Default::default());
+    ui.set_download_rail(Default::default());
     ui.set_media_status(Default::default());
 }
 
@@ -431,7 +434,7 @@ pub(crate) fn install(
     }));
     {
         let (access, shown, playback) = (access.clone(), shown.clone(), playback.clone());
-        observer.start(TimerMode::Repeated, Duration::from_millis(50), move || {
+        ui.on_refresh_playback_media(move || {
             let Some(ui) = weak.upgrade() else { return };
             let mut next = demand(&ui, 0, &playback);
             next.display_revision =
@@ -441,7 +444,16 @@ pub(crate) fn install(
             if update_demand(&lyrics_tx, lyrics) && reading {
                 ui.set_lyrics_status(Default::default());
             }
-            update_demand(&tx, next);
+            if update_demand(&tx, next) {
+                ui.set_download_rail(Default::default());
+            }
+        });
+        // Page and account changes can happen without a playback update.
+        let weak = ui.as_weak();
+        observer.start(TimerMode::Repeated, Duration::from_millis(50), move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.invoke_refresh_playback_media();
+            }
         });
     }
     let weak = ui.as_weak();
@@ -685,6 +697,7 @@ async fn load_saved(
         && cached.is_none()
         && let Some(duration) = duration
     {
+        media.downloading();
         let result = read_with_backoff(
             async || {
                 if !watch.current() || !account.matches(&media.delivery.access) {
@@ -705,9 +718,7 @@ async fn load_saved(
             display_revision: media.request.display_revision,
             waveform: result.clone(),
         });
-        if let Some(envelope) = result.and_then(|wave| wave.envelope) {
-            media.waveform(Some(envelope), Some(watch.clone()));
-        }
+        media.waveform(result.and_then(|wave| wave.envelope), Some(watch.clone()));
     }
 }
 
@@ -783,11 +794,13 @@ async fn load_media(media: &MediaDelivery) -> &'static str {
             })
         },
         async {
+            media.downloading();
             read_with_backoff(
                 async || media::waveform(&account.api, &account.session, id).await,
                 retry_artwork_or_waveform,
             )
             .await
+            .inspect_err(|_| media.apply(|ui| ui.set_download_rail(Default::default())))
             .map(|waveform| {
                 let available = waveform.envelope.is_some();
                 let settled = !matches!(
@@ -1182,10 +1195,18 @@ impl MediaDelivery {
         self.apply(move |ui| ui.set_cover_art(artwork_image(art)));
     }
 
+    fn downloading(&self) {
+        // Paint only. A matching measured waveform always takes precedence.
+        self.apply(|ui| {
+            ui.set_download_rail(ModelRc::new(VecModel::from(vec![0.5; DISPLAY_BINS])))
+        });
+    }
+
     fn waveform(&self, envelope: Option<media::Envelope>, watch: Option<Arc<SavedWatch>>) {
         let track = self.request.track.clone();
         let binding = self.request.loudness_binding.clone();
         self.apply(move |ui| {
+            ui.set_download_rail(Default::default());
             let samples = waveform_model(&track, &binding, envelope.as_ref());
             // The dock checks identity and duration at paint time. Reports can
             // arrive after analysis, or become incompatible after it loads.
