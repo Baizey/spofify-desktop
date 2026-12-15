@@ -48,6 +48,8 @@ export component SeekBar inherits Rectangle {
     changed enabled => { if !root.enabled { root.scrubbing = false; root.sync-position(); } }
     control := Slider {
         x: 0px; y: 0px; width: parent.width; height: parent.height;
+        // Keep native input and accessibility. Only SeekBarForm paints the slider.
+        opacity: 0;
         minimum: 0; maximum: max(1, root.duration);
         enabled: root.enabled;
         accessible-label: "Playback position";

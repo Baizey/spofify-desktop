@@ -11,7 +11,7 @@
 //! `--narrow` after the frames directory. This runs the paint checks only.
 use image::{Rgba, RgbaImage};
 use slint::platform::{Key, PointerEventButton::Left, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, ModelRc, Timer, VecModel};
+use slint::{ComponentHandle, LogicalPosition, Model, ModelRc, Timer, VecModel};
 use std::{path::Path, time::Duration};
 
 slint::include_modules!();
@@ -152,6 +152,7 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
     let [x, y, right, bottom] = dock;
     let mut rendered = Vec::new();
     let mut thumb_only = None;
+    let mut downloads = Vec::new();
     for (style, name) in styles {
         ui.set_seekbar_style(style);
         let with_samples = frame(ui);
@@ -195,8 +196,45 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
             style == Plain,
             "{name}: waveform arrival"
         );
-        crop.save(frames.join(format!("loading-{name}.png")))
+        crop.save(frames.join(format!("local-{name}.png"))).unwrap();
+        ui.set_download_rail(ModelRc::new(VecModel::from(vec![0.5; 128])));
+        let downloading = frame(ui);
+        let online =
+            image::imageops::crop_imm(&downloading, x, y, right - x, bottom - y).to_image();
+        assert!(
+            !downloads.contains(&online),
+            "{name}: download lost the chosen style"
+        );
+        assert_eq!(
+            online == crop,
+            style == Plain,
+            "{name}: local and network reads"
+        );
+        assert_eq!(
+            ui.get_waveform().row_count(),
+            0,
+            "download rail counted as samples"
+        );
+        online
+            .save(frames.join(format!("loading-{name}.png")))
             .unwrap();
+        downloads.push(online);
+        ui.set_dock_waveform(waveform.clone());
+        assert!(
+            frame(ui) == with_samples,
+            "{name}: a download replaced the measured contour"
+        );
+        // Offline mode also mutes the disabled thumb. Compare like-for-like
+        // with and without a still-pending download in that same mode.
+        ui.set_dock_waveform(Default::default());
+        ui.set_manual_offline(true);
+        let offline = frame(ui);
+        ui.set_download_rail(Default::default());
+        assert!(
+            frame(ui) == offline,
+            "{name}: download rail remained offline"
+        );
+        ui.set_manual_offline(false);
         ui.set_dock_waveform(waveform.clone());
     }
 

@@ -284,6 +284,7 @@ export component AppWindow inherits Window {
     pure callback step-lyric-seek([TimedLyricLine], int, int, bool) -> int;
     pure callback resolve-lyric-position([TimedLyricLine], float, float) -> LyricPosition;
     callback refresh-playback-media();
+    in property <[float]> download-rail;
     in property <DockWaveform> dock-waveform;
     out property <[float]> waveform: root.dock-waveform.track-id == root.now-track-id
         && root.dock-waveform.binding == root.loudness-source-token
@@ -1762,7 +1763,9 @@ export component AppWindow inherits Window {
             title-focus-serial: shell.dock-title-focus-serial;
             status: root.playback-status;
             artwork: root.cover-art; elapsed: root.elapsed; duration: root.duration;
-            waveform: root.waveform; seekbar-style: root.seekbar-style;
+            waveform: root.waveform.length > 0 || root.local-mode || root.local-playback
+                ? root.waveform : root.download-rail;
+            seekbar-style: root.seekbar-style;
             can-seek: root.can-seek && (!root.local-mode || root.local-playback);
             playing: root.wants-pause; can-toggle: root.can-control && (!root.local-mode || root.local-playback);
             can-skip: root.local-playback ? root.can-control : root.remote-controls;
