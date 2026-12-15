@@ -151,7 +151,7 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
     let thumb_core = [thumb_x - 2, SEEK_Y - 2, thumb_x + 3, SEEK_Y + 3];
     let [x, y, right, bottom] = dock;
     let mut rendered = Vec::new();
-    let mut loading = Vec::new();
+    let mut thumb_only = None;
     for (style, name) in styles {
         ui.set_seekbar_style(style);
         let with_samples = frame(ui);
@@ -178,10 +178,18 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
             "{name}: loading moved the thumb"
         );
         let crop = image::imageops::crop_imm(&waiting, x, y, right - x, bottom - y).to_image();
-        assert!(
-            !loading.contains(&crop),
-            "{name}: loading lost the selected style"
-        );
+        if style != Plain {
+            assert!(
+                ink(&waiting, dock, PRIMARY)
+                    .iter()
+                    .all(|&(px, _)| px.abs_diff(thumb_x) <= 7),
+                "{name}: progress rail appeared before the samples"
+            );
+            assert!(
+                thumb_only.get_or_insert_with(|| crop.clone()) == &crop,
+                "{name}: displayed a substitute waveform"
+            );
+        }
         assert_eq!(
             waiting == with_samples,
             style == Plain,
@@ -189,13 +197,11 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
         );
         crop.save(frames.join(format!("loading-{name}.png")))
             .unwrap();
-        loading.push(crop);
         ui.set_dock_waveform(waveform.clone());
     }
 
     // The dock can paint before the first playback snapshot restores the track.
     ui.set_now_track_id("".into());
-    let mut empty = Vec::new();
     for (style, name) in styles {
         ui.set_seekbar_style(style);
         let initial = frame(ui);
@@ -204,13 +210,14 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
             "{name}: progress before the track"
         );
         let crop = image::imageops::crop_imm(&initial, x, y, right - x, bottom - y).to_image();
-        assert!(
-            !empty.contains(&crop),
-            "{name}: initial dock lost the selected style"
-        );
+        if style != Plain {
+            assert!(
+                crop.pixels().all(|px| px == crop.get_pixel(0, 0)),
+                "{name}: a waveform appeared before the first track"
+            );
+        }
         crop.save(frames.join(format!("initial-{name}.png")))
             .unwrap();
-        empty.push(crop);
     }
     ui.set_now_track_id("fixture-track".into());
     for page in ["history", "search", "appearance", "now"] {

@@ -283,6 +283,7 @@ export component AppWindow inherits Window {
     callback seek-lyric(int, string, string);
     pure callback step-lyric-seek([TimedLyricLine], int, int, bool) -> int;
     pure callback resolve-lyric-position([TimedLyricLine], float, float) -> LyricPosition;
+    callback refresh-playback-media();
     in property <DockWaveform> dock-waveform;
     out property <[float]> waveform: root.dock-waveform.track-id == root.now-track-id
         && root.dock-waveform.binding == root.loudness-source-token

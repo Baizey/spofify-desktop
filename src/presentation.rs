@@ -431,7 +431,7 @@ pub(crate) fn install(
     }));
     {
         let (access, shown, playback) = (access.clone(), shown.clone(), playback.clone());
-        observer.start(TimerMode::Repeated, Duration::from_millis(50), move || {
+        ui.on_refresh_playback_media(move || {
             let Some(ui) = weak.upgrade() else { return };
             let mut next = demand(&ui, 0, &playback);
             next.display_revision =
@@ -442,6 +442,13 @@ pub(crate) fn install(
                 ui.set_lyrics_status(Default::default());
             }
             update_demand(&tx, next);
+        });
+        // Page and account changes can happen without a playback update.
+        let weak = ui.as_weak();
+        observer.start(TimerMode::Repeated, Duration::from_millis(50), move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.invoke_refresh_playback_media();
+            }
         });
     }
     let weak = ui.as_weak();
