@@ -30,6 +30,9 @@ use tokio::{
 
 #[path = "lyric_seek.rs"]
 mod lyric_seek;
+#[path = "seekbar.rs"]
+pub(crate) mod seekbar;
+use seekbar::DISPLAY_BINS;
 
 pub(crate) type AccessRx = watch::Receiver<Option<Access>>;
 type PlaybackRx = watch::Receiver<PlaybackSlot>;
@@ -226,21 +229,6 @@ async fn read_with_backoff<T>(
     tokio::time::timeout(Duration::from_secs(5), read())
         .await
         .unwrap_or(Err(TIMEOUT))
-}
-
-const DISPLAY_BINS: usize = 128;
-
-// The dock is much narrower than the service's envelope. Keep evenly timed
-// peak buckets rather than overlapping thousands of individual bar items.
-fn timeline_peaks(bins: &[u8]) -> Vec<f32> {
-    let count = bins.len().min(DISPLAY_BINS);
-    (0..count)
-        .map(|i| {
-            let start = i * bins.len() / count;
-            let end = (i + 1) * bins.len() / count;
-            f32::from(bins[start..end].iter().copied().max().unwrap_or(0)) / 255.0
-        })
-        .collect()
 }
 
 fn retry_artwork_or_waveform(error: ApiError) -> bool {
@@ -1268,7 +1256,7 @@ fn waveform_model(track: &str, binding: &str, envelope: Option<&media::Envelope>
         binding: binding.into(),
         min_seconds: duration - tolerance,
         max_seconds: duration + tolerance,
-        samples: ModelRc::new(VecModel::from(timeline_peaks(&envelope.bins))),
+        samples: ModelRc::new(VecModel::from(seekbar::timeline_levels(&envelope.bins))),
     }
 }
 
@@ -1515,7 +1503,7 @@ mod tests {
     }
 
     #[test]
-    fn downloaded_peaks_survive_a_clock_label_change_but_require_decoder_agreement() {
+    fn downloaded_levels_survive_a_clock_label_change_but_require_decoder_agreement() {
         let mut content = media::saved::tests::content("track");
         let wave = &mut content["waveform"];
         wave["frames"] = serde_json::json!(253_000);
@@ -1523,32 +1511,16 @@ mod tests {
         wave["durationSeconds"] = serde_json::json!(253.0);
         wave["bins"] = serde_json::json!(vec![100; 2048]);
         let body = serde_json::to_vec(&content).unwrap();
-        let peaks = media::saved::decode_extras(&body, "track")
+        let waveform = media::saved::decode_extras(&body, "track")
             .waveform
             .unwrap();
-        let check = |ms| saved_envelope(peaks.clone(), Some(Duration::from_millis(ms)));
+        let check = |ms| saved_envelope(waveform.clone(), Some(Duration::from_millis(ms)));
         // The catalog reads 4:13, while the decoder clock floors to 4:12.
         assert!(check(252_959).is_some());
         assert!(check(252_750).is_some());
         assert!(check(252_749).is_none());
         assert!(check(0).is_none());
-        assert!(saved_envelope(peaks, None).is_none());
-    }
-
-    #[test]
-    fn dock_waveform_keeps_peaks_at_both_edges_and_bounds_bar_count() {
-        assert!(timeline_peaks(&[]).is_empty());
-        assert_eq!(timeline_peaks(&[255, 0]), [1.0, 0.0]);
-        let mut bins = vec![0; 2047];
-        bins[0] = 255;
-        bins[1015] = 128;
-        bins[2046] = 64;
-        let peaks = timeline_peaks(&bins);
-        assert_eq!(peaks.len(), 128);
-        assert_eq!(peaks[0], 1.0);
-        assert_eq!(peaks[63], 128.0 / 255.0);
-        assert_eq!(peaks[127], 64.0 / 255.0);
-        assert_eq!(peaks.iter().filter(|&&peak| peak != 0.0).count(), 3);
+        assert!(saved_envelope(waveform, None).is_none());
     }
 
     #[test]

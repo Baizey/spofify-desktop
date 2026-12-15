@@ -274,7 +274,9 @@ async fn real_go_offline_track_content() {
         );
         assert_eq!(bundle["content"]["lyrics"]["state"], state);
         assert_eq!(bundle["content"]["lyrics"]["offlineTransferAllowed"], true);
-        assert!(bundle["content"]["waveform"]["integratedLoudnessLufs"].is_number());
+        let waveform = &bundle["content"]["waveform"];
+        assert_eq!(waveform["algorithmVersion"], "energy-u8-v1");
+        assert!(waveform["integratedLoudnessLufs"].is_number());
         assert!(bundle["content"]["artwork"]["base64"].is_string());
     }
 

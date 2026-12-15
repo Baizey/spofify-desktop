@@ -14,6 +14,9 @@ use slint::platform::{Key, PointerEventButton::Left, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model, ModelRc, Timer, VecModel};
 use std::{path::Path, time::Duration};
 
+#[path = "../src/seekbar.rs"]
+mod seekbar;
+
 slint::include_modules!();
 
 type Crop = [u32; 4]; // left, top, right, bottom (exclusive)
@@ -415,19 +418,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_elapsed(96.0);
     ui.set_local_volume(0.65);
     ui.set_loudness_source_token("fixture-visit".into());
+    // A full-scale transient in every slice would flatten a max-only reduction.
+    let mut bins = [0; 2048];
+    for (i, slice) in bins.chunks_mut(16).enumerate() {
+        let swell = (0.5 + 0.5 * (i as f32 * 0.18).sin()).powi(3);
+        slice.fill((swell * (0.76 + 0.04 * (i % 7) as f32) * 255.0).round() as u8);
+        slice[0] = 255;
+    }
     ui.set_dock_waveform(DockWaveform {
         track_id: ui.get_now_track_id(),
         binding: ui.get_loudness_source_token(),
         min_seconds: 239.75,
         max_seconds: 240.25,
-        samples: ModelRc::new(VecModel::from(
-            (0..128)
-                .map(|i| {
-                    let swell = (0.5 + 0.5 * (i as f32 * 0.18).sin()).powi(3);
-                    swell * (0.76 + 0.04 * (i % 7) as f32)
-                })
-                .collect::<Vec<_>>(),
-        )),
+        samples: ModelRc::new(VecModel::from(seekbar::timeline_levels(&bins))),
     });
     let weak = ui.as_weak();
     ui.on_seek(move |position| weak.unwrap().set_elapsed(position));

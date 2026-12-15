@@ -125,9 +125,10 @@ class Wire:
                                 wire.waveform_reads.append(path)
                                 return self.reply(dict(version=1, trackId=TRACK["id"], state="ready",
                                                        sourceGeneration="source", productVersion="product",
-                                                       algorithmVersion="peak-u8-two-pass-v1-half-up",
+                                                       algorithmVersion="energy-u8-v1",
                                                        frames=48000, sampleRate=48000, channels=1,
-                                                       durationSeconds=1, bins=[64, 190, 160, 45] * 512))
+                                                       durationSeconds=1,
+                                                       bins=[64] * 512 + [190] * 512 + [160] * 512 + [45] * 512))
                             return
                         if path.endswith("/lyrics"):
                             wire.lyric_reads.append(path)

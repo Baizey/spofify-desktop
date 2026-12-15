@@ -35,7 +35,7 @@ const INVALID: ApiError = ApiError {
     expired: false,
     status: 0,
 };
-const ALGORITHM: &str = "peak-u8-two-pass-v1-half-up";
+const ALGORITHM: &str = "energy-u8-v1";
 const MAX_PIXELS: u32 = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -407,6 +407,7 @@ pub struct Envelope {
     pub sample_rate: u32,
     pub channels: u8,
     pub duration: Duration,
+    /// Display-ready, track-relative energy levels; 0 represents silence.
     pub bins: Vec<u8>,
 }
 
@@ -711,18 +712,45 @@ mod tests {
     }
 
     #[test]
+    fn waveform_requires_energy_version_in_every_state() {
+        let parse = |data: &Value| parse_waveform(&serde_json::to_vec(data).unwrap(), "track");
+        for state in [
+            "ready",
+            "unavailable",
+            "queued",
+            "running",
+            "stale",
+            "unsupported",
+            "missing",
+            "error",
+            "timeout",
+            "cancelled",
+        ] {
+            let mut data = if state == "ready" {
+                saved::tests::content("track")["waveform"].take()
+            } else {
+                json!({"version":1,"trackId":"track","state":state,"sourceGeneration":"source",
+                    "algorithmVersion":"energy-u8-v1"})
+            };
+            assert!(parse(&data).is_ok(), "rejected {state}");
+            data["algorithmVersion"] = json!("peak-u8-two-pass-v1-half-up");
+            assert!(parse(&data).is_err(), "accepted legacy {state}");
+        }
+    }
+
+    #[test]
     fn waveform_loudness_is_optional_finite_and_ready_only() {
         let prefix = format!(
             r#"{{"version":1,"trackId":"track","state":"ready","sourceGeneration":"source","algorithmVersion":"{ALGORITHM}","productVersion":"product","frames":3,"sampleRate":48000,"channels":2,"durationSeconds":0.0000625,"bins":[10,20,30]"#
         );
         let parse =
             |fields: &str| parse_waveform(format!("{prefix}{fields}}}").as_bytes(), "track");
-        let legacy = parse("").unwrap();
-        assert_eq!(legacy.integrated_loudness_lufs, None);
+        let unmeasured = parse("").unwrap();
+        assert_eq!(unmeasured.integrated_loudness_lufs, None);
         for (raw, expected) in [("-12.4", -12.4), ("0", 0.0), ("-70", -70.0)] {
             let measured = parse(&format!(r#", "integratedLoudnessLufs":{raw}"#)).unwrap();
             assert_eq!(measured.integrated_loudness_lufs, Some(expected));
-            assert_eq!(measured.envelope, legacy.envelope);
+            assert_eq!(measured.envelope, unmeasured.envelope);
         }
         for invalid in [
             "null",
@@ -744,16 +772,20 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires exact pre/post Go response fixtures"]
+    #[ignore = "requires the current Go waveform GET for the varying tone"]
     fn exact_go_waveform_wire_pair() {
         let dir = std::path::PathBuf::from(std::env::var_os("SPOFIFY_WAVEFORM_WIRE_DIR").unwrap());
-        let read =
-            |file: &str| parse_waveform(&std::fs::read(dir.join(file)).unwrap(), "tone").unwrap();
-        let pre = read("pre.json");
-        let post = read("post.json");
-        assert_eq!(pre.envelope, post.envelope);
-        assert_eq!(pre.integrated_loudness_lufs, None);
-        assert!((post.integrated_loudness_lufs.unwrap() + 21.1).abs() <= 0.2);
+        let body = std::fs::read(dir.join("tone.json")).unwrap();
+        let tone = parse_waveform(&body, "tone").unwrap();
+        assert_eq!(tone.integrated_loudness_lufs, Some(-24.7));
+        let envelope = tone.envelope.unwrap();
+        assert_eq!(envelope.duration, Duration::from_secs(1));
+        assert_eq!(envelope.bins.len(), 2048);
+        let levels = crate::presentation::seekbar::timeline_levels(&envelope.bins);
+        assert_eq!(levels.len(), 128);
+        assert_eq!(levels[0], 6.0 / 255.0);
+        assert_eq!(levels[31], 228.0 / 255.0);
+        assert_eq!(levels[127], 5.0 / 255.0);
     }
 
     #[test]
