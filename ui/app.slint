@@ -25,7 +25,7 @@ export struct SearchAddSelection { id: string, name: string, detail: string, opt
 
 export struct BrowseRow {
     kind: string, title: string, subtitle: string, detail: string, playable: bool, can-open: bool, actions: [string], section: string,
-    track-unavailable: bool, playlist-list-offline: PlaylistListOffline,
+    track-unavailable: bool, download-missing: bool, playlist-list-offline: PlaylistListOffline,
     credits: [ArtistCredit], album-id: string, album-name: string, track-id: string, occurrence-key: string, playlist-pinned: bool,
 }
 export struct QueueRow {
@@ -60,6 +60,7 @@ component MediaSlot inherits Rectangle {
 
 component BrowseLine inherits MediaLine {
     in property <BrowseRow> entry;
+    in property <bool> show-offline-status;
     in property <int> index;
     in property <string> page-kind;
     in property <bool> is-playlist;
@@ -74,7 +75,10 @@ component BrowseLine inherits MediaLine {
     playlist-list-offline: entry.playlist-list-offline;
     align-credit-fallback: self.playlist-list-row;
     availability-status: page-kind == "search" && entry.kind == "track" && entry.track-unavailable;
-    detail: page-kind == "search" ? (self.availability-status ? "Unavailable" : "") : entry.detail;
+    detail: page-kind == "search" ? (self.availability-status ? "Unavailable" : "")
+        : self.show-offline-status && entry.download-missing
+            ? (entry.detail == "" ? "" : entry.detail + " · ") + "Not downloaded"
+            : entry.detail;
     title-opens-album: entry.kind == "track" && (page-kind == "search" || is-playlist);
     type-mark: page-kind == "search" && (entry.kind == "album" || entry.kind == "artist") ? Copy.mark(entry.kind) : "";
     sequence: page-kind == "album" || is-playlist ? index + 1 : 0;
@@ -289,6 +293,7 @@ export component AppWindow inherits Window {
     in property <string> account-label;
     in property <string> build-version;
     in property <bool> manual-offline;
+    in property <bool> initial-connection;
     in property <bool> reconnecting;
     in property <bool> connection-unavailable;
     in property <bool> account-actions-available: true;
@@ -335,7 +340,7 @@ export component AppWindow inherits Window {
     property <length> rail-width: self.width >= 1480px ? 224px : root.compact ? 164px : 194px;
     property <length> queue-width: clamp(self.width * 0.229, 304px, 390px);
     property <length> toolbar-height: root.compact ? 57px : 65px;
-    property <string> playback-status: root.player-status != "" ? root.player-status : root.reconnecting ? "Connecting…" : "";
+    property <string> playback-status: root.player-status != "" ? root.player-status : root.show-reconnecting ? "Connecting…" : "";
     property <length> player-height: DockLayout.height(root.compact);
     property <bool> wide-queue-open: true;
     property <bool> compact-queue-open;
@@ -361,6 +366,8 @@ export component AppWindow inherits Window {
     property <bool> is-now: page-kind == "now";
     property <bool> saved-view: page-kind == "offline" || page-kind == "saved-collection";
     out property <bool> local-mode: manual-offline || reconnecting || connection-unavailable;
+    property <bool> show-reconnecting: reconnecting && !initial-connection && !manual-offline;
+    property <bool> show-offline-status: manual-offline || connection-unavailable || show-reconnecting;
     out property <bool> can-seek-lyrics: signed-in && can-seek && !local-mode
         && !editor-open && !compact-queue-open && is-now && lyric-seek-before-ms > 0;
     property <bool> queue-controls: local-playback ? queue-rows.length > 0 : !local-mode && remote-controls;
@@ -1040,6 +1047,7 @@ export component AppWindow inherits Window {
                                     if self.near-viewport: BrowseLine {
                                         width: parent.width; height: parent.height;
                                         entry: row; index: i; page-kind: "history-top";
+                                        show-offline-status: root.show-offline-status;
                                         artwork: root.row-cover(i, true);
                                         first-artwork-row(index) => { root.artwork-first = index; }
                                         title-opens-album: self.entry.kind == "track";
@@ -1091,8 +1099,8 @@ export component AppWindow inherits Window {
                             if root.is-settings: Settings {
                                 account: root.account-label;
                                 version: root.build-version;
-                                offline: root.local-mode; manual-offline: root.manual-offline;
-                                reconnecting: root.reconnecting && !root.manual-offline;
+                                offline: root.show-offline-status; manual-offline: root.manual-offline;
+                                reconnecting: root.show-reconnecting;
                                 crossfade-enabled: root.crossfade-enabled; crossfade-status: root.crossfade-status;
                                 music-storage: root.music-storage;
                                 open-downloads => { shell.route("offline"); }
@@ -1249,6 +1257,7 @@ export component AppWindow inherits Window {
                                     row := BrowseLine {
                                         x: 0px; y: 0px; width: parent.width; height: parent.height - 2px;
                                         entry: root.browse-rows[i]; index: i;
+                                        show-offline-status: root.show-offline-status;
                                         page-kind: root.page-kind; is-playlist: root.is-playlist;
                                         paint-left: main.inset; paint-right: main.inset;
                                         artwork: root.row-cover(i, false);
@@ -1330,6 +1339,7 @@ export component AppWindow inherits Window {
                                             if self.near-viewport: BrowseLine {
                                                 width: parent.width; height: parent.height;
                                                 entry: shelf-row.entry; index: i;
+                                                show-offline-status: root.show-offline-status;
                                                 page-kind: root.page-kind; is-playlist: false;
                                                 paint-left: main.inset; paint-right: main.inset;
                                                 artwork: root.row-cover(i, false);
@@ -1393,6 +1403,7 @@ export component AppWindow inherits Window {
                                     if slot.near-viewport || slot.near-focus || slot.restoring: BrowseLine {
                                         y: slot.section-height; width: parent.width; height: parent.height - self.y;
                                         entry: slot.browse-entry; index: i; page-kind: root.page-kind;
+                                        show-offline-status: root.show-offline-status;
                                         align-credit-fallback: true;
                                         paint-left: main.inset; paint-right: main.inset;
                                         artwork: root.row-cover(self.index, false);

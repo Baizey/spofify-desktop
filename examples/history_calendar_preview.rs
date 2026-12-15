@@ -288,12 +288,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ui.set_history_top_controls(controls);
                     ui.set_saved_queue_enabled(false);
                     let mut row = ui.get_history_top_rows().row_data(1).unwrap();
-                    row.detail = "12 plays · Not downloaded".into();
+                    row.download_missing = true;
                     row.playable = false;
                     row.actions = ModelRc::default();
                     ui.get_history_top_rows().set_row_data(1, row);
                 }
                 6 => {
+                    ui.set_reconnecting(true);
+                    ui.set_initial_connection(true);
+                    capture("initial-connection");
+                    ui.set_manual_offline(true);
+                    ui.set_initial_connection(false);
+                    ui.set_reconnecting(false);
                     capture("offline-rows");
                     click(&ui, menu_x, 145.0);
                     capture("offline-track-menu");

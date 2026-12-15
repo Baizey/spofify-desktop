@@ -827,6 +827,7 @@ fn browse_row(row: &pages::Row, subtitle: slint::SharedString) -> BrowseRow {
         title: row.title.as_str().into(),
         subtitle,
         detail: row.detail.as_str().into(),
+        download_missing: row.download_missing,
         credits: credit_model(catalog_credits(&row.music, artist_label)),
         album_id: album_id.into(),
         album_name: album_name.into(),
@@ -3645,7 +3646,7 @@ impl Browser {
                     for row in page.rows.iter_mut().filter(|r| ids.contains(&r.id)) {
                         row.local_recording = None;
                         row.playable = false;
-                        row.detail = pages::join_labels(&row.detail, "Not downloaded");
+                        row.download_missing = true;
                     }
                     page.local_collection_playable &= page.rows.iter().any(|r| r.playable);
                 }
@@ -3926,6 +3927,7 @@ fn reset_local_admissions(page: &mut Page) {
     page.local_collection_playable = false;
     for row in &mut page.rows {
         row.playable = false;
+        row.download_missing = false;
         row.local_recording = None;
     }
 }
@@ -3952,9 +3954,7 @@ fn apply_download_availability(
         }
         row.local_recording = record.map(|record| record.recording);
         row.playable = row.local_recording.is_some();
-        if !row.playable {
-            row.detail = pages::join_labels(&row.detail, "Not downloaded");
-        }
+        row.download_missing = record.is_none();
     }
     Ok(page)
 }
@@ -5114,7 +5114,8 @@ mod tests {
                 .is_none()
         );
         assert!(showing.page.rows.iter().all(|row| row.playback.is_none()));
-        assert_eq!(showing.page.rows[2].detail, "1 play · Not downloaded");
+        assert!(showing.page.rows[2].download_missing);
+        assert_eq!(showing.page.rows[2].detail, "1 play");
     }
 
     #[test]
@@ -5220,10 +5221,11 @@ mod tests {
         showing.update(&ranked, mode, Some(&downloads));
         assert!(showing.page.rows[0].playable);
         assert!(!showing.page.rows[1].playable);
-        assert_eq!(showing.page.rows[1].detail, "1 play"); // not confirmed missing yet
+        assert!(!showing.page.rows[1].download_missing);
         downloads.complete(downloads.records.clone());
         showing.update(&ranked, mode, Some(&downloads));
-        assert_eq!(showing.page.rows[1].detail, "1 play · Not downloaded");
+        assert!(showing.page.rows[1].download_missing);
+        assert_eq!(showing.page.rows[1].detail, "1 play");
         local.sync(binding(7, 3, &ranked.scope));
         assert!(local.notice().is_empty());
     }
@@ -5373,7 +5375,9 @@ mod tests {
                     (&original.key, &original.title, &original.detail)
                 );
                 assert!(!unknown.playable && unknown.local_recording.is_none());
-                assert!(missing.detail.contains("Not downloaded"));
+                assert!(!browse_row(unknown, Default::default()).download_missing);
+                assert!(browse_row(missing, Default::default()).download_missing);
+                assert_eq!(missing.detail, original.detail);
             }
         }
     }
@@ -6056,14 +6060,11 @@ impl TopShowing {
                 }
                 if local {
                     row.playback = None;
-                    if tracks
+                    row.download_missing = tracks
                         && rank.item.is_some()
                         && records.is_some()
                         && record.is_none()
-                        && !downloads.is_some_and(|state| state.unconfirmed.contains(&row.id))
-                    {
-                        row.detail = pages::join_labels(&row.detail, "Not downloaded");
-                    }
+                        && !downloads.is_some_and(|state| state.unconfirmed.contains(&row.id));
                 }
                 row
             })
