@@ -34,7 +34,8 @@ mod lyric_seek;
 pub(crate) type AccessRx = watch::Receiver<Option<Access>>;
 type PlaybackRx = watch::Receiver<PlaybackSlot>;
 
-/// Proof from the currently selected decoder run, never from a track lookup.
+/// The decoder run that supplied this verified display source. A pause or
+/// seek can stop the decoder without retiring the source's lifetime watch.
 #[derive(Clone, Debug)]
 pub(crate) struct SavedPlayback {
     pub(crate) run: u64,
@@ -56,9 +57,29 @@ pub(crate) struct PlaybackSlot {
 }
 
 impl PlaybackSlot {
-    pub(crate) fn update(&mut self, next: Option<SavedPlayback>) -> bool {
+    /// Called only on the UI thread, before publishing a frame. Keep the
+    /// original descriptor and watch through transport-only changes. This
+    /// slot cannot supply input or authorization to a decoder.
+    pub(crate) fn update(
+        &mut self,
+        next: Option<SavedPlayback>,
+        same_visit: bool,
+        awaiting_input: bool,
+    ) -> bool {
         if self.saved == next {
             return false;
+        }
+        if same_visit && let Some(previous) = &self.saved {
+            match &next {
+                None if awaiting_input => return false,
+                Some(input)
+                    if previous.content.same_publication(&input.content)
+                        && (input.duration.is_none() || input.duration == previous.duration) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
         }
         self.revision = self.revision.wrapping_add(1);
         self.saved = next;
@@ -301,7 +322,10 @@ fn live_details(ui: &AppWindow) -> bool {
 }
 
 fn saved_visible(ui: &AppWindow, live: bool, playback: &PlaybackSlot) -> bool {
-    (!live || playback.saved.is_some()) && ui.get_page_kind() == "now"
+    // The verified trailer already decodes all three assets together. Keep
+    // that one projection even when Now Playing closes. Live lyric requests
+    // remain strictly on demand.
+    playback.saved.is_some() || (!live && ui.get_page_kind() == "now")
 }
 
 fn demand(ui: &AppWindow, display_revision: u64, playback: &PlaybackRx) -> Demand {
@@ -427,6 +451,7 @@ pub(crate) fn install(
                 weak.clone(),
                 access.clone(),
                 rx,
+                lyrics_rx.clone(),
                 shown.clone(),
                 playback.clone(),
                 epoch.clone()
@@ -978,18 +1003,18 @@ async fn run_media(
     ui: slint::Weak<AppWindow>,
     mut access: AccessRx,
     mut wanted: watch::Receiver<Demand>,
+    mut lyrics: watch::Receiver<LyricDemand>,
     shown: DisplayBinding,
     playback: PlaybackRx,
     epoch: Arc<AtomicU64>,
 ) {
-    // Route changes affect saved lyric display, not live dock reads.
     let mut watched_run = None;
     let mut watch = None;
-    // A resumed decoder can reuse the same verified file. Hold only a weak
-    // reference, and require a fresh lifetime watch on every new run.
+    // A new display source needs its own lifetime watch. Reusing an exact
+    // publication through a pause or seek leaves the original watch armed.
     let mut fallback: Option<DisplayRead> = None;
     let mut watch_setup_failed = false;
-    let mut was_visible = false;
+    let mut retry_setup = false;
     loop {
         access.mark_unchanged();
         let account = Account::current(&access);
@@ -1006,7 +1031,7 @@ async fn run_media(
         }
         // Only a new run or reopening Now Playing can restart an exhausted
         // temporary setup budget.
-        if watched_run != selected || (watch_setup_failed && visible && !was_visible) {
+        if watched_run != selected || retry_setup {
             let opened = if let Some(saved) = &saved {
                 tokio::select! {
                     biased;
@@ -1018,10 +1043,10 @@ async fn run_media(
                 Ok(None)
             };
             watch_setup_failed = opened.is_err();
+            retry_setup = false;
             watch = opened.ok().flatten();
             watched_run = selected;
         }
-        was_visible = visible;
         if watch.as_ref().is_some_and(|w| !w.current()) {
             watch = None;
         }
@@ -1067,10 +1092,15 @@ async fn run_media(
                 media.apply(move |ui| ui.set_media_status(status.into()));
             }
         }
+        let opened = lyrics.borrow_and_update().open_generation;
         tokio::select! {
             change = scope_changed(&mut access, account.as_ref()) => { if !change { break } }
             change = wanted.changed() => { if change.is_err() { break } }
             _ = SavedWatch::retired(active_watch.map(Arc::as_ref)) => (),
+            result = lyrics.wait_for(|q| q.visible && q.open_generation != opened), if watch_setup_failed => {
+                if result.is_err() { break; }
+                retry_setup = true;
+            }
         }
     }
 }
@@ -1346,6 +1376,41 @@ mod tests {
                 .unwrap();
             let held = display.content.read(&api, &session);
             assert!(held.artwork.is_some() && held.waveform.is_some() && held.lyrics.is_some());
+            // Sample every publication, including the empty decoder between a
+            // seek and verified readmission. Even one change would reset the
+            // dock, rebuild the lyric model or restart a pending waveform GET.
+            let mut slot = PlaybackSlot::default();
+            assert!(slot.update(Some(display.clone()), false, false));
+            let initial = slot.clone();
+            let admission = |run, duration| SavedPlayback {
+                run,
+                content: store
+                    .read(&api, &session, id)
+                    .unwrap()
+                    .source
+                    .saved_content()
+                    .unwrap(),
+                duration,
+            };
+            for frame in [
+                None, // projected pause
+                None, // paused, decoder stopped
+                None, // seek while paused
+                None, // resume, verifying file
+                Some(admission(display.run + 1, None)),
+                Some(admission(display.run + 1, display.duration)),
+                None, // playing seek
+                Some(admission(display.run + 2, display.duration)),
+            ] {
+                let waiting = frame.is_none();
+                assert!(!slot.update(frame, true, waiting));
+                assert_eq!(slot, initial);
+            }
+            // No transfer across a new visit, a stream or a failed admission.
+            assert!(slot.clone().update(None, false, true));
+            assert!(slot.clone().update(None, true, false));
+            let changed = admission(display.run + 3, Some(Duration::from_secs(31)));
+            assert!(slot.clone().update(Some(changed), true, false));
             let held_delivery = watch.clone();
             assert!(held_delivery.current());
             let observer = tokio::spawn(async move { SavedWatch::retired(Some(&watch)).await });
@@ -1370,6 +1435,8 @@ mod tests {
                     store.read(&api, &session, id).unwrap().recording,
                     input.recording
                 );
+                let fresh = admission(display.run + 4, display.duration);
+                assert!(slot.update(Some(fresh), true, false));
             } else {
                 assert!(store.remove(&api, &session, id).unwrap());
             }

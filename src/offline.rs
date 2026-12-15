@@ -90,6 +90,15 @@ pub(crate) struct SavedContent {
 }
 
 impl SavedContent {
+    /// Two admissions can have separate descriptors for the same verified
+    /// file. A replacement with identical audio can carry different extras.
+    pub(crate) fn same_publication(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.proof, &other.proof)
+            || (self.proof.name == other.proof.name
+                && self.proof.recording == other.proof.recording
+                && unchanged_entry(&self.proof.stat, &other.proof.stat))
+    }
+
     pub(crate) fn matches(&self, id: &str, recording: Option<Recording>) -> bool {
         self.proof.track_id == id && recording.is_none_or(|r| r == self.proof.recording)
     }

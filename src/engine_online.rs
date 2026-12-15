@@ -2038,6 +2038,14 @@ impl Engine {
             }
         }
         if self.online.detached || self.online.owns_output(&self.device_id) {
+            // The projected cursor can move before the native pause/seek echo.
+            // A confirmed live input or failed admission ends the handover.
+            p.awaiting_input = self.online.claim_pending.is_none()
+                && self.online.native.failure(cursor).is_none()
+                && self
+                    .audio
+                    .as_ref()
+                    .is_some_and(|audio| !self.online.native.matches_playback(cursor, audio));
             if let Some(failure) = self.online.native.failure(cursor) {
                 p.status = match failure {
                     native::LoadFailure::Output => "Audio output is unavailable on this desktop.",
@@ -2460,6 +2468,41 @@ mod tests {
         e.complete_online(fresh, Some(wav().into()));
         assert!(pcm.by_ref().take(80).any(|s| s != 0.0));
         assert!(e.player_view().status.is_empty());
+    }
+
+    #[tokio::test]
+    async fn saved_display_survives_owned_pause_but_not_remote_ownership_or_failure() {
+        let (mut e, mut peer, _pcm) = start_fixture();
+        e.local_read_slot = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut state = roster_snapshot(&e, Some("owner"), 2);
+        peer.set_opening_snapshot(&state, true);
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(state.clone()))));
+        let paused = e.player_view();
+        assert!(paused.awaiting_input && !paused.media_track_token.is_empty());
+        e.online_action(Action::Resume);
+        let resuming = e.player_view();
+        assert!(resuming.awaiting_input);
+        assert_eq!(paused.media_track_token, resuming.media_track_token);
+        assert_eq!(paused.loudness_source_token, resuming.loudness_source_token);
+        state.player.cursor.desired_playing = true;
+        state.revision += 1;
+        peer.set_opening_snapshot(&state, true);
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(state.clone()))));
+        let request = e.online.primary.as_ref().unwrap().0.clone();
+        assert!(e.player_view().awaiting_input);
+        e.complete_online(
+            request,
+            native::MediaLoad::Failed(native::LoadFailure::Media),
+        );
+        assert!(!e.player_view().awaiting_input);
+        state.player.cursor.desired_playing = false;
+        state.revision += 1;
+        state.owner = socket::Owner {
+            generation: 3,
+            device_id: Some("phone".into()),
+        };
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(state))));
+        assert!(!e.player_view().awaiting_input);
     }
 
     #[tokio::test]

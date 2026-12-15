@@ -1,9 +1,9 @@
-//! Catalog cover art for accepted desk snapshots. Desk publishes its watch value
-//! (and clears both image properties) in the same UI callback as the new models.
+//! Catalog cover art for accepted desk snapshots. Desk reconciles visible covers
+//! in the same UI callback as the new models.
 //! An empty image lets Slint render its monogram; there is no fallback URL.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::Cursor,
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
@@ -49,6 +49,17 @@ type Requests = watch::Receiver<Option<Request>>;
 type AccessRx = watch::Receiver<Option<Access>>;
 
 impl Request {
+    fn rows(&self, ranked: bool) -> &[Row] {
+        if ranked {
+            self.ranked
+                .as_ref()
+                .map(|p| p.rows.as_slice())
+                .unwrap_or_default()
+        } else {
+            &self.page.rows
+        }
+    }
+
     fn current(&self, requests: &Requests) -> bool {
         requests.has_changed().is_ok()
             && requests.borrow().as_ref().is_some_and(|next| {
@@ -109,6 +120,43 @@ fn clear(ui: &AppWindow) {
     ui.set_browse_artwork(ModelRc::default());
 }
 
+// The viewport can move before its worker frame arrives. Match by the
+// displayed offset and typed media ID, never by title or list position.
+pub(crate) fn retain_covers(ui: &AppWindow, before: Option<&Request>, after: Option<&Request>) {
+    let Some((before, after)) = before
+        .zip(after)
+        .filter(|(a, b)| a.epoch == b.epoch && a.route == b.route)
+    else {
+        clear(ui);
+        return;
+    };
+    let displayed = ui.get_browse_artwork();
+    let ranked = ui.get_artwork_ranked();
+    let offset = ui.get_artwork_offset() as usize;
+    if let Some(model) = displayed.as_any().downcast_ref::<VecModel<Image>>() {
+        remap_covers(model, offset, before.rows(ranked), after.rows(ranked));
+    }
+}
+
+fn remap_covers(model: &VecModel<Image>, offset: usize, before: &[Row], after: &[Row]) {
+    let known: HashMap<_, _> = (0..model.row_count())
+        .filter_map(|i| {
+            let image = model.row_data(i)?;
+            (image.size().width > 0).then_some((Key::for_row(before.get(offset + i)?)?, image))
+        })
+        .collect();
+    let rows = (0..model.row_count())
+        .map(|i| {
+            after
+                .get(offset + i)
+                .and_then(Key::for_row)
+                .and_then(|key| known.get(&key).cloned())
+                .unwrap_or_default()
+        })
+        .collect();
+    update_covers(model, rows);
+}
+
 /// A textual fallback, never a network key. Use the kind glyph if there is no
 /// usable initial (e.g. an empty title or one consisting solely of symbols).
 #[cfg(test)]
@@ -121,7 +169,7 @@ pub(crate) fn monogram(title: &str) -> String {
         .collect()
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Key(CatalogKind, String);
 
 impl Key {
@@ -166,20 +214,13 @@ impl Targets {
     fn new(request: &Request) -> Self {
         Self {
             hero: Key::for_route(&request.route),
-            rows: (if request.show_ranked {
-                request
-                    .ranked
-                    .as_ref()
-                    .map(|p| p.rows.as_slice())
-                    .unwrap_or_default()
-            } else {
-                &request.page.rows
-            })
-            .iter()
-            .skip(request.window.start)
-            .take(request.window.len())
-            .map(Key::for_row)
-            .collect(),
+            rows: request
+                .rows(request.show_ranked)
+                .iter()
+                .skip(request.window.start)
+                .take(request.window.len())
+                .map(Key::for_row)
+                .collect(),
         }
     }
 
@@ -231,6 +272,7 @@ impl Cached {
     }
 }
 
+#[derive(Clone)]
 struct Entry {
     key: Key,
     value: Cached,
@@ -240,6 +282,9 @@ struct Entry {
 #[derive(Default)]
 struct Cache {
     owner: Option<Account>,
+    // A tall viewport can exceed the LRU. Keep just the displayed buffers
+    // pinned across overlapping windows, with their original expiry.
+    visible: Vec<Entry>,
     lru: VecDeque<Entry>,
     bytes: usize,
 }
@@ -253,39 +298,55 @@ impl Cache {
             .is_some_and(|(a, b)| a.same(b))
         {
             self.lru.clear();
+            self.visible.clear();
             self.bytes = 0;
         }
         self.owner = account.cloned();
     }
 
-    fn get(&mut self, key: &Key, now: Instant) -> Option<Cached> {
+    fn begin_frame(&mut self, keys: &[Key], now: Instant) {
+        self.visible
+            .retain(|entry| now < entry.expires && keys.contains(&entry.key));
+    }
+
+    fn for_frame(&mut self, key: &Key, now: Instant) -> Option<Cached> {
+        if let Some(entry) = self.visible.iter().find(|entry| &entry.key == key) {
+            return Some(entry.value.clone());
+        }
+        let entry = self.get(key, now)?;
+        self.visible.push(entry.clone());
+        Some(entry.value)
+    }
+
+    fn get(&mut self, key: &Key, now: Instant) -> Option<Entry> {
         let position = self.lru.iter().position(|entry| &entry.key == key)?;
         let entry = self.lru.remove(position)?;
         if now >= entry.expires {
             self.bytes -= entry.value.bytes();
             return None;
         }
-        let value = entry.value.clone();
-        self.lru.push_front(entry);
-        Some(value)
+        self.lru.push_front(entry.clone());
+        Some(entry)
     }
 
-    fn insert(&mut self, key: Key, value: Cached, now: Instant) {
+    fn insert(&mut self, key: Key, value: Cached, now: Instant) -> Entry {
         if let Some(position) = self.lru.iter().position(|entry| entry.key == key)
             && let Some(entry) = self.lru.remove(position)
         {
             self.bytes -= entry.value.bytes();
         }
         self.bytes += value.bytes();
-        self.lru.push_front(Entry {
+        let entry = Entry {
             key,
             expires: now + value.ttl(),
             value,
-        });
+        };
+        self.lru.push_front(entry.clone());
         while self.bytes > CACHE_BYTES || self.lru.len() > CACHE_ENTRIES {
             let entry = self.lru.pop_back().expect("cache bounds track its entries");
             self.bytes -= entry.value.bytes();
         }
+        entry
     }
 }
 
@@ -529,8 +590,11 @@ async fn run(
                 ..Frame::default()
             };
             let mut missing = Vec::new();
-            for key in targets.keys() {
-                match cache.get(&key, Instant::now()) {
+            let keys = targets.keys();
+            let now = Instant::now();
+            cache.begin_frame(&keys, now);
+            for key in keys {
+                match cache.for_frame(&key, now) {
                     Some(Cached::Cover(pixels)) => targets.place(&mut frame, &key, pixels),
                     Some(Cached::Missing) => (),
                     None => missing.push(key),
@@ -565,7 +629,8 @@ async fn run(
                         continue 'pages;
                     }
                     if let Some(value) = value {
-                        cache.insert(key.clone(), value.clone(), Instant::now());
+                        let entry = cache.insert(key.clone(), value.clone(), Instant::now());
+                        cache.visible.push(entry);
                         if let Cached::Cover(pixels) = value {
                             targets.place(&mut frame, &key, pixels);
                             show(&frame);
@@ -574,6 +639,7 @@ async fn run(
                 }
             }
         } else {
+            cache.visible.clear();
             emit(Update::Invalidate);
         }
         if !changed(&mut access, &mut requests, account.as_ref()).await {
@@ -614,6 +680,65 @@ mod tests {
             offline: false,
             personal: Default::default(),
         }
+    }
+
+    #[test]
+    fn refresh_remaps_visible_covers_by_kind_and_id_before_the_worker_replies() {
+        let track = |id: &str| Row {
+            key: RowKey::Track(id.into()),
+            ..Row::default()
+        };
+        let first = Image::from_rgba8(Pixels::new(1, 1));
+        let second = Image::from_rgba8(Pixels::new(2, 2));
+        let model = VecModel::from(vec![first.clone(), second.clone(), Image::default()]);
+        let old = [track("offscreen"), track("a"), track("b"), track("c")];
+        let album = Row {
+            key: RowKey::Album("a".into()),
+            ..Row::default()
+        };
+        remap_covers(
+            &model,
+            1,
+            &old,
+            &[track("other"), track("b"), album, track("a")],
+        );
+        assert_eq!(model.row_data(0), Some(second));
+        assert_eq!(model.row_data(1).unwrap().size().width, 0);
+        assert_eq!(model.row_data(2), Some(first));
+    }
+
+    #[test]
+    fn scrolling_keeps_the_hero_and_overlapping_rows_even_when_the_lru_is_smaller() {
+        let (_tx, rx) = watch::channel(Some(access(1)));
+        let mut cache = Cache::default();
+        cache.scope(Account::current(&rx).as_ref());
+        let now = Instant::now();
+        let hero = Key(CatalogKind::Album, "hero".into());
+        let mut keys = vec![hero.clone()];
+        keys.extend((0..28).map(|id| Key(CatalogKind::Track, id.to_string())));
+        cache.begin_frame(&keys, now);
+        for key in &keys {
+            let entry = cache.insert(
+                key.clone(),
+                Cached::Cover(Pixels::new(THUMBNAIL, THUMBNAIL)),
+                now,
+            );
+            cache.visible.push(entry);
+        }
+        assert!(cache.get(&hero, now).is_none());
+        keys.drain(1..9);
+        cache.begin_frame(&keys, now);
+        assert_eq!(cache.visible.len(), keys.len());
+        for key in &keys {
+            assert!(matches!(cache.for_frame(key, now), Some(Cached::Cover(_))));
+        }
+        cache.begin_frame(&keys, now + COVER_TTL);
+        assert!(cache.for_frame(&hero, now + COVER_TTL).is_none());
+        assert!(cache.visible.is_empty());
+        let entry = cache.insert(hero.clone(), Cached::Cover(Pixels::new(1, 1)), now);
+        cache.visible.push(entry);
+        cache.scope(None);
+        assert!(cache.for_frame(&hero, now).is_none());
     }
 
     #[test]
@@ -695,7 +820,10 @@ mod tests {
         }
         assert_eq!(cache.lru.len(), CACHE_ENTRIES);
         assert!(cache.get(&key(0), now).is_none());
-        assert!(matches!(cache.get(&key(1), now), Some(Cached::Missing)));
+        assert!(matches!(
+            cache.get(&key(1), now).map(|entry| entry.value),
+            Some(Cached::Missing)
+        ));
         assert!(cache.get(&key(1), now + MISSING_TTL).is_none());
         let cover = Pixels::new(THUMBNAIL, THUMBNAIL);
         let cover_capacity = CACHE_BYTES / cover.as_bytes().len();
@@ -705,7 +833,9 @@ mod tests {
         assert_eq!(cache.bytes, CACHE_BYTES);
         assert!(cache.get(&key(0), now).is_none());
         assert!(matches!(
-            cache.get(&key(cover_capacity), now),
+            cache
+                .get(&key(cover_capacity), now)
+                .map(|entry| entry.value),
             Some(Cached::Cover(_))
         ));
         assert!(cache.get(&key(cover_capacity), now + COVER_TTL).is_none());

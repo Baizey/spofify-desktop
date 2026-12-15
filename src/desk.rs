@@ -1884,21 +1884,23 @@ impl Browser {
                 ));
 
                 shown.store(token, Ordering::SeqCst);
-                ui.set_page_artwork(Default::default());
-                ui.set_browse_artwork(Default::default());
             }
             if models || append_from.is_some() {
                 let previous = art.borrow().clone();
                 let request = request.map(|mut next| {
                     next.window = ui.get_artwork_start() as usize..ui.get_artwork_end() as usize;
                     next.show_ranked = ui.get_history_show_top();
-                    if let Some(old) =
-                        previous.filter(|old| old.epoch == next.epoch && old.route == next.route)
+                    if let Some(old) = previous
+                        .as_ref()
+                        .filter(|old| old.epoch == next.epoch && old.route == next.route)
                     {
-                        next.ranked = old.ranked;
+                        next.ranked = old.ranked.clone();
                     }
                     next
                 });
+                if models {
+                    crate::artwork::retain_covers(&ui, previous.as_ref(), request.as_ref());
+                }
                 art.send_replace(request);
             }
             if let Some(order) = order {
@@ -6290,9 +6292,10 @@ fn publish_top(
                 else {
                     return false;
                 };
+                let old = r.clone();
                 r.ranked = Some(page.clone());
-                if r.show_ranked {
-                    ui.set_browse_artwork(Default::default());
+                if ui.get_artwork_ranked() {
+                    crate::artwork::retain_covers(&ui, Some(&old), Some(r));
                 }
                 r.show_ranked
             });
