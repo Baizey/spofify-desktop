@@ -193,6 +193,7 @@ struct PendingClaim {
     id: String,
     deadline: Instant,
     target: socket::Cursor,
+    origin: socket::ReattachBasis,
 }
 
 fn now_ms() -> u64 {
@@ -215,6 +216,17 @@ impl Online {
     }
     pub fn reconciling_claim(&self) -> bool {
         self.claim_pending.is_some()
+    }
+    fn playing_route(&self) -> Option<socket::ReattachBasis> {
+        let shared = &self.projection.confirmed()?.cursor;
+        let local = self.native.cursor()?;
+        if shared.desired_playing
+            && local.key == shared.key
+            && local.occurrence == shared.occurrence
+        {
+            return self.projection.reattach_basis();
+        }
+        None
     }
     fn reachable_output(&self) -> Option<&socket::Device> {
         let owner = self.projection.owner()?.device_id.as_deref()?;
@@ -491,7 +503,13 @@ impl Engine {
         let departed = self.online.transport.take();
         self.disconnect_personal();
         self.online.return_offered = false;
-        self.online.claim_pending = None;
+        // A drop between the ownership grant and the measured reply leaves a
+        // paused checkpoint. Keep the original basis, never the previous write.
+        let interrupted = self
+            .online
+            .claim_pending
+            .take()
+            .map(|pending| pending.origin);
         self.online.picker_transfer = None;
         self.online.clock_offset_ms = None;
         self.online.repair_sent = false;
@@ -519,18 +537,9 @@ impl Engine {
                         .is_some_and(|state| !state.queue.is_empty());
                 self.online.detached = self.online.detached_owner;
                 if self.online.detached_owner {
-                    if !self.offline
-                        && let Some(cursor) = self
-                            .online
-                            .projection
-                            .confirmed()
-                            .map(|state| &state.cursor)
-                        && cursor.desired_playing
-                        && self.online.native.cursor().is_some_and(|local| {
-                            local.key == cursor.key && local.occurrence == cursor.occurrence
-                        })
-                    {
-                        self.online.interrupted_route = self.online.projection.reattach_basis();
+                    if !self.offline {
+                        self.online.interrupted_route =
+                            interrupted.or_else(|| self.online.playing_route());
                     }
                     // The current run still owns its final PCM sample here.
                     // The very next detached tick (or a queued event) may
@@ -623,13 +632,16 @@ impl Engine {
                 self.online.claim_pending = None;
                 // A fresh user decision during the handshake retires the interrupted
                 // route. Otherwise follow the room, including a real handoff to a peer.
-                let returning = fresh
+                let returning = if fresh
                     && std::mem::take(&mut self.online.return_offered)
                     && self.local_store.is_none()
-                    && self.online.interrupted_route.is_some();
-                if returning {
+                {
+                    self.online.interrupted_route.take()
+                } else {
+                    None
+                };
+                if returning.is_some() {
                     self.online.detached_owner = false;
-                    self.abandon_interrupted_route();
                 }
                 let private = self.private_audio();
                 if !private {
@@ -655,10 +667,10 @@ impl Engine {
                     }
                     return;
                 }
-                if returning
-                    && owns
+                if owns
+                    && let Some(origin) = returning
                     && let Some(cursor) = self.return_cursor(&snapshot)
-                    && self.begin_claim_reconcile(generation, &snapshot, cursor)
+                    && self.begin_claim_reconcile(generation, &snapshot, cursor, origin)
                 {
                     self.publish_access();
                     return;
@@ -916,6 +928,7 @@ impl Engine {
         generation: Generation,
         snapshot: &socket::Snapshot,
         cursor: socket::Cursor,
+        origin: socket::ReattachBasis,
     ) -> bool {
         let basis = socket::ReattachBasis {
             session_id: snapshot.session_id.clone(),
@@ -936,6 +949,7 @@ impl Engine {
             id,
             deadline: Instant::now() + Duration::from_secs(5),
             target: cursor,
+            origin,
         });
         true
     }
@@ -2216,6 +2230,7 @@ mod tests {
         enum Case {
             Rebind,
             Expired,
+            DroppedReply,
             PeerClaimed,
             ManualOffline,
             PrivateEdit,
@@ -2223,6 +2238,7 @@ mod tests {
         for case in [
             Case::Rebind,
             Case::Expired,
+            Case::DroppedReply,
             Case::PeerClaimed,
             Case::ManualOffline,
             Case::PrivateEdit,
@@ -2249,56 +2265,69 @@ mod tests {
                 e.action(Action::Repeat(player::Repeat::One));
             }
             assert!(output.nth(319).unwrap() > 0.0);
-            let (socket, mut peer) =
-                socket::Socket::test_peer(e.account.as_ref().unwrap().session.clone(), 12);
-            e.socket = Some(socket);
-            let event = |kind| Event {
-                generation: 12,
-                kind,
-                personal_stamp: None,
-            };
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            e.tick_with_event(Some(event(EventKind::ClaimRequested(tx))));
-            let hello = rx.await.unwrap();
-            assert!(hello.local.is_none());
-            if case == Case::PrivateEdit {
-                assert!(hello.reattach_basis.is_none());
-                continue;
-            }
-            assert_eq!(hello.reattach_basis, Some(basis));
-            assert!(output.nth(319).unwrap() > 0.0);
-            snapshot.connection_id = "reconnected".into();
-            if case != Case::Rebind {
-                snapshot.owner.generation = 6;
-                snapshot.revision += 1;
-                snapshot.player.cursor.desired_playing = false;
-            }
-            if case == Case::PeerClaimed {
-                snapshot.owner.device_id = Some("phone".into());
-            }
-            peer.set_opening_snapshot(&snapshot, case != Case::PeerClaimed);
-            e.tick_with_event(Some(event(EventKind::Snapshot(snapshot.clone()))));
-            assert!(!e.private_audio());
-            let writes = std::iter::from_fn(|| peer.read()).collect::<Vec<_>>();
-            assert!(!writes.iter().any(|f| f["type"] == "command"));
-            let mut claims = writes.iter().filter(|f| f["type"] == "reconcileClaim");
-            if case == Case::PeerClaimed {
+            for generation in 12..=13 {
+                let (socket, mut peer) = socket::Socket::test_peer(
+                    e.account.as_ref().unwrap().session.clone(),
+                    generation,
+                );
+                e.socket = Some(socket);
+                let event = |kind| Event {
+                    generation,
+                    kind,
+                    personal_stamp: None,
+                };
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                e.tick_with_event(Some(event(EventKind::ClaimRequested(tx))));
+                let hello = rx.await.unwrap();
+                assert!(hello.local.is_none());
+                if case == Case::PrivateEdit {
+                    assert!(hello.reattach_basis.is_none());
+                    break;
+                }
+                assert_eq!(hello.reattach_basis.as_ref(), Some(&basis));
+                assert!(output.nth(319).unwrap() > 0.0);
+                snapshot.connection_id = format!("reconnected-{generation}");
+                if generation == 12 && case != Case::Rebind {
+                    snapshot.owner.generation = 6;
+                    snapshot.revision += 1;
+                    snapshot.player.cursor.desired_playing = false;
+                }
+                if case == Case::PeerClaimed {
+                    snapshot.owner.device_id = Some("phone".into());
+                }
+                peer.set_opening_snapshot(&snapshot, case != Case::PeerClaimed);
+                e.tick_with_event(Some(event(EventKind::Snapshot(snapshot.clone()))));
+                assert!(!e.private_audio());
+                let writes = std::iter::from_fn(|| peer.read()).collect::<Vec<_>>();
+                assert!(!writes.iter().any(|f| f["type"] == "command"));
+                let mut claims = writes.iter().filter(|f| f["type"] == "reconcileClaim");
+                if case == Case::PeerClaimed {
+                    assert!(claims.next().is_none());
+                    assert!(!e.audio.as_ref().unwrap().facts().playing);
+                    break;
+                }
+                let claim = claims.next().unwrap();
                 assert!(claims.next().is_none());
-                assert!(!e.audio.as_ref().unwrap().facts().playing);
-                continue;
+                assert_eq!(claim["basis"]["generation"], snapshot.owner.generation);
+                assert_eq!(claim["basis"]["revision"], snapshot.revision);
+                assert_eq!(
+                    claim["cursor"]["positionMs"],
+                    if generation == 12 { 120 } else { 160 }
+                );
+                assert_eq!(claim["cursor"]["desiredPlaying"], true);
+                if case == Case::DroppedReply && generation == 12 {
+                    peer.link.send_replace(Link::Disconnected);
+                    e.tick();
+                    continue;
+                }
+                snapshot.revision += 1;
+                snapshot.player.cursor = serde_json::from_value(claim["cursor"].clone()).unwrap();
+                e.tick_with_event(Some(event(EventKind::Snapshot(snapshot.clone()))));
+                assert!(!e.online.reconciling_claim());
+                assert_eq!(e.audio.as_ref().unwrap().run_identity(), Some(run));
+                assert!(output.nth(319).unwrap() > 0.0);
+                break;
             }
-            let claim = claims.next().unwrap();
-            assert!(claims.next().is_none());
-            assert_eq!(claim["basis"]["generation"], snapshot.owner.generation);
-            assert_eq!(claim["basis"]["revision"], snapshot.revision);
-            assert_eq!(claim["cursor"]["positionMs"], 120);
-            assert_eq!(claim["cursor"]["desiredPlaying"], true);
-            snapshot.revision += 1;
-            snapshot.player.cursor = serde_json::from_value(claim["cursor"].clone()).unwrap();
-            e.tick_with_event(Some(event(EventKind::Snapshot(snapshot))));
-            assert!(!e.online.reconciling_claim());
-            assert_eq!(e.audio.as_ref().unwrap().run_identity(), Some(run));
-            assert!(output.nth(319).unwrap() > 0.0);
         }
     }
 
