@@ -2199,6 +2199,7 @@ mod tests {
             EVENT_DRAIN_LIMIT + 1,
         );
         e.socket = Some(socket);
+        e.recovery.initial_connection = true;
         let snap = socket::Snapshot {
             session_id: "room".into(),
             connection_id: "binding".into(),
@@ -2222,6 +2223,17 @@ mod tests {
         e.tick_with_event(Some(start_event(EventKind::Snapshot(snap))));
         while peer.read().is_some() {}
         (e, peer, pcm)
+    }
+
+    #[tokio::test]
+    async fn losing_the_first_connection_shows_recovery_even_before_a_track_plays() {
+        let (mut e, peer, _pcm) = start_fixture();
+        let view = e.player_view();
+        assert!(!view.initial_connection && !view.reconnecting);
+        peer.link.send_replace(Link::Disconnected);
+        e.tick();
+        let view = e.player_view();
+        assert!(view.reconnecting && !view.initial_connection && !view.offline);
     }
 
     #[tokio::test]

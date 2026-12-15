@@ -158,6 +158,9 @@ struct Reconnect {
 
 #[derive(Default)]
 struct Recovery {
+    // Presentation only. Until the first snapshot or failure the socket is
+    // pending, even though browse and playback still require local sources.
+    initial_connection: bool,
     next: Option<Instant>,
     gaps: u8,
     stopped: bool,
@@ -735,6 +738,7 @@ impl Engine {
         if self.offline || self.account.is_none() {
             return;
         }
+        self.recovery.initial_connection = false;
         if let Some(a) = &self.account {
             a.session.set_offline(true);
         }
@@ -821,6 +825,7 @@ impl Engine {
         }
         // A local cookie deadline is not a server denial. Keep the local grant
         // and decoder while rechecking the prior credential separately.
+        self.recovery.initial_connection = false;
         session.set_offline(true);
         self.leave_link();
         self.socket = None;
@@ -1722,6 +1727,7 @@ impl Engine {
         if manual_offline {
             self.set_offline(true);
         } else {
+            self.recovery.initial_connection = true;
             self.publish_access();
             if cold {
                 if let Some(serial) = self.mode.begin_automatic(epoch) {
@@ -1891,6 +1897,7 @@ impl Engine {
     fn player_view(&self) -> PlayerView {
         let mut p = PlayerView {
             offline: self.offline,
+            initial_connection: self.recovery.initial_connection,
             local_playback: self.local_transport(),
             connection_unavailable: self.recovery.stopped,
             reconnecting: !self.offline
@@ -2119,6 +2126,7 @@ impl QueueEntryView {
 #[derive(Default)]
 struct PlayerView {
     offline: bool,
+    initial_connection: bool,
     local_playback: bool,
     reconnecting: bool,
     connection_unavailable: bool,
@@ -2185,6 +2193,7 @@ impl PlayerView {
             ui.set_saved_playback(self.saved_playback.is_some());
             saved_playback.send_if_modified(|slot| slot.update(self.saved_playback));
             ui.set_manual_offline(self.offline);
+            ui.set_initial_connection(self.initial_connection);
             ui.set_local_playback(self.local_playback);
             ui.set_reconnecting(self.reconnecting);
             ui.set_connection_unavailable(self.connection_unavailable);
@@ -3232,8 +3241,13 @@ mod tests {
         e.accept_login(7);
         assert!(e.account.is_some() && e.retained.is_none());
         let access = e.access.borrow().as_ref().unwrap().clone();
+        let view = e.player_view();
+        assert!(view.initial_connection && view.reconnecting && !view.offline);
+        assert!(access.offline && view.local_playback && e.online_generation().is_none());
         e.mode.request(&access, true);
         e.apply_mode();
+        let view = e.player_view();
+        assert!(view.offline && !view.initial_connection && !view.reconnecting);
         assert!(session.is_offline() && e.socket.is_none());
         assert!(crate::api::preferences::manual_mode_at(&path));
         e.shutdown().await;
@@ -3424,8 +3438,11 @@ mod tests {
         });
         let (socket, peer) = socket::Socket::test_peer(session.clone(), 1);
         e.socket = Some(socket);
+        e.recovery.initial_connection = true;
         peer.link.send_replace(Link::Exhausted);
         e.tick();
+        let view = e.player_view();
+        assert!(view.reconnecting && !view.initial_connection);
         for _ in 0..15 {
             let now = tokio::time::Instant::now();
             assert!(e.recovery.next.is_some_and(|at| at > now));

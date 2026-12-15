@@ -221,6 +221,8 @@ pub struct Row {
     pub playlist: Option<PlaylistMetadata>,
     pub position: Option<u64>,
     pub item: Option<Item>,
+    /// Only true after a successful local inventory check has ruled out a download.
+    pub(crate) download_missing: bool,
     /// Exact v1 recording identity from the same scoped inventory record as `item`.
     pub(crate) local_recording: Option<crate::offline::Recording>,
     pub playback: Option<PlaybackSelection>,
