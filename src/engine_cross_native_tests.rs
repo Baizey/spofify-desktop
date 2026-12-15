@@ -439,6 +439,75 @@ async fn desktop_recovers_the_exact_queue_row_after_go_output_loss() {
         })
         .await;
     assert!(controller.view().status.is_empty());
+
+    // Keep an observer in the room so expiry is signaled by Go, without
+    // guessing when the last refresh reached the server.
+    let mut observer = desktop(&fixture, OWNER).await;
+    observer
+        .until(12, "second row is playing on the controller", |d| {
+            d.engine.online.owns_output(CONTROLLER).then_some(())
+        })
+        .await;
+    let run = controller
+        .engine
+        .audio
+        .as_ref()
+        .unwrap()
+        .run_identity()
+        .unwrap();
+    controller.engine.leave_link();
+    controller.engine.socket = None;
+    observer
+        .until(15, "Go pauses the expired lease", |d| {
+            let shared = d.engine.online.projection.confirmed()?;
+            (shared.cursor.key == keys[1] && !shared.cursor.desired_playing).then_some(())
+        })
+        .await;
+    let mut idle = desktop(&fixture, "idle").await;
+    idle.until(8, "automatic idle assignment", |d| {
+        d.engine.online.owns_output("idle").then_some(())
+    })
+    .await;
+    idle.assert_silent();
+    // Consume a full block. The first nonzero sample alone can round to 0 ms.
+    let audible = controller
+        .pcm
+        .by_ref()
+        .take(PCM_BLOCK)
+        .filter(|s| s.abs() > 0.001)
+        .count();
+    assert!(audible > 0);
+    let elapsed = controller.engine.audio.as_ref().unwrap().facts().elapsed;
+    let position_ms = (elapsed * 1000.0).round() as u64;
+    assert!(position_ms > 0);
+    controller.engine.connect();
+    controller
+        .until(8, "continuing output reclaims the exact row", |d| {
+            let cursor = &d.engine.online.projection.confirmed()?.cursor;
+            (d.engine.online_generation().is_some()
+                && d.engine.online.owns_output(CONTROLLER)
+                && cursor.key == keys[1]
+                && cursor.desired_playing
+                && cursor.position_ms == position_ms)
+                .then_some(())
+        })
+        .await;
+    assert_eq!(
+        controller.engine.audio.as_ref().unwrap().run_identity(),
+        Some(run)
+    );
+    assert!(
+        controller
+            .pcm
+            .by_ref()
+            .take(PCM_BLOCK)
+            .any(|s| s.abs() > 0.001)
+    );
+    idle.until(8, "idle desktop follows the controller", |d| {
+        d.engine.online.owns_output(CONTROLLER).then_some(())
+    })
+    .await;
+    idle.assert_silent();
 }
 
 #[tokio::test]

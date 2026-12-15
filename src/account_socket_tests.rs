@@ -128,6 +128,7 @@ fn hello_preserves_detached_cursor_and_catalog_provenance_and_omits_empty_claim(
     let plain =
         json!({"type":"hello","ticket":ticket,"deviceId":DEVICE,"name":"Desk","canPlay":true});
     let mut claim = Claim {
+        return_cursor: None,
         local: Some(State::default()),
         reattach_basis: None,
     };
@@ -160,6 +161,11 @@ fn hello_preserves_detached_cursor_and_catalog_provenance_and_omits_empty_claim(
         hello["reattachBasis"],
         json!({"sessionId":ROOM,"generation":12,"revision":8,"occurrence":"fixture-visit"})
     );
+    claim.return_cursor = Some(claim.local.take().unwrap().cursor);
+    let returning = read(encode_hello(&ticket, &d, Some(&claim)).unwrap());
+    assert_eq!(returning["returnCursor"], hello["local"]["cursor"]);
+    assert_eq!(returning["reattachBasis"], hello["reattachBasis"]);
+    assert!(returning.get("local").is_none());
     d.can_play = false;
     let mut plain = plain;
     plain["canPlay"] = false.into();
@@ -195,6 +201,7 @@ fn large_hello_has_a_separate_budget_without_truncating_rows() {
         .push_str(&"w".repeat(MAX_STATE - player_bytes));
     assert_eq!(serde_json::to_vec(&player).unwrap().len(), MAX_STATE);
     let mut claim = Claim {
+        return_cursor: None,
         local: Some(player),
         reattach_basis: None,
     };
@@ -1439,6 +1446,7 @@ async fn every_hello_asks_the_actor_for_fresh_claim_after_detachment() {
         };
         reply
             .send(Claim {
+                return_cursor: None,
                 local: Some(local),
                 reattach_basis: Some(reattach_basis),
             })

@@ -11,6 +11,6 @@ Desktop, Mobile and Go upgrade in lockstep. Desktop and Go use v3 playback JSON 
 
 A successful local write does not prove acceptance or settlement. Terminal playback results carry a revision watermark. Pending commands are never replayed across bindings. Owners refresh every two seconds. Local audio can continue when the ten-second server lease expires.
 
-After an unexpected disconnect, an output still playing the shared queue sends its last confirmed `reattachBasis` without a local queue. The server decides whether an automatic fallback can yield to that device. A winning output sends its measured cursor once through `reconcileClaim` if it differs from the opening snapshot. The matching reply preserves the running decoder. Another device's explicit claim takes priority. Work offline, a private queue or a local transport edit cancels the return.
+After an unexpected disconnect, an output still playing the shared queue sends its last confirmed `reattachBasis` and measured `returnCursor` without a local queue. The server decides whether an automatic fallback can yield to that device. The opening snapshot confirms the owner and cursor together, preserving the running decoder. Only a new visit during the handshake needs `reconcileClaim`. Another device's explicit claim takes priority. Work offline, a private queue or a local transport edit cancels the return.
 
 The on-wire contract is in the server's `docs/playback-sync-v3.md`. [Interoperability review](account-protocol-review.md) records historical v1 findings, not the current wire.

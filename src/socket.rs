@@ -1605,6 +1605,7 @@ fn encode_hello(
             device_id: &device.device_id,
             can_play: device.can_play,
             local,
+            return_cursor: claim.and_then(|c| c.return_cursor.as_ref()),
             reattach_basis: claim.and_then(|c| c.reattach_basis.as_ref()),
         },
         MAX_HELLO,
