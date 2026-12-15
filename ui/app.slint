@@ -75,10 +75,10 @@ component BrowseLine inherits MediaLine {
     playlist-list-offline: entry.playlist-list-offline;
     align-credit-fallback: self.playlist-list-row;
     availability-status: page-kind == "search" && entry.kind == "track" && entry.track-unavailable;
+    property <string> download-separator: entry.detail == "" ? "" : page-kind == "history" ? "\n" : " · ";
     detail: page-kind == "search" ? (self.availability-status ? "Unavailable" : "")
-        : self.show-offline-status && entry.download-missing
-            ? (entry.detail == "" ? "" : entry.detail + " · ") + "Not downloaded"
-            : entry.detail;
+        : self.show-offline-status && entry.download-missing ? entry.detail + self.download-separator + "Not downloaded"
+        : entry.detail;
     title-opens-album: entry.kind == "track" && (page-kind == "search" || is-playlist);
     type-mark: page-kind == "search" && (entry.kind == "album" || entry.kind == "artist") ? Copy.mark(entry.kind) : "";
     sequence: page-kind == "album" || is-playlist ? index + 1 : 0;
@@ -1340,6 +1340,8 @@ export component AppWindow inherits Window {
                                                 width: parent.width; height: parent.height;
                                                 entry: shelf-row.entry; index: i;
                                                 show-offline-status: root.show-offline-status;
+                                                trailing-detail: root.is-history && !self.compact;
+                                                trailing-detail-max: self.width * 0.6;
                                                 page-kind: root.page-kind; is-playlist: false;
                                                 paint-left: main.inset; paint-right: main.inset;
                                                 artwork: root.row-cover(i, false);
