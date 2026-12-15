@@ -1056,16 +1056,22 @@ impl NativeV3 {
             .or_else(|| audio.cached(track_id)?.isolated())
     }
 
-    /// Read the measured cursor and retained queue without changing the offer
-    /// witness, which must continue to describe the last transmitted claim.
-    pub(crate) fn local_snapshot(&self, audio: &Audio) -> Option<State> {
-        let a = self.active.as_ref()?;
-        if a.run != audio.run_identity() {
+    /// Sample only the current run. Reconnection never needs a copy of the queue.
+    pub(crate) fn measured_cursor(&self, audio: &Audio) -> Option<Cursor> {
+        let active = self.active.as_ref()?;
+        if active.run != audio.run_identity() {
             return None;
         }
+        let mut cursor = active.cursor.clone();
+        cursor.position_ms =
+            compatible_position(audio.facts(), row(self.confirmed.as_ref()?, cursor.key));
+        Some(cursor)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_snapshot(&self, audio: &Audio) -> Option<State> {
         let mut state = self.confirmed.clone()?;
-        state.cursor = a.cursor.clone();
-        state.cursor.position_ms = compatible_position(audio.facts(), row(&state, a.cursor.key));
+        state.cursor = self.measured_cursor(audio)?;
         Some(state)
     }
 
@@ -1091,6 +1097,7 @@ impl NativeV3 {
     }
 
     /// Export and witness the initial Hello claim without replacing live PCM.
+    #[cfg(test)]
     pub(crate) fn detached_snapshot(&mut self, audio: &Audio) -> Option<State> {
         let state = self.local_snapshot(audio)?;
         self.witness_claim_cursor(&state.cursor, audio);
@@ -1116,6 +1123,7 @@ impl NativeV3 {
 
     /// Register the actor's exact Hello export for independent Saved PCM. If the
     /// run is replaced before the snapshot we reconcile normally, never relabel it.
+    #[cfg(test)]
     pub(crate) fn adopt_local(&mut self, exported: &State, audio: &Audio) {
         let cursor = exported.cursor.clone();
         let track_id = row(exported, cursor.key).map(|r| r.id.clone());
