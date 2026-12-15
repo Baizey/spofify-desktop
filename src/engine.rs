@@ -1917,6 +1917,8 @@ impl Engine {
         if saved {
             p.media_track_token.clear();
             p.saved_playback = None;
+            p.awaiting_input =
+                self.local_status == Status::Ok && (!self.local.desired || self.media.is_some());
             p.output = "This desktop".into();
             p.status = self.action_status;
             p.playing = false;
@@ -2002,8 +2004,8 @@ impl Engine {
                 p.queue_room_key = format!("online:{}:{generation}", self.room_incarnation);
             }
         }
-        if let Some(saved) = &p.saved_playback {
-            p.loudness_source_token = format!("saved:{}:{}", p.media_track_token, saved.run);
+        if p.local_playback {
+            p.loudness_source_token.clone_from(&p.media_track_token);
         }
         p.queue_order_writable = !p.queue_order_token.is_empty();
         p
@@ -2142,6 +2144,8 @@ struct PlayerView {
     media_track_token: String,
     loudness_source_token: String,
     saved_playback: Option<crate::presentation::SavedPlayback>,
+    awaiting_input: bool,
+    hold_position: bool,
     lyric_seek_before_ms: i32,
     playing: bool,
     wants_pause: bool,
@@ -2179,19 +2183,26 @@ impl PlayerView {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            if ui.get_now_track_id() != self.track.as_str()
-                || ui.get_local_playback() != self.local_playback
-                || saved_playback
-                    .borrow()
-                    .saved
-                    .as_ref()
-                    .map(|saved| saved.run)
-                    != self.saved_playback.as_ref().map(|saved| saved.run)
-            {
+            let changed_track = ui.get_now_track_id() != self.track.as_str()
+                || ui.get_local_playback() != self.local_playback;
+            let same_visit = !changed_track
+                && !self.media_track_token.is_empty()
+                && ui.get_media_track_token() == self.media_track_token.as_str()
+                && ui.get_loudness_source_token() == self.loudness_source_token.as_str();
+            let hold_clock = same_visit && self.hold_position && ui.get_duration() > 0.0;
+            let previous = saved_playback.borrow().saved.as_ref().map(|s| s.run);
+            saved_playback.send_if_modified(|slot| {
+                slot.update(self.saved_playback, same_visit, self.awaiting_input)
+            });
+            let (source, measured) = {
+                let slot = saved_playback.borrow();
+                let display = slot.saved.as_ref();
+                (display.map(|s| s.run), display.and_then(|s| s.duration))
+            };
+            if changed_track || previous != source {
                 crate::presentation::clear(&ui);
             }
-            ui.set_saved_playback(self.saved_playback.is_some());
-            saved_playback.send_if_modified(|slot| slot.update(self.saved_playback));
+            ui.set_saved_playback(source.is_some());
             ui.set_manual_offline(self.offline);
             ui.set_initial_connection(self.initial_connection);
             ui.set_local_playback(self.local_playback);
@@ -2234,8 +2245,10 @@ impl PlayerView {
             ui.set_remote_controls(self.transport);
             ui.set_can_seek(self.transport && self.duration > 0.0);
             ui.set_lyric_seek_before_ms(self.lyric_seek_before_ms);
-            ui.set_elapsed(self.elapsed as f32);
-            ui.set_duration(self.duration as f32);
+            if !hold_clock || previous != source {
+                ui.set_elapsed(self.elapsed as f32);
+                ui.set_duration(measured.map_or(self.duration as f32, |d| d.as_secs_f32()));
+            }
             ui.set_player_status(self.status.into());
             ui.set_queue_status(if self.queue.is_empty() {
                 "Nothing in the queue".into()
@@ -2807,6 +2820,35 @@ mod tests {
         for duration in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert_eq!(lyric_seek_seconds(0, lyric_seek_before_ms(duration)), None);
         }
+    }
+
+    #[tokio::test]
+    async fn saved_pause_seek_and_queue_edits_preserve_the_display_visit() {
+        let mut e = engine();
+        let track = LocalTrack {
+            id: "same".into(),
+            duration: 12.0,
+            ..Default::default()
+        };
+        assert_eq!(e.local.replace(vec![track; 3], 0, false), Change::Start);
+        let first = e.player_view();
+        for action in [
+            Action::Pause,
+            Action::Seek(4.0),
+            Action::Repeat(player::Repeat::All),
+            Action::Shuffle(true),
+            Action::Remove(e.local.entries[2].key),
+        ] {
+            e.action(action);
+            let view = e.player_view();
+            assert!(view.awaiting_input);
+            assert_eq!(view.media_track_token, first.media_track_token);
+            assert_eq!(view.loudness_source_token, first.loudness_source_token);
+        }
+        e.action(Action::Next);
+        let next = e.player_view();
+        assert_eq!(first.track, next.track);
+        assert_ne!(first.media_track_token, next.media_track_token);
     }
 
     #[tokio::test]

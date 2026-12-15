@@ -56,6 +56,14 @@ struct Pending {
     terminal_revision: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PendingClock {
+    #[default]
+    Observed,
+    Toggle,
+    Target,
+}
+
 #[derive(Default)]
 pub(crate) struct Projection {
     confirmed: Option<Snapshot>,
@@ -65,8 +73,8 @@ pub(crate) struct Projection {
     last_counter: u64,
     attached: bool,
     needs_sync: bool,
-    // Projection may deliberately suppress an otherwise current observation.
-    suppress_observation: bool,
+    pending_clock: PendingClock,
+    awaiting_toggle_sample: bool,
 }
 
 impl Projection {
@@ -93,6 +101,18 @@ impl Projection {
 
     pub(crate) fn projected(&self) -> Option<&State> {
         self.projected.as_ref().or_else(|| self.confirmed())
+    }
+
+    /// Pause and Resume invalidate Playing without choosing a new position.
+    /// Keep the last painted time until the next sample. Never use that time
+    /// for native execution, a claim, a report or an explicit seek.
+    pub(crate) fn hold_position(&self, remote: bool) -> bool {
+        !self.needs_sync
+            && match self.pending_clock {
+                PendingClock::Toggle => true,
+                PendingClock::Target => false,
+                PendingClock::Observed => remote && self.awaiting_toggle_sample,
+            }
     }
 
     pub(crate) fn session_id(&self) -> Option<&str> {
@@ -200,7 +220,8 @@ impl Projection {
         self.projected = None;
         self.attached = false;
         self.needs_sync = false;
-        self.suppress_observation = false;
+        self.pending_clock = PendingClock::Observed;
+        self.awaiting_toggle_sample = false;
         if let Some(confirmed) = &mut self.confirmed {
             confirmed.observation = None;
         }
@@ -244,6 +265,7 @@ impl Projection {
             frame.observation = None;
         }
         self.confirmed = Some(frame);
+        self.awaiting_toggle_sample = false;
         self.attached = true;
         self.needs_sync = false;
         self.retire_settled();
@@ -264,6 +286,7 @@ impl Projection {
         current.devices = frame.devices;
         if !owner_present(&current.owner, &current.devices) {
             current.observation = None;
+            self.awaiting_toggle_sample = false;
         }
         Apply::Applied
     }
@@ -283,6 +306,15 @@ impl Projection {
             return Apply::Ignored;
         }
         let cursor_changed = frame.delta.cursor.is_some();
+        let toggle = frame
+            .command
+            .as_ref()
+            .is_some_and(|c| matches!(c.action, Action::Pause | Action::Resume))
+            && frame.delta.cursor.as_ref().is_some_and(|next| {
+                next.key == current.player.cursor.key
+                    && next.occurrence.is_some()
+                    && next.occurrence == current.player.cursor.occurrence
+            });
         if current.revision.checked_add(1) != Some(frame.revision)
             || apply_delta(&mut current.player, frame.delta).is_err()
         {
@@ -292,6 +324,7 @@ impl Projection {
         if cursor_changed {
             // Seek/Pause can change execution without changing the occurrence.
             current.observation = None;
+            self.awaiting_toggle_sample = toggle;
         }
         self.reflect(frame.command.as_ref(), frame.revision);
         self.retire_settled();
@@ -355,6 +388,7 @@ impl Projection {
         // WebSocket orders observations. Sample timestamps can step backwards
         // on clock re-estimation; they are not sequence numbers.
         current.observation = Some(frame.observation);
+        self.awaiting_toggle_sample = false;
         Apply::Applied
     }
 
@@ -367,7 +401,7 @@ impl Projection {
             position_ms: player.cursor.position_ms,
             status: None,
         };
-        if self.needs_sync || self.suppress_observation {
+        if self.needs_sync || self.pending_clock != PendingClock::Observed {
             return Some(display);
         }
         if let Some(obs) = &confirmed.observation {
@@ -431,7 +465,7 @@ impl Projection {
 
     fn reproject(&mut self) {
         self.projected = None;
-        self.suppress_observation = false;
+        self.pending_clock = PendingClock::Observed;
         let Some(confirmed) = &self.confirmed else {
             return;
         };
@@ -443,10 +477,18 @@ impl Projection {
             .iter()
             .filter(|p| !p.reflected && p.basis.generation == confirmed.owner.generation)
         {
-            let observed = (!self.suppress_observation)
+            let observed = (self.pending_clock == PendingClock::Observed)
                 .then_some(confirmed.observation.as_ref())
                 .flatten();
-            self.suppress_observation |= project(&mut state, command, observed);
+            if project(&mut state, command, observed) {
+                self.pending_clock = if self.pending_clock != PendingClock::Target
+                    && matches!(command.action, Action::Pause | Action::Resume)
+                {
+                    PendingClock::Toggle
+                } else {
+                    PendingClock::Target
+                };
+            }
         }
         if let Cow::Owned(state) = state {
             self.projected = Some(state);
@@ -947,7 +989,7 @@ mod tests {
             unavailable.projected.is_none(),
             "Play must not copy the existing queue"
         );
-        assert!(unavailable.suppress_observation);
+        assert_eq!(unavailable.pending_clock, PendingClock::Target);
         assert!(result(&mut unavailable, 1, "unavailable", 10));
         assert_eq!(unavailable.projected(), Some(&previous));
 
@@ -1378,6 +1420,59 @@ mod tests {
         assert_eq!(
             observe(&mut room, 10, "visit-a", 30_000, 22_000),
             Apply::Ignored
+        );
+    }
+
+    #[test]
+    fn pause_and_resume_hold_display_time_until_a_sample_but_never_override_a_seek() {
+        let mut room = room();
+        observe(&mut room, 10, "visit-a", 19_000, 10_000);
+        let painted = room.remote_playback(Some(11_200)).unwrap();
+        assert_eq!(painted.position_ms, 20_200);
+        let pause = register(&mut room, 1, Action::Pause);
+        assert!(room.hold_position(true) && room.hold_position(false));
+        assert_eq!(room.remote_playback(Some(11_220)).unwrap().status, None);
+        assert_eq!(
+            update(
+                &mut room,
+                11,
+                json!({"cursor":cursor(1, "visit-a", 500, false)}),
+                Some(pause)
+            ),
+            Apply::Applied
+        );
+        assert!(room.hold_position(true));
+        assert!(!room.hold_position(false)); // the local decoder has its own measured anchor
+        assert_eq!(room.confirmed_position_ms(), Some(500));
+        assert_eq!(
+            room.apply_observation(decode(json!({
+                "type":"observation", "generation":1, "revision":11,
+                "observation":{"key":1, "occurrence":"visit-a", "positionMs":20_240,
+                                "sampledAtMs":11_240, "status":"paused"}
+            }))),
+            Apply::Applied
+        );
+        assert!(!room.hold_position(true));
+        let resume = register(&mut room, 2, Action::Resume);
+        assert!(room.hold_position(true));
+        assert_eq!(
+            update(
+                &mut room,
+                12,
+                json!({"cursor":cursor(1, "visit-a", 500, true)}),
+                Some(resume)
+            ),
+            Apply::Applied
+        );
+        assert!(room.hold_position(true));
+        observe(&mut room, 12, "visit-a", 20_310, 12_500);
+        assert!(!room.hold_position(true));
+        register(&mut room, 3, Action::Seek { position_ms: 4200 });
+        register(&mut room, 4, Action::Pause);
+        assert!(!room.hold_position(true) && !room.hold_position(false));
+        assert_eq!(
+            room.remote_playback(Some(12_600)).unwrap().position_ms,
+            4200
         );
     }
 
