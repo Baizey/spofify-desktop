@@ -138,7 +138,7 @@ pub(super) struct Online {
     gap: bool,
     repair_sent: bool,
     refresh_at: Option<Instant>,
-    claim_offer: Option<ClaimOffer>,
+    return_offered: Option<socket::Cursor>,
     claim_pending: Option<PendingClaim>,
     picker_transfer: Option<PickerTransfer>,
     clock_offset_ms: Option<i64>,
@@ -189,40 +189,11 @@ struct PrivateVisit {
     detached_cursor: Option<(u64, Option<String>, bool)>,
 }
 
-struct ClaimOffer {
-    cursor: socket::Cursor,
-    source: ClaimSource,
-    reattach_basis: Option<socket::ReattachBasis>,
-}
-
-enum ClaimSource {
-    Saved {
-        operation: u64,
-        revision: u64,
-        run: Option<u64>,
-    },
-    Detached {
-        intent: socket::Cursor,
-        run: Option<u64>,
-    },
-}
-
 struct PendingClaim {
     id: String,
     deadline: Instant,
     target: socket::Cursor,
-    saved_run: Option<u64>,
-    saved_revision: u64,
-}
-
-fn claim_cursor_matches(offered: &socket::Cursor, accepted: &State) -> bool {
-    let mut expected = offered.clone();
-    if let Some(track) = accepted.current().filter(|row| row.duration > 0.0) {
-        expected.position_ms = expected
-            .position_ms
-            .min((track.duration * 1000.0).round() as u64);
-    }
-    expected == accepted.cursor
+    origin: socket::ReattachBasis,
 }
 
 fn now_ms() -> u64 {
@@ -245,6 +216,17 @@ impl Online {
     }
     pub fn reconciling_claim(&self) -> bool {
         self.claim_pending.is_some()
+    }
+    fn playing_route(&self) -> Option<socket::ReattachBasis> {
+        let shared = &self.projection.confirmed()?.cursor;
+        let local = self.native.cursor()?;
+        if shared.desired_playing
+            && local.key == shared.key
+            && local.occurrence == shared.occurrence
+        {
+            return self.projection.reattach_basis();
+        }
+        None
     }
     fn reachable_output(&self) -> Option<&socket::Device> {
         let owner = self.projection.owner()?.device_id.as_deref()?;
@@ -520,8 +502,14 @@ impl Engine {
         self.cancel_play_start(None);
         let departed = self.online.transport.take();
         self.disconnect_personal();
-        self.online.claim_offer = None;
-        self.online.claim_pending = None;
+        self.online.return_offered = None;
+        // A visit may have advanced again while the opening snapshot was in flight.
+        // Keep the accepted basis across another drop, never an unapplied write.
+        let interrupted = self
+            .online
+            .claim_pending
+            .take()
+            .map(|pending| pending.origin);
         self.online.picker_transfer = None;
         self.online.clock_offset_ms = None;
         self.online.repair_sent = false;
@@ -549,18 +537,9 @@ impl Engine {
                         .is_some_and(|state| !state.queue.is_empty());
                 self.online.detached = self.online.detached_owner;
                 if self.online.detached_owner {
-                    if !self.offline
-                        && let Some(cursor) = self
-                            .online
-                            .projection
-                            .confirmed()
-                            .map(|state| &state.cursor)
-                        && cursor.desired_playing
-                        && self.online.native.cursor().is_some_and(|local| {
-                            local.key == cursor.key && local.occurrence == cursor.occurrence
-                        })
-                    {
-                        self.online.interrupted_route = self.online.projection.reattach_basis();
+                    if !self.offline {
+                        self.online.interrupted_route =
+                            interrupted.or_else(|| self.online.playing_route());
                     }
                     // The current run still owns its final PCM sample here.
                     // The very next detached tick (or a queued event) may
@@ -607,16 +586,12 @@ impl Engine {
         if let EventKind::ClaimRequested(reply) = event.kind {
             if self.network_allowed() {
                 self.drive_native(NativeEvent::Tick);
-                // Recovery reopens data services, not the private playback
-                // queue. Never export offline commands or cursor/queue edits.
-                let _ = reply.send(if self.private_audio() || self.online.detached {
-                    Claim {
-                        local: None,
-                        reattach_basis: None,
-                    }
-                } else {
-                    self.current_claim()
-                });
+                let claim = self.current_claim();
+                self.online.return_offered = claim.return_cursor.clone();
+                if let (Some(cursor), Some(audio)) = (&claim.return_cursor, &self.audio) {
+                    self.online.native.witness_claim_cursor(cursor, audio);
+                }
+                let _ = reply.send(claim);
             }
             return;
         }
@@ -645,36 +620,28 @@ impl Engine {
                 let fresh = self.online.transport != Some(generation);
                 let owns = snapshot.owner.device_id.as_deref() == Some(self.device_id.as_str())
                     && socket::playable_device(&snapshot.devices, &self.device_id).is_some();
-                let offered = fresh.then(|| self.online.claim_offer.take()).flatten();
-                let resolving = self.online.claim_pending.take();
-                let newer_cursor = offered
-                    .as_ref()
-                    .and_then(|offer| self.newer_claim_cursor(offer, &snapshot));
-                let run = self.audio.as_ref().and_then(|a| a.run_identity());
-                let adopted = owns && self.local_store.is_some()
-                    && self.local.current().is_some_and(|row| snapshot.player.current().is_some_and(|remote| remote.id == row.track.id))
-                    && (offered.as_ref().is_some_and(|offer| {
-                        matches!(&offer.source, ClaimSource::Saved { revision, run: sent, .. }
-                            if *revision == self.local_revision && sent.is_none_or(|sent| Some(sent) == run))
-                        && claim_cursor_matches(&offer.cursor, &snapshot.player)
-                    }) || resolving.as_ref().is_some_and(|pending| {
-                        pending.saved_revision == self.local_revision && pending.saved_run.is_none_or(|sent| Some(sent) == run)
-                            && claim_cursor_matches(&pending.target, &snapshot.player)
-                    }));
                 let outcome = self.online.projection.apply_snapshot(snapshot.clone());
                 if outcome.needs_sync() {
                     self.online.gap = true;
                     self.repair(generation);
                 }
                 if !outcome.applied() {
-                    self.online.claim_offer = offered;
-                    self.online.claim_pending = resolving;
                     return;
                 }
                 self.cancel_play_start(None);
                 self.online.gap = false;
                 self.online.repair_sent = false;
                 self.online.refresh_at = None;
+                self.online.claim_pending = None;
+                // A fresh user decision during the handshake retires the interrupted
+                // route. Otherwise follow the room, including a real handoff to a peer.
+                let offered = fresh.then(|| self.online.return_offered.take()).flatten();
+                let returning = offered.is_some()
+                    && self.local_store.is_none()
+                    && self.online.interrupted_route.take().is_some();
+                if returning {
+                    self.online.detached_owner = false;
+                }
                 let private = self.private_audio();
                 if !private {
                     self.online.detached = false;
@@ -699,13 +666,17 @@ impl Engine {
                     }
                     return;
                 }
-                if let Some(cursor) = newer_cursor
+                // Ordinary progress is already in the opening snapshot. Reconcile
+                // only a new visit that started while the reply was in flight.
+                if owns
+                    && returning
+                    && offered.as_ref() == Some(&snapshot.player.cursor)
+                    && let Some(cursor) = self.advanced_cursor(&snapshot)
                     && self.begin_claim_reconcile(generation, &snapshot, cursor)
                 {
                     self.publish_access();
                     return;
                 }
-                self.finish_local_claim(&snapshot.player, adopted);
                 self.drive_native(NativeEvent::Snapshot);
                 if fresh {
                     self.publish_access();
@@ -735,7 +706,6 @@ impl Engine {
                         if cursor_changed && self.online.claim_pending.take().is_some() {
                             // An already-admitted shared transport update wins
                             // even if it reaches us before the claim repair.
-                            self.retire_saved_claim();
                             self.drive_native(NativeEvent::OpeningState(command.as_ref()));
                         } else {
                             // Recovery can acknowledge a Play/Jump with a
@@ -773,7 +743,6 @@ impl Engine {
                     && self.online.owns_output(&self.device_id)
                 {
                     if self.online.claim_pending.take().is_some() {
-                        self.retire_saved_claim();
                         self.drive_native(NativeEvent::Snapshot);
                     }
                     self.cancel_play_start(None);
@@ -815,9 +784,7 @@ impl Engine {
                     let owns = self.online.owns_output(&self.device_id);
                     if owned && !owns {
                         self.cancel_play_start(None);
-                        if self.online.claim_pending.take().is_some() {
-                            self.retire_saved_claim();
-                        }
+                        self.online.claim_pending = None;
                     }
                     // A same-tenure roster rebind has no new player snapshot.
                     // Re-admit only the already-confirmed visit on that binding.
@@ -940,54 +907,24 @@ impl Engine {
             socket.mark_personal_applied(stamp);
         }
     }
-    fn newer_claim_cursor(
-        &self,
-        offered: &ClaimOffer,
-        snapshot: &socket::Snapshot,
-    ) -> Option<socket::Cursor> {
-        if snapshot.owner.device_id.as_deref() != Some(&self.device_id)
-            || !claim_cursor_matches(&offered.cursor, &snapshot.player)
+    // Never upload a private queue or replay a transport action. Only a
+    // continuing run on the original traversal can supply a measured cursor.
+    fn advanced_cursor(&self, snapshot: &socket::Snapshot) -> Option<socket::Cursor> {
+        let native = &self.online.native;
+        let local = native.state()?;
+        let shared = &snapshot.player;
+        if native.cursor()?.occurrence == shared.cursor.occurrence
+            || native.session_id() != Some(snapshot.session_id.as_str())
+            || local.queue != shared.queue
+            || local.shuffle != shared.shuffle
+            || local.repeat != shared.repeat
+            || local.collection_first != shared.collection_first
         {
             return None;
         }
-        if let Some(basis) = &offered.reattach_basis
-            && snapshot.session_id == basis.session_id
-            && snapshot.owner.generation == basis.generation
-            && !(basis.revision..=basis.revision.saturating_add(1)).contains(&snapshot.revision)
-        {
-            return None;
-        }
-        let local = match &offered.source {
-            ClaimSource::Saved { operation, .. } => {
-                let local = self.saved_claim()?;
-                if *operation == self.operation
-                    && local.cursor.key == offered.cursor.key
-                    && local.cursor.occurrence == offered.cursor.occurrence
-                    && local.cursor.desired_playing == offered.cursor.desired_playing
-                {
-                    return None;
-                }
-                local
-            }
-            ClaimSource::Detached { intent, run } => {
-                let audio = self.audio.as_ref()?;
-                if self.online.native.cursor() == Some(intent) && audio.run_identity() == *run {
-                    return None;
-                }
-                self.online.native.local_snapshot(audio)?
-            }
-        };
-        if local.cursor == snapshot.player.cursor || local.cursor.key == 0 {
-            return None;
-        }
-        let id = &local.current()?.id;
-        snapshot
-            .player
-            .queue
-            .iter()
-            .find(|row| row.key == local.cursor.key && &row.id == id)?;
-        Some(local.cursor)
+        native.measured_cursor(self.audio.as_ref()?)
     }
+
     fn begin_claim_reconcile(
         &mut self,
         generation: Generation,
@@ -1003,36 +940,19 @@ impl Engine {
         let Some(socket) = &self.socket else {
             return false;
         };
-        let Ok(id) = socket.reconcile_claim(generation, basis, cursor.clone()) else {
+        let Ok(id) = socket.reconcile_claim(generation, basis.clone(), cursor.clone()) else {
             return false;
         };
-        if self.local_store.is_none()
-            && let Some(audio) = &self.audio
-        {
+        if let Some(audio) = &self.audio {
             self.online.native.witness_claim_cursor(&cursor, audio);
         }
         self.online.claim_pending = Some(PendingClaim {
             id,
             deadline: Instant::now() + Duration::from_secs(5),
             target: cursor,
-            saved_run: self.audio.as_ref().and_then(|a| a.run_identity()),
-            saved_revision: self.local_revision,
+            origin: basis,
         });
         true
-    }
-    fn finish_local_claim(&mut self, state: &State, adopt: bool) {
-        if self.local_store.is_none() {
-            return;
-        }
-        if adopt && let Some(audio) = &self.audio {
-            self.online.native.adopt_local(state, audio);
-            self.local_lookahead = None;
-        } else {
-            self.stop_local();
-        }
-        self.cancel_work();
-        self.local = LocalQueue::default();
-        self.local_store = None;
     }
     fn retire_saved_claim(&mut self) {
         if self.local_store.is_some() {
@@ -1092,7 +1012,6 @@ impl Engine {
             self.online.claim_pending = None;
             self.online.gap = true;
             self.online.repair_sent = false;
-            self.retire_saved_claim();
             self.stop();
         }
         if self.online.claim_pending.is_none() {
@@ -1131,43 +1050,26 @@ impl Engine {
             }
         }
     }
-    pub(super) fn current_claim(&mut self) -> Claim {
-        let local = if self.local_store.is_some() {
-            self.saved_claim()
-        } else if self.online.detached || self.online.owns_output(&self.device_id) {
-            self.audio
-                .as_ref()
-                .and_then(|audio| self.online.native.detached_snapshot(audio))
-        } else {
-            None
+    fn current_claim(&self) -> Claim {
+        if !self.online.detached_owner || self.local_store.is_some() {
+            return Claim::default();
+        }
+        let Some(basis) = &self.online.interrupted_route else {
+            return Claim::default();
         };
-        let reattach_basis = self
-            .online
-            .detached_owner
-            .then(|| self.online.projection.reattach_basis())
-            .flatten();
-        self.online.claim_offer = local.as_ref().and_then(|offered| {
-            let source = if self.local_store.is_some() {
-                ClaimSource::Saved {
-                    operation: self.operation,
-                    revision: self.local_revision,
-                    run: self.audio.as_ref().and_then(|a| a.run_identity()),
-                }
-            } else {
-                ClaimSource::Detached {
-                    intent: self.online.native.cursor()?.clone(),
-                    run: self.audio.as_ref().and_then(|audio| audio.run_identity()),
-                }
-            };
-            Some(ClaimOffer {
-                cursor: offered.cursor.clone(),
-                source,
-                reattach_basis: reattach_basis.clone(),
-            })
-        });
-        Claim {
-            local,
-            reattach_basis,
+        let cursor = self
+            .audio
+            .as_ref()
+            .filter(|audio| audio.facts().playing)
+            .and_then(|audio| self.online.native.measured_cursor(audio))
+            .filter(|cursor| cursor.desired_playing);
+        match cursor {
+            Some(cursor) => Claim {
+                local: None,
+                reattach_basis: Some(basis.clone()),
+                return_cursor: Some(cursor),
+            },
+            None => Claim::default(),
         }
     }
     fn device_binding(&self, generation: Generation) -> Option<String> {
@@ -1868,6 +1770,7 @@ impl Engine {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn saved_claim(&self) -> Option<State> {
         let local = &self.local;
         let first = local.entries.first()?;
@@ -2328,6 +2231,107 @@ mod tests {
 
     fn next_command(peer: &mut socket::TestPeer) -> Option<serde_json::Value> {
         std::iter::from_fn(|| peer.read()).find(|frame| frame["type"] == "command")
+    }
+
+    #[tokio::test]
+    async fn only_a_continuing_owner_can_rejoin_the_room_without_restarting_pcm() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Case {
+            Rebind,
+            Expired,
+            DroppedReply,
+            PeerClaimed,
+            ManualOffline,
+            PrivateEdit,
+        }
+        for case in [
+            Case::Rebind,
+            Case::Expired,
+            Case::DroppedReply,
+            Case::PeerClaimed,
+            Case::ManualOffline,
+            Case::PrivateEdit,
+        ] {
+            let (mut e, old, mut output) = start_fixture();
+            e.local_read_slot = Arc::new(tokio::sync::Semaphore::new(0));
+            let mut snapshot = roster_snapshot(&e, Some("owner"), 1);
+            snapshot.player.cursor.desired_playing = true;
+            old.set_opening_snapshot(&snapshot, true);
+            e.tick_with_event(Some(start_event(EventKind::Snapshot(snapshot.clone()))));
+            let request = e.online.primary.as_ref().unwrap().0.clone();
+            e.complete_online(request, Some(wav().into()));
+            assert!(output.nth(319).unwrap() > 0.0);
+            let run = e.audio.as_ref().unwrap().run_identity().unwrap();
+            let basis = e.online.projection.reattach_basis().unwrap();
+            if case == Case::ManualOffline {
+                e.set_offline(true);
+                assert_eq!(e.current_claim(), Claim::default());
+                continue;
+            }
+            old.link.send_replace(Link::Disconnected);
+            e.tick();
+            if case == Case::PrivateEdit {
+                e.action(Action::Repeat(player::Repeat::One));
+            }
+            assert!(output.nth(319).unwrap() > 0.0);
+            for generation in 12..=13 {
+                let (socket, mut peer) = socket::Socket::test_peer(
+                    e.account.as_ref().unwrap().session.clone(),
+                    generation,
+                );
+                e.socket = Some(socket);
+                let event = |kind| Event {
+                    generation,
+                    kind,
+                    personal_stamp: None,
+                };
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                e.tick_with_event(Some(event(EventKind::ClaimRequested(tx))));
+                let hello = rx.await.unwrap();
+                assert!(hello.local.is_none());
+                if case == Case::PrivateEdit {
+                    assert!(hello.reattach_basis.is_none());
+                    break;
+                }
+                assert_eq!(hello.reattach_basis.as_ref(), Some(&basis));
+                let cursor = hello.return_cursor.expect("measured shared cursor");
+                assert_eq!(cursor.position_ms, if generation == 12 { 80 } else { 120 });
+                assert!(cursor.desired_playing);
+                assert!(output.nth(319).unwrap() > 0.0);
+                if case == Case::DroppedReply && generation == 12 {
+                    peer.link.send_replace(Link::Disconnected);
+                    e.tick();
+                    continue;
+                }
+                snapshot.connection_id = format!("reconnected-{generation}");
+                if case != Case::Rebind {
+                    snapshot.owner.generation = 6;
+                    snapshot.revision += 1;
+                }
+                if case == Case::PeerClaimed {
+                    snapshot.owner.device_id = Some("phone".into());
+                    snapshot.player.cursor.desired_playing = false;
+                } else {
+                    snapshot.revision += 1;
+                    snapshot.player.cursor = cursor;
+                }
+                peer.set_opening_snapshot(&snapshot, case != Case::PeerClaimed);
+                e.tick_with_event(Some(event(EventKind::Snapshot(snapshot.clone()))));
+                assert!(!e.private_audio());
+                assert!(
+                    !std::iter::from_fn(|| peer.read())
+                        .any(|f| f["type"] == "command" || f["type"] == "reconcileClaim")
+                );
+                if case == Case::PeerClaimed {
+                    assert!(!e.audio.as_ref().unwrap().facts().playing);
+                    break;
+                }
+                assert!(!e.online.reconciling_claim());
+                assert_eq!(e.audio.as_ref().unwrap().run_identity(), Some(run));
+                assert!(output.nth(319).unwrap() > 0.0);
+                break;
+            }
+        }
     }
 
     fn receipt(command: &serde_json::Value, revision: u64, status: socket::ResultStatus) -> Event {
@@ -3819,7 +3823,7 @@ mod tests {
         assert!(!e.online.detached_owner);
         let claim = e.current_claim();
         assert!(claim.reattach_basis.is_none());
-        assert_eq!(claim.local.unwrap().current().unwrap().id, "shared-b");
+        assert!(claim.local.is_none());
         assert!(samples.by_ref().take(80).all(|sample| sample == 0.0));
         e.action(Action::Resume);
         let (request, task) = e.online.primary.as_ref().unwrap();

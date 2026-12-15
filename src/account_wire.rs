@@ -607,6 +607,7 @@ impl State {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Claim {
+    pub(crate) return_cursor: Option<Cursor>,
     pub(crate) local: Option<State>,
     pub(crate) reattach_basis: Option<ReattachBasis>,
 }
@@ -617,7 +618,13 @@ impl Claim {
     }
 
     pub(super) fn valid(&self) -> bool {
-        self.reattach_basis
+        self.return_cursor.as_ref().is_none_or(|cursor| {
+            self.local.is_none()
+                && self.reattach_basis.is_some()
+                && cursor.desired_playing
+                && cursor.valid()
+        }) && self
+            .reattach_basis
             .as_ref()
             .is_none_or(ReattachBasis::valid)
             && self.local().is_none_or(|local| {
@@ -1070,6 +1077,8 @@ pub(super) enum Outgoing<'a, P: ?Sized> {
         name: &'a str,
         device_id: &'a str,
         can_play: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        return_cursor: Option<&'a Cursor>,
         #[serde(skip_serializing_if = "Option::is_none")]
         local: Option<&'a State>,
         #[serde(skip_serializing_if = "Option::is_none")]
