@@ -141,7 +141,7 @@ pub(crate) mod tests {
     pub(crate) fn content(id: &str) -> Value {
         json!({
             "waveform": {"version":1,"trackId":id,"state":"ready","sourceGeneration":"src_1",
-                "productVersion":"wv_1","algorithmVersion":"peak-u8-two-pass-v1-half-up",
+                "productVersion":"wv_1","algorithmVersion":"energy-u8-v1",
                 "frames":4,"sampleRate":4,"channels":1,"durationSeconds":1.0,"bins":[20,85,200,25],
                 "integratedLoudnessLufs":-19.4},
             "lyrics": {"version":1,"trackId":id,"recordingVersion":"lyrics_rec","sourceGeneration":"lyrics_1",
@@ -191,6 +191,18 @@ pub(crate) mod tests {
             decoded.lyrics.unwrap().plain_text.as_deref(),
             Some("First verse\nSecond verse")
         );
+    }
+
+    #[test]
+    fn legacy_waveform_is_not_saved_or_displayed() {
+        let mut value = content("id");
+        value["waveform"]["algorithmVersion"] = json!("peak-u8-two-pass-v1-half-up");
+        let body = value.to_vec();
+        let retained = retain_extras(&body, "id").unwrap();
+        let extras: Value = serde_json::from_slice(&retained).unwrap();
+        assert!(extras.get("waveform").is_none());
+        assert!(extras.get("lyrics").is_some() && extras.get("artwork").is_some());
+        assert!(decode_extras(&body, "id").waveform.is_none());
     }
 
     #[test]

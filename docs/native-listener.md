@@ -17,6 +17,12 @@ The sidebar switches between independent sections. History is the initial sectio
 
 Online catalog views are capped at 500 rows. Saved views show all local rows; the cache retains at most 24 views and 1,400 rows total; the navigation trail has 40 entries. Navigation cancels superseded reads. Last-good rows survive transient failures and local collection invalidations. A stale search continuation rebuilds from a new result set through the requested depth. Reads and pending rules evaluations have bounded automatic recovery; writes and playback commands are not blindly replayed. Only server-observed qualification contributes to shared History. Desktop persists qualifying local visits without uploading them. A native visit that starts online and finishes detached keeps its progress and merges with a later server entry for that same visit. See `shared-state.md` for the account-socket boundary.
 
+## Seekbar waveform
+
+The track waveform GET and the offline bundle use the same v1 object. Desktop requires `algorithmVersion: "energy-u8-v1"` in every state. Ready waveforms carry `min(frames, 2048)` display-ready levels from 0 (silence) to 255. The server scales the envelope per track, primarily from PCM RMS with a smaller transient contribution. Desktop does not rescale it or use it for playback gain or loudness measurement.
+
+The dock keeps up to 128 levels unchanged. For longer envelopes of length `N`, slot `i` covers `[floor(i*N/128), floor((i+1)*N/128))`. Desktop rounds `(7 * mean + max) / 8` half up to a byte for each slice, then divides by 255 for Slint. A brief transient can lift a quiet section without making it look as loud as a sustained one.
+
 ## Remembered sign-in
 
 A typed remembered login admits the same account locally before checking the network. The private Secret Service record binds the previously authenticated origin and account to the startup preference; disk prefill and the Downloads index are never authority. A legacy online-only credential must validate with its original server once before it can be migrated. A definitive rejection retires the remembered capability. Password sign-in and remote sign-out are not automatically repeated.

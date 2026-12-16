@@ -23,17 +23,17 @@ export component SeekBarForm inherits Rectangle {
         ? root.trace(-1) + " L " + root.point(root.waveform.length + 1, 1) + root.contour(1, -1) + " Z"
         : root.threaded ? root.trace(-1) + root.trace(-0.5) + root.trace(0) + root.trace(0.5) + root.trace(1) : "";
 
-    pure function peak(index: int) -> float {
+    pure function level-at(index: int) -> float {
         return clamp(root.waveform[clamp(index, 0, root.waveform.length - 1)], 0, 1);
     }
 
     // Tie the curve knots to the bar centers, repeating the end samples at
-    // the rail bounds. Smooth local peaks for the continuous ribbon forms.
+    // the rail bounds. Smooth adjacent levels for the continuous ribbon forms.
     pure function knot-x(knot: int) -> float {
         return clamp((knot - 0.5) * root.slot, 0px, root.rail-width) / 1px;
     }
     pure function knot-y(knot: int, strand: float) -> float {
-        let envelope = (root.peak(knot - 2) + 2 * root.peak(knot - 1) + root.peak(knot)) / 4;
+        let envelope = (root.level-at(knot - 2) + 2 * root.level-at(knot - 1) + root.level-at(knot)) / 4;
         let amplitude = root.filled-ribbon ? 2 + 6 * envelope : 4.5 + 4.5 * envelope;
         return root.center / 1px + strand * amplitude;
     }
@@ -44,7 +44,7 @@ export component SeekBarForm inherits Rectangle {
         return " M " + root.point(0, strand) + root.contour(strand, 1);
     }
     // Slint functions cannot loop; join fixed-size chunks into one continuous
-    // path without antialiased tile seams. Desktop supplies at most 128 peaks.
+    // path without antialiased tile seams. Desktop supplies at most 128 levels.
     pure function segment(from: int, strand: float, direction: int) -> string {
         let to = from + direction;
         if min(from, to) < 0 || max(from, to) > root.waveform.length + 1 { return ""; }
@@ -86,7 +86,7 @@ export component SeekBarForm inherits Rectangle {
 
     // Both halves paint the same geometry behind adjacent clips. The waveform
     // meets the thumb precisely, even if it is between two sample centers.
-    // The thumb can show position immediately. Draw the contour only from this recording's peaks.
+    // The thumb can show position immediately. Draw the contour only from this recording's levels.
     for played in (root.style == PlaybackSeekStyle.plain || root.waveform.length == 0 ? [] : [false, true]): Rectangle {
         property <color> ink: played ? root.accent : Theme.subtle;
         property <float> ink-alpha: played ? 1 : 0.54;
@@ -114,12 +114,12 @@ export component SeekBarForm inherits Rectangle {
                 border-radius: self.width / 2;
                 background: ink.with-alpha(ink-alpha);
             }
-            // Peak intensity changes opacity, not hue or thickness. Blend the
+            // Energy changes opacity, not hue or thickness. Blend the
             // start/end values across each slot so the band has no tile edges.
             for sample[i] in (root.style == PlaybackSeekStyle.intensity ? root.waveform : []): Rectangle {
                 property <float> level: clamp(sample, 0, 1);
-                property <float> start-alpha: ink-alpha * (0.25 + 0.75 * (root.peak(i - 1) + self.level) / 2);
-                property <float> end-alpha: ink-alpha * (0.25 + 0.75 * (self.level + root.peak(i + 1)) / 2);
+                property <float> start-alpha: ink-alpha * (0.25 + 0.75 * (root.level-at(i - 1) + self.level) / 2);
+                property <float> end-alpha: ink-alpha * (0.25 + 0.75 * (self.level + root.level-at(i + 1)) / 2);
                 x: i * root.slot; width: root.slot;
                 height: 6px; y: root.center - self.height / 2;
                 background: @linear-gradient(90deg, ink.with-alpha(self.start-alpha), ink.with-alpha(self.end-alpha));

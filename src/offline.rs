@@ -2748,7 +2748,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fresh_download_with_display_only_peaks_requires_a_stable_matching_recording() {
+    async fn fresh_download_with_display_only_waveform_requires_a_stable_matching_recording() {
         use crate::api::tests::{Wire, json};
         let fixture = Fixture::new();
         let store = fixture.store();
