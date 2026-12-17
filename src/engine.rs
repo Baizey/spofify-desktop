@@ -101,7 +101,6 @@ pub enum Command {
         key: u64,
         after: Option<u64>,
     },
-    GuardedToggle(String),
     #[cfg(test)]
     Offline(bool),
     PlaySaved {
@@ -118,6 +117,19 @@ pub enum Command {
     },
 }
 impl Command {
+    // Bind the displayed operation before draining socket events. A Pause click
+    // must not become a recovery Resume when an owner leaves the roster.
+    pub fn toggle(room: String, wants_pause: bool) -> Self {
+        Self::Guarded(
+            room,
+            if wants_pause {
+                Action::Pause
+            } else {
+                Action::Resume
+            },
+        )
+    }
+
     pub fn scoped(self, epoch: u64) -> Self {
         Self::Scoped(epoch, Box::new(self))
     }
@@ -284,8 +296,9 @@ impl Engine {
         }
         let basis = self.online.projection.basis(&socket::Action::Next)?;
         Some(format!(
-            "{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}",
             self.room_incarnation,
+            self.online_generation()?,
             basis.session_id,
             basis.generation,
             basis.occurrence.as_deref().unwrap_or_default(),
@@ -1032,7 +1045,7 @@ impl Engine {
         // Park an exact provisional Pause before draining a queued Play echo.
         // It cannot send or apply a transport command until that echo supplies
         // the canonical visit; a different visit or demotion discards it.
-        if matches!(&command, Command::GuardedToggle(token) | Command::Guarded(token, Action::Pause)
+        if matches!(&command, Command::Guarded(token, Action::Pause)
             if !token.is_empty() && self.room_token().as_deref() == Some(token))
             && self.wants_pause()
             && self.defer_online_trial_pause()
@@ -1046,8 +1059,7 @@ impl Engine {
         // never reinterpreted as a new command sent to another owner.
         let local_transport = self.local_transport()
             && match &command {
-                Command::GuardedToggle(token)
-                | Command::Guarded(
+                Command::Guarded(
                     token,
                     Action::Pause
                     | Action::Resume
@@ -1129,7 +1141,7 @@ impl Engine {
                         .is_some_and(|((before, _), (now, _))| before == now);
                 if !token.is_empty() && (same_room || current.as_deref() == Some(token.as_str())) {
                     match action {
-                        Action::Pause if !self.wants_pause() => (),
+                        Action::Pause if !self.can_pause() => (),
                         Action::Resume if self.wants_pause() => (),
                         _ => self.action(action),
                     }
@@ -1159,20 +1171,20 @@ impl Engine {
                 }
             }
             Command::Playback(action) if !action.depends_on_visible_queue() => self.action(action),
-            Command::GuardedToggle(token)
-                if !token.is_empty() && self.room_token().as_deref() == Some(token.as_str()) =>
-            {
-                self.toggle();
-            }
             _ => {}
         }
         if local_transport {
             self.drain_online_events(None);
         }
     }
+    fn can_pause(&self) -> bool {
+        // A detached lease can't execute Pause, but the server still uses
+        // it to cancel a start admitted before the roster changed.
+        self.wants_pause() || (!self.local_transport() && self.online.projection.pending_start())
+    }
     fn wants_pause(&self) -> bool {
         if !self.local_transport() {
-            self.online.wants_pause()
+            self.online.wants_pause(&self.device_id)
         } else if self.local_store.is_some() {
             self.local.desired
         } else {
@@ -1181,7 +1193,7 @@ impl Engine {
                     .online
                     .native
                     .cursor()
-                    .is_some_and(|c| c.desired_playing)
+                    .is_some_and(|c| c.desired_playing && self.online.native.failure(c).is_none())
         }
     }
     fn retire_private_audio(&mut self) {
@@ -1191,13 +1203,6 @@ impl Engine {
         self.online.detached_owner = false;
         self.local = LocalQueue::default();
         self.local_store = None;
-    }
-    fn toggle(&mut self) {
-        self.action(if self.wants_pause() {
-            Action::Pause
-        } else {
-            Action::Resume
-        });
     }
     fn action(&mut self, action: Action) {
         // A rendered row can outlive an evaluation status update. Reject the
@@ -1895,6 +1900,11 @@ impl Engine {
         );
     }
     fn player_view(&self) -> PlayerView {
+        let status = if self.action_status.is_empty() && self.online_generation().is_some() {
+            self.online.result_status
+        } else {
+            self.action_status
+        };
         let mut p = PlayerView {
             offline: self.offline,
             initial_connection: self.recovery.initial_connection,
@@ -1906,7 +1916,7 @@ impl Engine {
                 && self.account.is_some()
                 && self.online_generation().is_none(),
             saved_queue_enabled: self.can_queue_saved(),
-            status: self.action_status,
+            status,
             room_token: self.room_token().unwrap_or_default(),
             queue_order_token: self.queue_order_token().unwrap_or_default(),
             lyric_seek_before_ms: self.lyric_seek_before_ms(),
@@ -1919,8 +1929,7 @@ impl Engine {
             p.saved_playback = None;
             p.awaiting_input =
                 self.local_status == Status::Ok && (!self.local.desired || self.media.is_some());
-            p.output = "This desktop".into();
-            p.status = self.action_status;
+            p.status = status;
             p.playing = false;
             p.album.clear();
             p.credits.clear();
@@ -2808,7 +2817,7 @@ mod tests {
         e.command(Command::Guarded("retired-online:3".into(), Action::Seek(12.0)).scoped(7));
         assert_eq!(e.local.elapsed, 0.0);
         let intended = e.local.desired;
-        e.command(Command::GuardedToggle(first_run).scoped(7));
+        e.command(Command::toggle(first_run, intended).scoped(7));
         assert_eq!(e.local.desired, intended);
         e.shared_epoch.store(8, Ordering::SeqCst);
         e.command(Command::Guarded(current, Action::Seek(12.0)).scoped(7));

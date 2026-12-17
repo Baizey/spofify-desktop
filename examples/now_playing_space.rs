@@ -251,6 +251,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_dock_waveform(DockWaveform {
         track_id: ui.get_now_track_id(),
         binding: ui.get_loudness_source_token(),
+        unavailable: false,
         min_seconds: 247.75,
         max_seconds: 248.25,
         samples: model(

@@ -5,7 +5,7 @@ use crate::{
     AppWindow, DockWaveform, LyricPosition, TimedLyricLine,
     api::{Api, ApiError, Session},
     desk::Access,
-    media,
+    media::{self, DisplayWaveform},
     offline::SavedContent,
 };
 use rustix::{
@@ -519,7 +519,7 @@ fn bind_display(
 
 struct Projection {
     art: Option<media::Artwork>,
-    waveform: Option<media::Envelope>,
+    waveform: DisplayWaveform,
     lyrics: Option<LyricProjection>,
     status: &'static str,
 }
@@ -643,8 +643,10 @@ async fn saved_disk<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static
 
 struct DisplayRead {
     proof: std::sync::Weak<crate::offline::SavedProof>,
+    binding: String,
     display_revision: u64,
-    waveform: Option<media::Waveform>,
+    duration: Duration,
+    waveform: DisplayWaveform,
 }
 
 async fn load_saved(
@@ -658,7 +660,7 @@ async fn load_saved(
     let api = account.api.clone();
     let session = account.session.clone();
     let content = saved.content.clone();
-    let mut extras = saved_disk(move || content.read(&api, &session))
+    let extras = saved_disk(move || content.read(&api, &session))
         .await
         .unwrap_or_default();
     let missing = extras.waveform.is_none()
@@ -667,20 +669,26 @@ async fn load_saved(
         && duration.is_some_and(|d| !d.is_zero())
         && saved.content.matches(&media.request.track, None);
     let proof = Arc::downgrade(&saved.content.proof);
-    let cached = fallback.as_ref().filter(|read| read.proof.ptr_eq(&proof));
+    let cached = fallback
+        .as_ref()
+        .filter(|read| read.proof.ptr_eq(&proof) && Some(read.duration) == duration);
+    // A verified absence is final only for local playback. Online the
+    // recording-bound display read must settle before we choose a fallback.
+    let online_absence = extras.waveform_absent && media.request.live_details && !account.offline;
+    let mut data = project_saved(
+        extras,
+        duration,
+        media.request.saved_visible,
+        account.offline,
+    );
+    if online_absence {
+        data.waveform = DisplayWaveform::Unknown;
+    }
     if missing && let Some(read) = cached {
-        extras.waveform = read.waveform.clone();
+        data.waveform = read.waveform.clone();
     }
     // Keep saved art and lyrics independent of a slow or unavailable waveform.
-    media.saved(
-        project_saved(
-            extras,
-            duration,
-            media.request.saved_visible,
-            account.offline,
-        ),
-        Some(watch.clone()),
-    );
+    media.saved(data, Some(watch.clone()));
     if missing
         && cached.is_none()
         && let Some(duration) = duration
@@ -689,7 +697,7 @@ async fn load_saved(
         let result = read_with_backoff(
             async || {
                 if !watch.current() || !account.matches(&media.delivery.access) {
-                    return Ok(None);
+                    return Ok(DisplayWaveform::Unknown);
                 }
                 saved
                     .content
@@ -699,23 +707,16 @@ async fn load_saved(
             |error| error == TIMEOUT || error.can_retry_offline_read(),
         )
         .await
-        .ok()
-        .flatten();
+        .unwrap_or_default();
         *fallback = Some(DisplayRead {
             proof,
+            binding: media.request.loudness_binding.clone(),
             display_revision: media.request.display_revision,
+            duration,
             waveform: result.clone(),
         });
-        media.waveform(result.and_then(|wave| wave.envelope), Some(watch.clone()));
+        media.waveform(result, Some(watch.clone()));
     }
-}
-
-fn saved_envelope(
-    waveform: media::Waveform,
-    duration: Option<Duration>,
-) -> Option<media::Envelope> {
-    let envelope = waveform.envelope?;
-    envelope.matches_duration(duration?).then_some(envelope)
 }
 
 fn project_saved(
@@ -724,9 +725,11 @@ fn project_saved(
     visible: bool,
     offline: bool,
 ) -> Projection {
-    let waveform = extras
-        .waveform
-        .and_then(|wave| saved_envelope(wave, duration));
+    let waveform = match extras.waveform {
+        Some(wave) => DisplayWaveform::from(wave).for_decoder(duration),
+        None if extras.waveform_absent => DisplayWaveform::Unavailable,
+        None => DisplayWaveform::Unknown,
+    };
     let lyrics = visible.then(|| {
         extras
             .lyrics
@@ -750,7 +753,11 @@ fn project_saved(
             )
     });
     Projection {
-        status: if visible && extras.artwork.is_none() && waveform.is_none() && offline {
+        status: if visible
+            && extras.artwork.is_none()
+            && !matches!(waveform, DisplayWaveform::Ready(_))
+            && offline
+        {
             "Offline"
         } else {
             ""
@@ -790,17 +797,10 @@ async fn load_media(media: &MediaDelivery) -> &'static str {
             .await
             .inspect_err(|_| media.apply(|ui| ui.set_download_rail(Default::default())))
             .map(|waveform| {
-                let available = waveform.envelope.is_some();
-                let settled = !matches!(
-                    waveform.state,
-                    media::WaveformState::Queued
-                        | media::WaveformState::Running
-                        | media::WaveformState::Stale
-                        | media::WaveformState::Error
-                        | media::WaveformState::Timeout
-                        | media::WaveformState::Cancelled
-                );
-                media.waveform(waveform.envelope, None);
+                let display = DisplayWaveform::from(waveform);
+                let available = matches!(display, DisplayWaveform::Ready(_));
+                let settled = display != DisplayWaveform::Unknown;
+                media.waveform(display, None);
                 (available, settled)
             })
         },
@@ -1026,7 +1026,8 @@ async fn run_media(
         if fallback.as_ref().is_some_and(|read| {
             read.display_revision != request.display_revision
                 || !request.live_details
-                || (watched_run != selected && read.waveform.is_none())
+                || ((watched_run != selected || read.binding != request.loudness_binding)
+                    && !matches!(read.waveform, DisplayWaveform::Ready(_)))
         }) {
             fallback = None;
         }
@@ -1190,12 +1191,12 @@ impl MediaDelivery {
         });
     }
 
-    fn waveform(&self, envelope: Option<media::Envelope>, watch: Option<Arc<SavedWatch>>) {
+    fn waveform(&self, display: DisplayWaveform, watch: Option<Arc<SavedWatch>>) {
         let track = self.request.track.clone();
         let binding = self.request.loudness_binding.clone();
         self.apply(move |ui| {
             ui.set_download_rail(Default::default());
-            let samples = waveform_model(&track, &binding, envelope.as_ref());
+            let samples = waveform_model(&track, &binding, &display);
             // The dock checks identity and duration at paint time. Reports can
             // arrive after analysis, or become incompatible after it loads.
             if watch.as_ref().is_none_or(|watch| watch.current()) {
@@ -1217,7 +1218,7 @@ impl MediaDelivery {
             } else {
                 None
             };
-            let samples = waveform_model(&track, &binding, data.waveform.as_ref());
+            let samples = waveform_model(&track, &binding, &data.waveform);
             // Recheck the exact inode after building the display models. A
             // queued result must not repaint an already-unlinked publication.
             if live() {
@@ -1245,19 +1246,21 @@ fn artwork_image(art: media::Artwork) -> slint::Image {
     ))
 }
 
-fn waveform_model(track: &str, binding: &str, envelope: Option<&media::Envelope>) -> DockWaveform {
-    let Some(envelope) = envelope else {
-        return Default::default();
-    };
-    let duration = envelope.duration.as_secs_f32();
-    let tolerance = envelope.duration_tolerance().as_secs_f32();
-    DockWaveform {
+fn waveform_model(track: &str, binding: &str, display: &DisplayWaveform) -> DockWaveform {
+    let mut model = DockWaveform {
         track_id: track.into(),
         binding: binding.into(),
-        min_seconds: duration - tolerance,
-        max_seconds: duration + tolerance,
-        samples: ModelRc::new(VecModel::from(seekbar::timeline_levels(&envelope.bins))),
+        unavailable: *display == DisplayWaveform::Unavailable,
+        ..Default::default()
+    };
+    if let DisplayWaveform::Ready(envelope) = display {
+        let duration = envelope.duration.as_secs_f32();
+        let tolerance = envelope.duration_tolerance().as_secs_f32();
+        model.min_seconds = duration - tolerance;
+        model.max_seconds = duration + tolerance;
+        model.samples = ModelRc::new(VecModel::from(seekbar::timeline_levels(&envelope.bins)));
     }
+    model
 }
 
 fn no_saved_projection(visible: bool, offline: bool) -> Projection {
@@ -1475,6 +1478,49 @@ mod tests {
     }
 
     #[test]
+    fn dock_fallback_needs_settled_evidence_for_this_binding() {
+        use media::WaveformState::*;
+        let mut content = media::saved::tests::content("track");
+        content["waveform"]["bins"] = serde_json::json!([0, 0, 0, 0]);
+        let body = serde_json::to_vec(&content).unwrap();
+        let mut wave = media::saved::decode_extras(&body, "track")
+            .waveform
+            .unwrap();
+        let model = |display| waveform_model("track", "binding", &display);
+        let silence = model(wave.clone().into());
+        assert!(!silence.unavailable && silence.samples.row_count() > 0);
+        assert!(silence.samples.iter().all(|v| v == 0.0));
+        wave.envelope = None;
+        for state in [
+            Ready,
+            Queued,
+            Running,
+            Missing,
+            Unavailable,
+            Unsupported,
+            Stale,
+            Error,
+            Timeout,
+            Cancelled,
+        ] {
+            wave.state = state;
+            let dock = model(wave.clone().into());
+            assert_eq!(dock.track_id, "track");
+            assert_eq!(dock.binding, "binding");
+            assert_eq!(dock.samples.row_count(), 0);
+            assert_eq!(
+                dock.unavailable,
+                !matches!(state, Ready | Queued | Running),
+                "{state:?}"
+            );
+        }
+        let absent = media::saved::decode_extras(b"{}", "track");
+        assert!(model(project_saved(absent, None, false, true).waveform).unavailable);
+        assert!(!model(no_saved_projection(false, true).waveform).unavailable);
+        assert!(!model(DisplayWaveform::Unknown).unavailable);
+    }
+
+    #[test]
     fn saved_waveform_and_timed_lyrics_require_decoder_timing() {
         let body = serde_json::to_vec(&media::saved::tests::content("track")).unwrap();
         let project = |duration, visible| {
@@ -1486,7 +1532,9 @@ mod tests {
             )
         };
         let playing = project(Some(Duration::from_secs(1)), true);
-        assert_eq!(playing.waveform.unwrap().duration, Duration::from_secs(1));
+        assert!(
+            matches!(playing.waveform, DisplayWaveform::Ready(w) if w.duration == Duration::from_secs(1))
+        );
         let lines = playing.lyrics.unwrap().lines;
         assert_eq!(lines[1].start_ms, 500);
         let position = displayed_lyric_position(lyric_model(lines), 0.6, 1.0);
@@ -1494,12 +1542,23 @@ mod tests {
         assert!(playing.art.is_some());
         for duration in [None, Some(Duration::from_millis(300))] {
             let wrong = project(duration, true);
-            assert!(wrong.waveform.is_none());
+            assert_eq!(
+                wrong.waveform,
+                if duration.is_some() {
+                    DisplayWaveform::Unavailable
+                } else {
+                    DisplayWaveform::Unknown
+                }
+            );
             assert!(wrong.lyrics.unwrap().lines.is_empty());
             assert!(wrong.art.is_some());
         }
         let dock = project(Some(Duration::from_secs(1)), false);
-        assert!(dock.art.is_some() && dock.waveform.is_some() && dock.lyrics.is_none());
+        assert!(
+            dock.art.is_some()
+                && matches!(dock.waveform, DisplayWaveform::Ready(_))
+                && dock.lyrics.is_none()
+        );
     }
 
     #[test]
@@ -1514,13 +1573,18 @@ mod tests {
         let waveform = media::saved::decode_extras(&body, "track")
             .waveform
             .unwrap();
-        let check = |ms| saved_envelope(waveform.clone(), Some(Duration::from_millis(ms)));
+        let check = |ms| {
+            DisplayWaveform::from(waveform.clone()).for_decoder(Some(Duration::from_millis(ms)))
+        };
         // The catalog reads 4:13, while the decoder clock floors to 4:12.
-        assert!(check(252_959).is_some());
-        assert!(check(252_750).is_some());
-        assert!(check(252_749).is_none());
-        assert!(check(0).is_none());
-        assert!(saved_envelope(waveform, None).is_none());
+        assert!(matches!(check(252_959), DisplayWaveform::Ready(_)));
+        assert!(matches!(check(252_750), DisplayWaveform::Ready(_)));
+        assert_eq!(check(252_749), DisplayWaveform::Unavailable);
+        assert_eq!(check(0), DisplayWaveform::Unknown);
+        assert_eq!(
+            DisplayWaveform::from(waveform).for_decoder(None),
+            DisplayWaveform::Unknown
+        );
     }
 
     #[test]

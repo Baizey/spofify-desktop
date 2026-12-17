@@ -93,8 +93,8 @@ impl ApiError {
         !self.expired && (self == NETWORK || self.can_retry_restore())
     }
 
-    pub(crate) fn interrupts_media(self) -> bool {
-        self.expired || self == OFFLINE || self == NETWORK || self.can_retry_restore()
+    pub(crate) fn cancels_media(self) -> bool {
+        self.expired || self == OFFLINE || self == STALE_DENIAL
     }
 
     pub(crate) fn identifies_unavailable_audio(self) -> bool {
@@ -1971,6 +1971,9 @@ pub(crate) mod tests {
 
         pub(crate) fn api(&self) -> Api {
             Api::new(self.origin.clone()).unwrap()
+        }
+        pub(crate) fn request_count(&self) -> usize {
+            self.requests.lock().unwrap().len()
         }
         fn recorded(&self) -> Vec<Recorded> {
             self.requests.lock().unwrap().clone()

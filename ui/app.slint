@@ -33,7 +33,7 @@ export struct QueueRow {
     credits: [ArtistCredit], album-id: string, album-name: string,
 }
 
-export struct DockWaveform { track-id: string, binding: string, min-seconds: float, max-seconds: float, samples: [float] }
+export struct DockWaveform { track-id: string, binding: string, unavailable: bool, min-seconds: float, max-seconds: float, samples: [float] }
 export struct PlaylistSourceRestore { y: float, before: int, after: int, control: string, occurrence: string, serial: int }
 export struct PlaylistActions {
     play: bool, queue: bool, offline-action: string, rename: bool, rules: bool, remove-action: string,
@@ -286,10 +286,12 @@ export component AppWindow inherits Window {
     callback refresh-playback-media();
     in property <[float]> download-rail;
     in property <DockWaveform> dock-waveform;
-    out property <[float]> waveform: root.dock-waveform.track-id == root.now-track-id
-        && root.dock-waveform.binding == root.loudness-source-token
-        && root.duration > 0 && root.duration >= root.dock-waveform.min-seconds
-        && root.duration <= root.dock-waveform.max-seconds ? root.dock-waveform.samples : [];
+    property <bool> current-waveform: root.now-track-id != "" && root.dock-waveform.track-id == root.now-track-id
+        && root.dock-waveform.binding == root.loudness-source-token;
+    property <bool> waveform-mismatch: root.duration > 0 && root.dock-waveform.samples.length > 0
+        && (root.duration < root.dock-waveform.min-seconds || root.duration > root.dock-waveform.max-seconds);
+    out property <[float]> waveform: root.current-waveform && root.duration > 0 && !root.waveform-mismatch
+        ? root.dock-waveform.samples : [];
     in property <string> loudness-source-token;
     in property <string> media-status;
     in property <string> account-label;
@@ -1765,7 +1767,8 @@ export component AppWindow inherits Window {
             artwork: root.cover-art; elapsed: root.elapsed; duration: root.duration;
             waveform: root.waveform.length > 0 || root.local-mode || root.local-playback
                 ? root.waveform : root.download-rail;
-            seekbar-style: root.seekbar-style;
+            seekbar-style: root.current-waveform && (root.dock-waveform.unavailable || root.waveform-mismatch)
+                ? PlaybackSeekStyle.plain : root.seekbar-style;
             can-seek: root.can-seek && (!root.local-mode || root.local-playback);
             playing: root.wants-pause; can-toggle: root.can-control && (!root.local-mode || root.local-playback);
             can-skip: root.local-playback ? root.can-control : root.remote-controls;
