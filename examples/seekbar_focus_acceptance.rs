@@ -9,6 +9,8 @@
 //! rmdir "$runtime"
 //! For a ~320px seekbar, set the headless mode to 950x685@60Hz and pass
 //! `--narrow` after the frames directory. This runs the paint checks only.
+//! At 1280x685, pass `--timeline` instead for a 60 Hz logical fixture clock,
+//! numbered window snapshots, and events.tsv. No desktop capture is used.
 use image::{Rgba, RgbaImage};
 use slint::platform::{Key, PointerEventButton::Left, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model, ModelRc, Timer, VecModel};
@@ -485,10 +487,174 @@ fn check_seek_preview(ui: &AppWindow) {
     println!("PASS seek preview survives ticks and retires on a new occurrence");
 }
 
+// Synthetic controller views, not a live socket or an audio clock. Drive the
+// real dock button, then deliver a separate simulated ownership grant.
+fn capture_timeline(ui: &AppWindow, frames: std::path::PathBuf) {
+    // Yield to Slint between consecutive samples, even during the click.
+    // Use fixed fixture time, independent of PNG encoding or render speed.
+    fn advance(mut step: impl FnMut() -> bool + 'static) {
+        if step() {
+            Timer::single_shot(Duration::from_secs_f64(1. / 60.), move || advance(step));
+        } else {
+            slint::quit_event_loop().unwrap();
+        }
+    }
+    use std::{cell::Cell, io::Write, rc::Rc};
+    let mut events = std::fs::File::create(frames.join("events.tsv")).unwrap();
+    writeln!(
+        events,
+        "frame\tfixture_ms\tposition_s\tplaying\twants_pause\ttoggles\tdownload_bins\tmeasured_bins\tevent"
+    )
+    .unwrap();
+    let toggles = Rc::new(Cell::new(0));
+    let count = toggles.clone();
+    ui.on_toggle_play(move || count.set(count.get() + 1));
+    let downloading = || ModelRc::new(VecModel::from(vec![0.5; seekbar::DISPLAY_BINS]));
+    let ready = ui.get_dock_waveform();
+    ui.set_queue_rows(ModelRc::new(VecModel::from(vec![QueueRow {
+        key: "1".into(),
+        track_id: ui.get_now_track_id(),
+        title: ui.get_now_title(),
+        current: true,
+        ..Default::default()
+    }])));
+    ui.set_lyrics_track_id(ui.get_now_track_id());
+    ui.set_lyrics_status("No lyrics available.".into());
+    ui.set_dock_waveform(Default::default());
+    ui.set_output_name("Mobile".into());
+    ui.set_output_glyph("mobile-output".into());
+    ui.set_playing(true);
+    ui.set_wants_pause(true);
+    ui.set_elapsed(83.0);
+    let position = LogicalPosition::new(640., 614.);
+    let weak = ui.as_weak();
+    let mut tick = 0;
+    let mut index = 0;
+    advance(move || {
+        let ui = weak.unwrap();
+        let event = match tick {
+            0 => "Mobile playing; waveform pending",
+            30 => {
+                ui.set_elapsed(83.5);
+                ui.set_download_rail(downloading());
+                "Mobile waveform downloading"
+            }
+            60 => {
+                ui.set_elapsed(84.0);
+                ui.set_download_rail(Default::default());
+                ui.set_dock_waveform(DockWaveform {
+                    track_id: ready.track_id.clone(),
+                    binding: ready.binding.clone(),
+                    unavailable: true,
+                    ..Default::default()
+                });
+                "Settled unavailable; Plain rail"
+            }
+            90 => {
+                ui.set_playing(false);
+                ui.set_wants_pause(false);
+                ui.set_player_status("Playback could not start on the selected device.".into());
+                "Mobile failed; checkpoint retained"
+            }
+            120 => "Failure held; no automatic recovery",
+            150 => {
+                ui.set_player_status(Default::default());
+                ui.set_output_name("Output disconnected".into());
+                ui.set_output_glyph("neutral-output".into());
+                "Mobile left; lease reserved"
+            }
+            180 => "Disconnected; no selection or playback",
+            205 => {
+                ui.window()
+                    .dispatch_event(WindowEvent::PointerMoved { position });
+                "Hover Play"
+            }
+            208 => {
+                ui.window().dispatch_event(WindowEvent::PointerPressed {
+                    position,
+                    button: Left,
+                });
+                "Pointer down on Play"
+            }
+            217 => {
+                ui.window().dispatch_event(WindowEvent::PointerReleased {
+                    position,
+                    button: Left,
+                });
+                "Pointer release; one Resume requested, awaiting grant"
+            }
+            224 => {
+                ui.window().dispatch_event(WindowEvent::PointerMoved {
+                    position: LogicalPosition::new(5., 5.),
+                });
+                "Pointer leaves; awaiting grant"
+            }
+            232 => {
+                ui.set_output_glyph("desktop-output".into());
+                ui.set_output_name("This desktop".into());
+                ui.set_wants_pause(true);
+                ui.set_loudness_source_token("desktop-binding".into());
+                ui.set_dock_waveform(Default::default());
+                "Desktop grant; new binding pending, not Playing"
+            }
+            238 => {
+                ui.set_download_rail(downloading());
+                "Desktop waveform downloading"
+            }
+            246 => {
+                ui.set_playing(true);
+                "Desktop started at checkpoint; still downloading"
+            }
+            276 => {
+                ui.set_elapsed(84.5);
+                ui.set_download_rail(Default::default());
+                ui.set_dock_waveform(DockWaveform {
+                    binding: ui.get_loudness_source_token(),
+                    ..ready.clone()
+                });
+                "Settled ready; verified waveform"
+            }
+            306 | 336 | 366 => {
+                ui.set_elapsed(84. + (tick - 246) as f32 / 60.);
+                "Desktop playing"
+            }
+            28..=32 | 58..=62 | 202..=252 | 274..=278 => "hold",
+            _ => {
+                tick += 1;
+                return true;
+            }
+        };
+        assert_eq!(toggles.get(), i32::from(tick >= 217));
+        assert_eq!(ui.get_seekbar_style(), PlaybackSeekStyle::CapsuleBars);
+        let file = format!("{index:03}.png");
+        frame(&ui).save(frames.join(&file)).unwrap();
+        writeln!(
+            events,
+            "{file}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{event}",
+            tick as f64 * 1000. / 60.,
+            ui.get_elapsed(),
+            ui.get_playing(),
+            ui.get_wants_pause(),
+            toggles.get(),
+            ui.get_download_rail().row_count(),
+            ui.get_waveform().row_count()
+        )
+        .unwrap();
+        index += 1;
+        tick += 1;
+        if tick == 367 {
+            println!("PASS synthetic waveform and recovery timeline; one Resume click");
+        }
+        tick <= 366
+    });
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let frames = std::path::PathBuf::from(args.next().expect("new frame directory"));
-    let narrow = args.next().is_some_and(|arg| arg == "--narrow");
+    let mode = args.next();
+    let narrow = mode.as_ref().is_some_and(|arg| arg == "--narrow");
+    let timeline = mode.is_some_and(|arg| arg == "--timeline");
     let width = if narrow { 950 } else { 1280 };
     std::fs::create_dir(&frames)?;
     let ui = AppWindow::new()?;
@@ -529,6 +695,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Timer::single_shot(Duration::from_millis(300), move || {
         let ui = weak.unwrap();
         assert_eq!(frame(&ui).dimensions(), (width, 685));
+        if timeline {
+            capture_timeline(&ui, frames);
+            return;
+        }
         let dock = if narrow { [235, 637, 715, 665] } else { DOCK };
         check_styles(&ui, &frames, dock);
         if narrow {

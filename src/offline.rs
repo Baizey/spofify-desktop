@@ -67,7 +67,14 @@ pub(crate) struct SavedProof {
     track_id: String,
     recording: Recording,
     audio_bytes: u64,
-    supplemental: Option<(u64, usize)>,
+    supplemental: Trailer,
+}
+
+#[derive(Debug)]
+enum Trailer {
+    Absent,
+    Invalid,
+    Frame(u64, usize),
 }
 
 impl SavedProof {
@@ -179,9 +186,9 @@ impl SavedContent {
         if !scoped() || !proof.current() {
             return SavedExtras::default();
         }
-        let Some((offset, len)) = proof.supplemental else {
+        let Trailer::Frame(offset, len) = proof.supplemental else {
             return SavedExtras {
-                waveform_absent: true,
+                waveform_absent: matches!(proof.supplemental, Trailer::Absent),
                 ..Default::default()
             };
         };
@@ -338,7 +345,9 @@ async fn online_media_with_store(
         .await;
         let source = match input {
             Ok((_, input)) => input.source,
-            Err(_) => AudioInput::online(api.media(session, id).await?).await?,
+            // Keep the nested HTTP/fence future out of the media worker's
+            // outer frame; unoptimized builds otherwise exhaust its stack.
+            Err(_) => AudioInput::online(Box::pin(api.media(session, id)).await?).await?,
         };
         Ok(OnlineMedia { source })
     })
@@ -1677,7 +1686,7 @@ struct OpenedEntry {
     header: Header,
     offset: u64,
     stat: Stat,
-    supplemental: Option<(u64, usize)>,
+    supplemental: Trailer,
 }
 
 fn open_entry_stamped(dir: &OwnedFd, name: &str, scope: &Scope) -> Result<OpenedEntry, Error> {
@@ -1718,9 +1727,13 @@ fn open_entry_stamped(dir: &OwnedFd, name: &str, scope: &Scope) -> Result<Opened
     if !supports_extras && trailing != 0 {
         return Err(Error::Damaged);
     }
-    let supplemental = (supports_extras
-        && (FRAME_PREFIX as u64 + 1..=(FRAME_PREFIX + MAX_BUNDLE) as u64).contains(&trailing))
-    .then_some((end, trailing as usize));
+    let supplemental = if !supports_extras {
+        Trailer::Absent
+    } else if (FRAME_PREFIX as u64 + 1..=(FRAME_PREFIX + MAX_BUNDLE) as u64).contains(&trailing) {
+        Trailer::Frame(end, trailing as usize)
+    } else {
+        Trailer::Invalid
+    };
     Ok(OpenedEntry {
         file,
         header,
@@ -2990,14 +3003,11 @@ mod tests {
         for trailing in [0, FRAME_PREFIX - 1, MAX_BUNDLE + FRAME_PREFIX + 1] {
             write.set_len((audio_end + trailing) as u64).unwrap();
             let input = store.read(&api, &session, id).unwrap();
+            let extras = input.source.saved_content().unwrap().read(&api, &session);
+            assert!(extras.waveform.is_none());
             assert!(
-                input
-                    .source
-                    .saved_content()
-                    .unwrap()
-                    .read(&api, &session)
-                    .waveform
-                    .is_none()
+                !extras.waveform_absent,
+                "an invalid trailer isn't a verified absence"
             );
             assert_eq!(fixture_payload(input), replacement);
             assert_eq!(store.list(&api, &session).unwrap(), [saved.clone()]);

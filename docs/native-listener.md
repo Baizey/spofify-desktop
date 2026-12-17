@@ -23,7 +23,7 @@ The track waveform GET and the offline bundle use the same v1 object. Desktop re
 
 The dock keeps up to 128 levels unchanged. For longer envelopes of length `N`, slot `i` covers `[floor(i*N/128), floor((i+1)*N/128))`. Desktop rounds `(7 * mean + max) / 8` half up to a byte for each slice, then divides by 255 for Slint. A brief transient can lift a quiet section without making it look as loud as a sustained one.
 
-The dock uses Plain for a settled unavailable result, a known absent offline product, or an incompatible known duration. This changes only the current track's paint, not the preferred style. A pending read, temporary failure or unknown duration does not establish absence. All-zero levels are a real waveform. Online playback from a download waits for the recording-bound display read when no waveform was saved.
+The dock uses Plain for a settled unavailable result, a known absent offline product, or an incompatible known duration. This changes only the current track's paint, not the preferred style. A pending read, temporary failure, damaged supplemental frame or unknown duration does not establish absence. Older settled `error`, `timeout` and `cancelled` responses are distinct from transport errors; the current server no longer emits those states. All-zero levels are a real waveform. Online playback from a download waits for the recording-bound display read when no waveform was saved.
 
 ## Remembered sign-in
 

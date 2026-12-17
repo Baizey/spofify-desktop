@@ -764,7 +764,7 @@ impl NativeV3 {
         }
         let detached = matches!(cx.mode, Mode::Detached);
         let (source, failure) = match load {
-            MediaLoad::Ready(s) if s.is_failed() => (None, LoadFailure::Interrupted),
+            MediaLoad::Ready(s) if s.is_failed() => (None, LoadFailure::Playback),
             MediaLoad::Ready(s) if !detached || !s.is_stream() => (Some(s), LoadFailure::Playback),
             MediaLoad::Ready(_) => (None, LoadFailure::Interrupted),
             MediaLoad::Failed(reason) => (None, reason),
@@ -1461,7 +1461,9 @@ impl NativeV3 {
             };
             if slot.source.as_ref().is_some_and(AudioInput::is_failed) {
                 slot.source = None;
-                slot.failed = Some((detached, LoadFailure::Interrupted));
+                // A failed stream is terminal, not a decoder waiting for bytes.
+                // Detached handoff is handled separately below.
+                slot.failed = Some((detached, LoadFailure::Playback));
             }
             if (a.phase == Phase::Waiting && is_current || !is_current)
                 && slot

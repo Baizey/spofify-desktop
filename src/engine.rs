@@ -1141,7 +1141,7 @@ impl Engine {
                         .is_some_and(|((before, _), (now, _))| before == now);
                 if !token.is_empty() && (same_room || current.as_deref() == Some(token.as_str())) {
                     match action {
-                        Action::Pause if !self.wants_pause() => (),
+                        Action::Pause if !self.can_pause() => (),
                         Action::Resume if self.wants_pause() => (),
                         _ => self.action(action),
                     }
@@ -1176,6 +1176,11 @@ impl Engine {
         if local_transport {
             self.drain_online_events(None);
         }
+    }
+    fn can_pause(&self) -> bool {
+        // A detached lease can't execute Pause, but the server still uses
+        // it to cancel a start admitted before the roster changed.
+        self.wants_pause() || (!self.local_transport() && self.online.projection.pending_start())
     }
     fn wants_pause(&self) -> bool {
         if !self.local_transport() {
