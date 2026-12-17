@@ -401,6 +401,47 @@ pub struct Waveform {
     pub integrated_loudness_lufs: Option<f64>,
 }
 
+/// Display evidence, not request progress. Only a settled response or a
+/// verified absence can replace the user's waveform with the plain rail.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DisplayWaveform {
+    #[default]
+    Unknown,
+    Unavailable,
+    Ready(Envelope),
+}
+
+impl From<Waveform> for DisplayWaveform {
+    fn from(wave: Waveform) -> Self {
+        use WaveformState::*;
+        match wave.state {
+            Ready => wave.envelope.map_or(Self::Unknown, Self::Ready),
+            Queued | Running => Self::Unknown,
+            Unavailable | Stale | Unsupported | Missing | Error | Timeout | Cancelled => {
+                Self::Unavailable
+            }
+        }
+    }
+}
+
+impl DisplayWaveform {
+    pub(crate) fn for_decoder(self, duration: Option<Duration>) -> Self {
+        let Self::Ready(envelope) = self else {
+            return self;
+        };
+        match duration {
+            Some(d) if !d.is_zero() && !envelope.bins.is_empty() => {
+                if envelope.matches_duration(d) {
+                    Self::Ready(envelope)
+                } else {
+                    Self::Unavailable
+                }
+            }
+            _ => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Envelope {
     pub frames: u64,

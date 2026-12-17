@@ -40,7 +40,10 @@ use crate::{
         },
     },
     audio_input::AudioInput,
-    media::saved::{self as extras, MAX_BUNDLE, SavedExtras},
+    media::{
+        DisplayWaveform,
+        saved::{self as extras, MAX_BUNDLE, SavedExtras},
+    },
     storage::{self as local_storage, DIR_FLAGS, FILE_FLAGS, PRIVATE_FILE, hex, hex_digest},
 };
 
@@ -137,10 +140,10 @@ impl SavedContent {
         api: &Api,
         session: &Session,
         duration: Duration,
-    ) -> Result<Option<crate::media::Waveform>, ApiError> {
+    ) -> Result<DisplayWaveform, ApiError> {
         let proof = &self.proof;
-        if !proof.scoped(api, session) || session.is_offline() {
-            return Ok(None);
+        if !proof.scoped(api, session) || session.is_offline() || duration.is_zero() {
+            return Ok(DisplayWaveform::Unknown);
         }
         let id = &proof.track_id;
         let before = crate::media::waveform(api, session, id).await?;
@@ -149,26 +152,38 @@ impl SavedContent {
             .as_ref()
             .is_some_and(|e| e.matches_duration(duration))
         {
-            return Ok(None);
+            // Non-ready responses and definitive timing mismatches have no
+            // samples to publish. Never skip recording proof for actual levels.
+            return Ok(DisplayWaveform::from(before).for_decoder(Some(duration)));
         }
         let body = api.offline_manifest(session, id).await?;
         let Ok(manifest) = Manifest::parse(&body, id) else {
-            return Ok(None);
+            return Ok(DisplayWaveform::Unknown);
         };
         if manifest.byte_length != proof.audio_bytes
             || Recording::from_validated_hex(&manifest.sha256) != proof.recording
         {
-            return Ok(None);
+            return Ok(DisplayWaveform::Unknown);
         }
         let after = crate::media::waveform(api, session, id).await?;
-        Ok((before == after).then_some(after))
+        Ok(if before == after {
+            after.into()
+        } else {
+            DisplayWaveform::Unknown
+        })
     }
 
     pub(crate) fn read(&self, api: &Api, session: &Session) -> SavedExtras {
         let proof = &self.proof;
         let scoped = || proof.scoped(api, session);
-        let Some((offset, len)) = proof.supplemental.filter(|_| scoped() && proof.current()) else {
+        if !scoped() || !proof.current() {
             return SavedExtras::default();
+        }
+        let Some((offset, len)) = proof.supplemental else {
+            return SavedExtras {
+                waveform_absent: true,
+                ..Default::default()
+            };
         };
         let mut frame = vec![0; len];
         if self.file.read_exact_at(&mut frame, offset).is_err() || !scoped() || !proof.current() {
@@ -2772,6 +2787,15 @@ mod tests {
         let wave = json(&details["waveform"].to_string());
         details["waveform"]["sourceGeneration"] = "changed".into();
         let changed = json(&details["waveform"].to_string());
+        let status = |state: &str| {
+            json(
+                &serde_json::json!({
+                    "version": 1, "trackId": id, "sourceGeneration": "src_1",
+                    "algorithmVersion": "energy-u8-v1", "state": state
+                })
+                .to_string(),
+            )
+        };
         let wire = Wire::new(vec![
             json(&bundle.to_string()),
             payload,
@@ -2782,9 +2806,12 @@ mod tests {
             json(&media(&"1".repeat(64), audio.len()).to_string()),
             wave.clone(),
             json(&media(&hash, audio.len() + 1).to_string()),
-            wave,
+            wave.clone(),
             json(&manifest.to_string()),
             changed,
+            status("queued"),
+            status("missing"),
+            wave,
         ]);
         let api = wire.api();
         let session = api.test_session();
@@ -2798,34 +2825,52 @@ mod tests {
             .source
             .saved_content()
             .unwrap();
-        assert!(saved.read(&api, &session).waveform.is_none());
+        assert!(saved.read(&api, &session).waveform_absent);
         assert!(saved.retirement_events().unwrap().is_some());
         let other =
             api.test_session_for("other", std::time::Instant::now() + Duration::from_secs(60));
-        assert!(
+        assert_eq!(
             saved
                 .display_waveform(&api, &other, Duration::from_secs(1))
                 .await
-                .unwrap()
-                .is_none()
+                .unwrap(),
+            DisplayWaveform::Unknown
         );
         session.set_offline(true);
-        assert!(
+        assert_eq!(
             saved
                 .display_waveform(&api, &session, Duration::from_secs(1))
                 .await
-                .unwrap()
-                .is_none()
+                .unwrap(),
+            DisplayWaveform::Unknown
         );
         session.set_offline(false);
         let read = || saved.display_waveform(&api, &session, Duration::from_secs(1));
+        let DisplayWaveform::Ready(wave) = read().await.unwrap() else {
+            panic!("expected verified waveform")
+        };
+        assert_eq!(wave.bins, [20, 85, 200, 25]);
+        for reason in [
+            "wrong recording",
+            "wrong byte length",
+            "changed analysis",
+            "queued",
+        ] {
+            assert_eq!(read().await.unwrap(), DisplayWaveform::Unknown, "{reason}");
+        }
         assert_eq!(
-            read().await.unwrap().unwrap().envelope.unwrap().bins,
-            [20, 85, 200, 25]
+            read().await.unwrap(),
+            DisplayWaveform::Unavailable,
+            "missing"
         );
-        assert!(read().await.unwrap().is_none(), "wrong recording");
-        assert!(read().await.unwrap().is_none(), "wrong byte length");
-        assert!(read().await.unwrap().is_none(), "changed analysis");
+        assert_eq!(
+            saved
+                .display_waveform(&api, &session, Duration::from_secs(5))
+                .await
+                .unwrap(),
+            DisplayWaveform::Unavailable,
+            "timing mismatch"
+        );
         assert!(
             saved.read(&api, &session).waveform.is_none(),
             "display only"

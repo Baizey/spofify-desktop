@@ -142,6 +142,7 @@ pub(super) struct Online {
     claim_pending: Option<PendingClaim>,
     picker_transfer: Option<PickerTransfer>,
     clock_offset_ms: Option<i64>,
+    pub(super) result_status: &'static str,
     pub native: native::NativeV3,
     primary: Option<(native::MediaRequest, tokio::task::JoinHandle<()>)>,
     preview: Option<(native::MediaRequest, tokio::task::JoinHandle<()>)>,
@@ -236,17 +237,33 @@ impl Online {
         self.reachable_output()
             .is_some_and(|row| row.device_id == device)
     }
-    pub fn wants_pause(&self) -> bool {
-        // A disconnected owner can retain its lease and cursor for reattachment.
-        // Expose Resume without changing that canonical intent or starting audio.
-        self.reachable_output().is_some()
-            && self.claim_pending.as_ref().map_or_else(
-                || {
-                    self.native.can_defer_trial_pause()
-                        || self.visible().is_some_and(|p| p.cursor.desired_playing)
-                },
-                |pending| pending.target.desired_playing,
-            )
+    fn server_time_ms(&self) -> Option<u64> {
+        self.clock_offset_ms
+            .map(|offset| now_ms().saturating_add_signed(offset))
+    }
+    pub fn wants_pause(&self, device: &str) -> bool {
+        // A reserved lease is not a selection. Failed execution doesn't change
+        // the canonical cursor either; offer Resume on the still-bound output.
+        let Some(output) = self.reachable_output() else {
+            return false;
+        };
+        if let Some(pending) = &self.claim_pending {
+            return pending.target.desired_playing;
+        }
+        if self.native.can_defer_trial_pause() {
+            return true;
+        }
+        let Some(state) = self.visible().filter(|p| p.cursor.desired_playing) else {
+            return false;
+        };
+        if self.projection.transport_pending() {
+            return true;
+        }
+        if output.device_id == device {
+            self.native.failure(&state.cursor).is_none()
+        } else {
+            !self.projection.remote_stalled(self.server_time_ms())
+        }
     }
     pub fn cancel_loads(&mut self) {
         self.interrupted_route = None;
@@ -512,6 +529,7 @@ impl Engine {
             .map(|pending| pending.origin);
         self.online.picker_transfer = None;
         self.online.clock_offset_ms = None;
+        self.online.result_status = "";
         self.online.repair_sent = false;
         self.online.refresh_at = None;
         if let Some(generation) = departed {
@@ -630,6 +648,7 @@ impl Engine {
                 }
                 self.cancel_play_start(None);
                 self.online.gap = false;
+                self.online.result_status = "";
                 self.online.repair_sent = false;
                 self.online.refresh_at = None;
                 self.online.claim_pending = None;
@@ -695,6 +714,9 @@ impl Engine {
                         self.repair(generation);
                         self.drive_native(NativeEvent::Tick);
                     } else if outcome.applied() && self.online.projection.revision() == revision {
+                        if cursor_changed {
+                            self.online.result_status = "";
+                        }
                         if cursor_changed
                             || command.as_ref().is_some_and(|c| interrupts_play(&c.action))
                         {
@@ -761,12 +783,12 @@ impl Engine {
                 }
             }
             EventKind::Observation(update) => {
-                if self
-                    .online
-                    .projection
-                    .apply_observation(update)
-                    .needs_sync()
-                {
+                let playing = update.observation.status == socket::ObservationStatus::Playing;
+                let outcome = self.online.projection.apply_observation(update);
+                if outcome.applied() && playing {
+                    self.online.result_status = "";
+                }
+                if outcome.needs_sync() {
                     self.online.gap = true;
                     self.repair(generation);
                     self.drive_native(NativeEvent::Tick);
@@ -774,12 +796,16 @@ impl Engine {
             }
             EventKind::Ownership(update) => {
                 let owned = self.online.owns_output(&self.device_id);
+                let reachable = self.online.reachable_output().is_some();
                 let outcome = self.online.projection.apply_ownership(update);
                 if outcome.needs_sync() {
                     self.online.gap = true;
                     self.repair(generation);
                 }
                 if outcome.applied() {
+                    if reachable != self.online.reachable_output().is_some() {
+                        self.online.result_status = "";
+                    }
                     self.update_bulk_device();
                     let owns = self.online.owns_output(&self.device_id);
                     if owned && !owns {
@@ -824,6 +850,7 @@ impl Engine {
                     self.online.projection.pending_action(&result.id),
                     Some(socket::Action::Select { .. })
                 );
+                let current = self.online.projection.current_result(&result);
                 let applied = self.online.projection.apply_result(result.clone());
                 if let Some(pending) = self.online.picker_transfer.as_mut()
                     && pending.id == result.id
@@ -842,8 +869,8 @@ impl Engine {
                         self.online.picker_transfer = None;
                     }
                 }
-                if applied {
-                    self.action_status = match result.status {
+                if applied && current {
+                    self.online.result_status = match result.status {
                         socket::ResultStatus::Failed | socket::ResultStatus::Unavailable
                             if is_select =>
                         {
@@ -1243,6 +1270,7 @@ impl Engine {
                                 pending
                             });
                         self.action_status = "";
+                        self.online.result_status = "";
                     }
                     Err(_) => self.action_status = "Playback command was not sent.",
                 }
@@ -1325,6 +1353,7 @@ impl Engine {
                     self.begin_play_start(generation, start, true);
                 }
                 self.action_status = "";
+                self.online.result_status = "";
             }
             Err(_) => self.action_status = "Playback command was not sent.",
         }
@@ -1848,17 +1877,15 @@ impl Engine {
             .projection
             .owner()
             .and_then(|o| o.device_id.as_deref());
+        // The picker's accessible description, glyph and selected row all
+        // describe the shared output, even while private audio is active.
         let active = self.online.reachable_output().filter(|_| live);
         p.output_glyph = active.map_or("neutral-output", |d| device_kind_glyph(d.device_kind));
-        p.output = if self.online.detached {
-            "This desktop".into()
-        } else {
-            match active {
-                Some(d) => d.name.clone(),
-                None if !live => "Output unavailable".into(),
-                None if owner.is_some() => "Output disconnected".into(),
-                None => "No output selected".into(),
-            }
+        p.output = match active {
+            Some(d) => d.name.clone(),
+            None if !live => "Output unavailable".into(),
+            None if owner.is_some() => "Output disconnected".into(),
+            None => "No output selected".into(),
         };
         p.devices = self
             .online
@@ -1899,11 +1926,7 @@ impl Engine {
             socket::Repeat::All => "all",
             socket::Repeat::One => "one",
         };
-        p.wants_pause = if self.online.detached {
-            cursor.desired_playing
-        } else {
-            self.online.wants_pause()
-        };
+        p.wants_pause = self.wants_pause();
         p.transport = !self.online.reconciling_claim()
             && (live || self.online.detached)
             && pos.is_some()
@@ -1951,13 +1974,16 @@ impl Engine {
         if self.online.detached || self.online.owns_output(&self.device_id) {
             // The projected cursor can move before the native pause/seek echo.
             // A confirmed live input or failed admission ends the handover.
+            let failure = self.online.native.failure(cursor);
             p.awaiting_input = self.online.claim_pending.is_none()
-                && self.online.native.failure(cursor).is_none()
+                && failure.is_none()
                 && self
                     .audio
                     .as_ref()
                     .is_some_and(|audio| !self.online.native.matches_playback(cursor, audio));
-            if let Some(failure) = self.online.native.failure(cursor) {
+            if let Some(failure) = failure
+                && (self.online.detached || !self.online.projection.transport_pending())
+            {
                 p.status = match failure {
                     native::LoadFailure::Output => "Audio output is unavailable on this desktop.",
                     native::LoadFailure::Media => "Audio could not be loaded.",
@@ -1980,20 +2006,20 @@ impl Engine {
                 }
                 let facts = audio.facts();
                 p.elapsed = facts.elapsed;
-                p.playing = facts.playing;
+                p.playing = failure.is_none() && facts.playing;
                 if facts.duration > 0.0 {
                     p.duration = facts.duration;
                 }
             }
         } else if live {
-            let time = self
-                .online
-                .clock_offset_ms
-                .map(|offset| now_ms().saturating_add_signed(offset));
+            let time = self.online.server_time_ms();
             if let Some(actual) = self.online.projection.remote_playback(time) {
                 p.playing = actual.playing();
                 p.elapsed = actual.position_ms as f64 / 1000.0;
-                if p.status.is_empty() && actual.status == Some(socket::ObservationStatus::Failed) {
+                if cursor.desired_playing
+                    && p.status.is_empty()
+                    && actual.status == Some(socket::ObservationStatus::Failed)
+                {
                     p.status = "Playback could not start on the selected device.";
                 }
             }
@@ -2400,6 +2426,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_play_does_not_preview_on_an_ineligible_owner_or_race_a_handoff() {
+        let (mut e, mut peer, mut pcm) = start_fixture();
+        let mut room = roster_snapshot(&e, Some("phone"), 2);
+        room.devices[1].can_play = false;
+        peer.set_opening_snapshot(&room, false);
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(room.clone()))));
+        assert!(e.player_view().devices.iter().all(|d| !d.selected));
+        e.action(Action::Play {
+            selection: player::Selection::Track {
+                track: player::TrackRef {
+                    id: "cached".into(),
+                    ..Default::default()
+                },
+                context: None,
+                ordered_track_ids: None,
+            },
+            shuffle: false,
+        });
+        let play = next_command(&mut peer).unwrap();
+        assert_eq!(play["action"]["type"], "play");
+        assert_eq!(play["action"]["selection"]["track"]["id"], "cached");
+        assert!(e.online.native.trial_id().is_none());
+        assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+        room.owner.device_id = Some("laptop".into());
+        room.owner.generation = 3;
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(room))));
+        e.tick_with_event(Some(receipt(&play, 2, socket::ResultStatus::Unavailable)));
+        let view = e.player_view();
+        assert_eq!(view.output, "laptop");
+        assert!(!view.playing && !view.wants_pause && view.status.is_empty());
+        assert!(next_command(&mut peer).is_none());
+        assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+    }
+
+    #[tokio::test]
     async fn ambiguous_unavailable_and_disconnect_do_not_replay_over_handoff() {
         for status in [None, Some(socket::ResultStatus::Unavailable)] {
             let (mut e, mut peer, mut pcm) = start_fixture();
@@ -2417,7 +2478,7 @@ mod tests {
             let handoff = roster_snapshot(&e, Some("laptop"), 3);
             e.tick_with_event(Some(start_event(EventKind::Snapshot(handoff))));
             assert!(next_command(&mut peer).is_none());
-            assert!(!e.player_view().status.contains("Audio"));
+            assert!(e.player_view().status.is_empty());
             assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
         }
     }
@@ -2529,6 +2590,7 @@ mod tests {
         let (mut e, mut peer, _) = start_fixture();
         e.local_read_slot = Arc::new(tokio::sync::Semaphore::new(0));
         let mut remote = roster_snapshot(&e, Some("phone"), 2);
+        remote.player.cursor.desired_playing = true;
         remote.observation = Some(socket::Observation {
             key: remote.player.cursor.key,
             occurrence: remote.player.cursor.occurrence.clone(),
@@ -2598,6 +2660,7 @@ mod tests {
             let request = e.online.primary.as_ref().unwrap().0.clone();
             e.complete_online(request, source);
             assert_eq!(e.player_view().status, expected);
+            assert!(!e.player_view().wants_pause && !e.player_view().playing);
         }
     }
 
@@ -2719,7 +2782,7 @@ mod tests {
                 2,
             ))))
             .unwrap();
-        e.command(crate::engine::Command::GuardedToggle(old_token).scoped(e.epoch));
+        e.command(crate::engine::Command::toggle(old_token, true).scoped(e.epoch));
         let pause = peer.read().unwrap();
         assert_eq!(pause["action"]["type"], "pause");
         assert_eq!(pause["basis"]["occurrence"], "real-visit");
@@ -3620,7 +3683,7 @@ mod tests {
         if !drops {
             assert!(e.online_generation().is_some());
         }
-        e.command(crate::engine::Command::GuardedToggle(room).scoped(e.epoch));
+        e.command(crate::engine::Command::toggle(room, true).scoped(e.epoch));
         assert!(!e.audio.as_ref().unwrap().facts().playing);
         assert!(!e.wants_pause());
         assert!(samples.by_ref().take(320).all(|v| v == 0.0));
@@ -3643,6 +3706,166 @@ mod tests {
     #[tokio::test]
     async fn disconnected_opening_snapshot_does_not_retire_private_playback() {
         hello_then_local_pause(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn failed_native_visit_restarts_only_after_one_explicit_resume_echo() {
+        let (mut e, mut peer, mut pcm) = start_fixture();
+        e.local_read_slot = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut room = roster_snapshot(&e, Some("owner"), 1);
+        room.player.cursor.desired_playing = true;
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(room.clone()))));
+        let failed = e.online.primary.as_ref().unwrap().0.clone();
+        e.complete_online(
+            failed.clone(),
+            native::MediaLoad::Failed(native::LoadFailure::Output),
+        );
+        let view = e.player_view();
+        assert!(!view.wants_pause && !view.status.is_empty());
+        e.command(
+            crate::engine::Command::toggle(view.room_token, view.wants_pause).scoped(e.epoch),
+        );
+        let resume = next_command(&mut peer).unwrap();
+        assert_eq!(resume["action"]["type"], "resume");
+        assert!(e.player_view().status.is_empty());
+        assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+        let echo = socket::StateUpdate {
+            generation: 1,
+            revision: 3,
+            delta: socket::PlayerDelta {
+                cursor: Some(room.player.cursor),
+                ..Default::default()
+            },
+            command: Some(serde_json::from_value(resume).unwrap()),
+        };
+        e.tick_with_event(Some(start_event(EventKind::State(echo.clone()))));
+        let fresh = e.online.primary.as_ref().unwrap().0.clone();
+        assert_ne!(fresh, failed);
+        e.complete_online(fresh, Some(wav().into()));
+        assert!(pcm.by_ref().take(80).any(|s| s != 0.0));
+        let run = e.audio.as_ref().unwrap().run_identity();
+        e.tick_with_event(Some(start_event(EventKind::State(echo))));
+        assert_eq!(e.audio.as_ref().unwrap().run_identity(), run);
+        assert!(next_command(&mut peer).is_none());
+        let view = e.player_view();
+        assert!(view.playing && view.wants_pause && view.status.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_remote_visit_offers_resume_without_taking_a_live_output() {
+        let (mut e, mut peer, mut pcm) = start_fixture();
+        let mut room = roster_snapshot(&e, Some("phone"), 2);
+        room.player.cursor.desired_playing = true;
+        room.player.cursor.position_ms = 84_000;
+        room.observation = Some(socket::Observation {
+            key: 1,
+            occurrence: Some("original".into()),
+            position_ms: 84_000,
+            status: socket::ObservationStatus::Failed,
+            sampled_at_ms: now_ms(),
+        });
+        peer.set_opening_snapshot(&room, false);
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(room.clone()))));
+        e.tick_with_event(Some(start_event(EventKind::SampleClock(
+            socket::SampleClock {
+                offset_ms: Some(0),
+                rtt_ms: None,
+            },
+        ))));
+        let view = e.player_view();
+        assert_eq!(view.output, "phone");
+        e.online.clock_offset_ms = None;
+        assert!(!e.player_view().wants_pause && e.player_view().status.is_empty());
+        assert!(view.devices.iter().any(|d| d.id == "phone" && d.selected));
+        assert_eq!(view.elapsed, 84.0);
+        assert_eq!(
+            view.status,
+            "Playback could not start on the selected device."
+        );
+        assert!(!view.playing && !view.wants_pause && view.control);
+        // Failure text expires. It is not evidence that the visit resumed.
+        e.online.clock_offset_ms = Some(11_000);
+        assert!(e.player_view().status.is_empty());
+        assert!(!e.wants_pause());
+        e.command(
+            crate::engine::Command::toggle(view.room_token, view.wants_pause).scoped(e.epoch),
+        );
+        let resume = next_command(&mut peer).unwrap();
+        assert_eq!(resume["action"]["type"], "resume");
+        assert_eq!(resume["basis"]["occurrence"], "original");
+        assert!(e.player_view().wants_pause && !e.player_view().playing);
+        assert_eq!(e.player_view().output, "phone");
+        assert!(next_command(&mut peer).is_none());
+        assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+    }
+
+    #[tokio::test]
+    async fn dropped_mobile_keeps_only_the_checkpoint_until_the_explicit_resume_grant() {
+        let (mut e, mut peer, mut pcm) = start_fixture();
+        e.local_read_slot = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut room = roster_snapshot(&e, Some("phone"), 2);
+        room.player.cursor.desired_playing = true;
+        room.observation = Some(socket::Observation {
+            key: 1,
+            occurrence: Some("original".into()),
+            position_ms: 400,
+            sampled_at_ms: now_ms(),
+            status: socket::ObservationStatus::Playing,
+        });
+        peer.set_opening_snapshot(&room, false);
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(room.clone()))));
+        e.online.clock_offset_ms = Some(0);
+        assert!(e.player_view().playing);
+        e.online.clock_offset_ms = Some(11_000);
+        let stale = e.player_view();
+        assert!(!stale.playing && !stale.wants_pause);
+        assert_eq!(stale.output, "phone", "staleness does not revoke a lease");
+        e.online.clock_offset_ms = Some(0);
+        let mut failed = socket::ObservationUpdate {
+            generation: 2,
+            revision: 2,
+            observation: room.observation.take().unwrap(),
+        };
+        failed.observation.status = socket::ObservationStatus::Failed;
+        failed.observation.position_ms = 0;
+        e.tick_with_event(Some(start_event(EventKind::Observation(failed.clone()))));
+        room.devices.retain(|d| d.device_id != "phone");
+        e.tick_with_event(Some(start_event(EventKind::Ownership(socket::Ownership {
+            owner: room.owner.clone(),
+            devices: room.devices.clone(),
+        }))));
+        e.tick_with_event(Some(start_event(EventKind::Observation(failed))));
+        let view = e.player_view();
+        assert!(view.status.is_empty() && !view.playing && !view.wants_pause);
+        assert_eq!(view.elapsed, 0.4);
+        assert_eq!(view.output, "Output disconnected");
+        assert_eq!(view.output_glyph, "neutral-output");
+        assert!(view.devices.iter().all(|d| !d.selected));
+        assert_eq!(e.online.projection.confirmed(), Some(&room.player));
+        assert!(next_command(&mut peer).is_none());
+        e.command(
+            crate::engine::Command::toggle(view.room_token, view.wants_pause).scoped(e.epoch),
+        );
+        let resume = next_command(&mut peer).unwrap();
+        assert_eq!(resume["action"]["type"], "resume");
+        assert_eq!(resume["basis"]["generation"], 2);
+        assert!(e.online.primary.is_none());
+        assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+        room.owner.generation = 3;
+        room.owner.device_id = Some(e.device_id.clone());
+        room.revision += 1;
+        room.player.cursor.position_ms = 400;
+        peer.set_owner_generation(Some(3));
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(room.clone()))));
+        let request = e.online.primary.as_ref().unwrap().0.clone();
+        e.complete_online(request, Some(wav().into()));
+        assert!(pcm.by_ref().take(80).any(|s| s != 0.0));
+        let run = e.audio.as_ref().unwrap().run_identity();
+        assert!(e.player_view().elapsed >= 0.4);
+        e.tick_with_event(Some(receipt(&resume, 3, socket::ResultStatus::Applied)));
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(room))));
+        assert_eq!(e.audio.as_ref().unwrap().run_identity(), run);
+        assert!(next_command(&mut peer).is_none());
     }
 
     #[tokio::test]
@@ -3692,11 +3915,26 @@ mod tests {
                 },
             }))
         };
-        e.tick_with_event(ownership(false));
+        let loading = e.player_view();
+        peer.events.try_send(ownership(false).unwrap()).unwrap();
+        e.command(
+            crate::engine::Command::toggle(loading.room_token, loading.wants_pause).scoped(e.epoch),
+        );
+        assert!(
+            next_command(&mut peer).is_none(),
+            "queued Pause must not become Resume"
+        );
         let view = e.player_view();
         assert!(view.control && !view.wants_pause && !view.playing);
         assert_eq!(e.online.projection.confirmed(), Some(&snap.player));
-        e.tick_with_event(ownership(true));
+        peer.events.try_send(ownership(true).unwrap()).unwrap();
+        e.command(
+            crate::engine::Command::toggle(view.room_token, view.wants_pause).scoped(e.epoch),
+        );
+        assert!(
+            next_command(&mut peer).is_none(),
+            "queued Resume must not pause a rebind"
+        );
         assert!(
             e.player_view().wants_pause,
             "same-generation rebind restores Pause"
@@ -3705,7 +3943,7 @@ mod tests {
         assert!(std::iter::from_fn(|| peer.read()).all(|frame| frame.get("action").is_none()));
 
         let token = e.player_view().room_token;
-        e.command(crate::engine::Command::GuardedToggle(token).scoped(e.epoch));
+        e.command(crate::engine::Command::toggle(token, false).scoped(e.epoch));
         let sent: Vec<_> = std::iter::from_fn(|| peer.read())
             .filter(|f| f.get("action").is_some())
             .collect();
@@ -3978,7 +4216,7 @@ mod tests {
         e.tick();
         let detached_room = e.player_view().room_token;
         if !idle && !interrupted {
-            e.command(crate::engine::Command::GuardedToggle(detached_room.clone()).scoped(e.epoch));
+            e.command(crate::engine::Command::toggle(detached_room.clone(), false).scoped(e.epoch));
         }
         let (portable, task) = e.online.primary.as_ref().unwrap();
         let portable = portable.clone();
@@ -4170,9 +4408,11 @@ mod tests {
         let stream =
             AudioInput::completed_stream(std::fs::File::open(path).unwrap(), bytes.len() as u64);
         e.complete_online(online, Some(stream));
-        e.command(crate::engine::Command::GuardedToggle(detached_room).scoped(e.epoch));
+        e.command(crate::engine::Command::toggle(detached_room, false).scoped(e.epoch));
         assert!(std::iter::from_fn(|| peer.read()).all(|frame| frame.get("action").is_none()));
-        e.command(crate::engine::Command::GuardedToggle(view.room_token).scoped(e.epoch));
+        e.command(
+            crate::engine::Command::toggle(view.room_token, view.wants_pause).scoped(e.epoch),
+        );
         let frame = std::iter::from_fn(|| peer.read())
             .find(|frame| frame["action"]["type"] == "resume")
             .unwrap();

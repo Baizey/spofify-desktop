@@ -75,6 +75,9 @@ pub(crate) struct Projection {
     needs_sync: bool,
     pending_clock: PendingClock,
     awaiting_toggle_sample: bool,
+    // Like the server's checkpoint, this survives a roster-only detach but
+    // carries no status, clock or authority to run a decoder.
+    measured_position_ms: Option<u64>,
 }
 
 impl Projection {
@@ -82,25 +85,44 @@ impl Projection {
         self.confirmed.as_ref().map(|s| &s.player)
     }
 
-    /// For the UI only. A speculative visit has a queue key but no occurrence;
-    /// never use this state as a local claim, report, or native execution plan.
     /// Most recent accepted actual position for the confirmed visit. Pending
     /// controller intent must not leak into the isolated playback cursor.
     pub(crate) fn confirmed_position_ms(&self) -> Option<u64> {
         let room = self.confirmed.as_ref()?;
-        let cursor = &room.player.cursor;
-        let position = room
-            .observation
-            .as_ref()
-            .filter(|sample| valid_observation(sample, cursor))
-            .map_or(cursor.position_ms, |sample| sample.position_ms);
+        let position = self
+            .measured_position_ms
+            .unwrap_or(room.player.cursor.position_ms);
         Some(
             duration_ms(room.player.current()?).map_or(position, |duration| position.min(duration)),
         )
     }
 
+    /// For the UI only. A speculative visit has a queue key but no occurrence;
+    /// never use this state as a local claim, report, or native execution plan.
     pub(crate) fn projected(&self) -> Option<&State> {
         self.projected.as_ref().or_else(|| self.confirmed())
+    }
+
+    pub(crate) fn transport_pending(&self) -> bool {
+        self.pending_clock != PendingClock::Observed
+    }
+
+    /// Expiring the error label or resetting the clock isn't a successful
+    /// start. Only a new intent or observation supersedes a failed visit.
+    pub(crate) fn remote_stalled(&self, server_time_ms: Option<u64>) -> bool {
+        self.confirmed
+            .as_ref()
+            .and_then(|s| s.observation.as_ref())
+            .is_some_and(|obs| {
+                matches!(
+                    obs.status,
+                    ObservationStatus::Failed
+                        | ObservationStatus::Paused
+                        | ObservationStatus::Stopped
+                ) || server_time_ms
+                    .and_then(|now| now.checked_sub(obs.sampled_at_ms))
+                    .is_some_and(|age| age >= OBSERVATION_FRESH_MS)
+            })
     }
 
     /// Pause and Resume invalidate Playing without choosing a new position.
@@ -264,6 +286,7 @@ impl Projection {
         {
             frame.observation = None;
         }
+        self.measured_position_ms = frame.observation.as_ref().and_then(measured_position);
         self.confirmed = Some(frame);
         self.awaiting_toggle_sample = false;
         self.attached = true;
@@ -324,6 +347,7 @@ impl Projection {
         if cursor_changed {
             // Seek/Pause can change execution without changing the occurrence.
             current.observation = None;
+            self.measured_position_ms = None;
             self.awaiting_toggle_sample = toggle;
         }
         self.reflect(frame.command.as_ref(), frame.revision);
@@ -346,6 +370,19 @@ impl Projection {
 
     pub(crate) fn pending_action(&self, id: &str) -> Option<&Action> {
         self.pending.iter().find(|p| p.id == id).map(|p| &p.action)
+    }
+
+    /// A late receipt still retires its prediction, but cannot paint a failure
+    /// over a newer action, committed state, or handoff.
+    pub(crate) fn current_result(&self, result: &CommandResult) -> bool {
+        self.confirmed.as_ref().is_some_and(|room| {
+            command_counter(&room.connection_id, &result.id) == Some(self.last_counter)
+                && result.revision >= room.revision
+                && self
+                    .pending
+                    .iter()
+                    .any(|p| p.id == result.id && p.basis.generation == room.owner.generation)
+        })
     }
 
     /// True only for newly received non-stale terminal results. The state
@@ -387,6 +424,9 @@ impl Projection {
         }
         // WebSocket orders observations. Sample timestamps can step backwards
         // on clock re-estimation; they are not sequence numbers.
+        if let Some(position) = measured_position(&frame.observation) {
+            self.measured_position_ms = Some(position);
+        }
         current.observation = Some(frame.observation);
         self.awaiting_toggle_sample = false;
         Apply::Applied
@@ -404,13 +444,11 @@ impl Projection {
         if self.needs_sync || self.pending_clock != PendingClock::Observed {
             return Some(display);
         }
+        if let Some(position) = self.confirmed_position_ms() {
+            display.position_ms = position;
+        }
         if let Some(obs) = &confirmed.observation {
-            let duration = player
-                .queue
-                .iter()
-                .find(|r| r.key == obs.key)
-                .and_then(duration_ms);
-            display.position_ms = duration.map_or(obs.position_ms, |ms| ms.min(obs.position_ms));
+            let duration = player.current().and_then(duration_ms);
             if let Some(age) = server_time_ms.and_then(|now| now.checked_sub(obs.sampled_at_ms)) {
                 if age < OBSERVATION_FRESH_MS {
                     display.status = Some(obs.status);
@@ -512,6 +550,14 @@ fn owner_present(owner: &Owner, roster: &[Device]) -> bool {
         .device_id
         .as_ref()
         .is_some_and(|id| crate::socket::playable_device(roster, id).is_some())
+}
+
+fn measured_position(obs: &Observation) -> Option<u64> {
+    (!matches!(
+        obs.status,
+        ObservationStatus::Loading | ObservationStatus::Failed
+    ))
+    .then_some(obs.position_ms)
 }
 
 fn valid_observation(obs: &Observation, cursor: &Cursor) -> bool {

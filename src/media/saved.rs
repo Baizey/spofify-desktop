@@ -17,6 +17,8 @@ const MAX_SAVED_ARTWORK: usize = 1024 * 1024;
 #[derive(Default)]
 pub(crate) struct SavedExtras {
     pub(crate) waveform: Option<Waveform>,
+    // Default extras also represent temporary read errors and retired files.
+    pub(crate) waveform_absent: bool,
     pub(crate) lyrics: Option<Lyrics>,
     pub(crate) artwork: Option<Artwork>,
 }
@@ -78,6 +80,7 @@ pub(crate) fn decode_extras(body: &[u8], id: &str) -> SavedExtras {
     };
     SavedExtras {
         waveform: wire.waveform.and_then(|raw| ready_waveform(raw, id)),
+        waveform_absent: wire.waveform.is_none(),
         lyrics: wire
             .lyrics
             .and_then(|raw| saved_lyrics(raw, id))

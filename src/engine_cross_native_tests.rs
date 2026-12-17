@@ -684,6 +684,77 @@ async fn desktop_cross_native_play_and_handoff() {
     // the selected device, fresh Playing observation, and stopped local PCM.
     std::fs::File::create_new(control.join("cross-rust-asserted"))
         .expect("signal completed Desktop handoff checks to the paired fixture");
+
+    // Opt in only with a paired runner that closes Android's socket after the
+    // marker and keeps Go alive for Desktop's subsequent explicit Resume.
+    if env::var("SPOFIFY_V3_RECOVER_AFTER_HANDOFF").as_deref() != Ok("1") {
+        return;
+    }
+    let (toggle, checkpoint) = desktop
+        .until(15, "Android roster departure", |d| {
+            d.assert_silent();
+            assert_eq!(d.engine.online_generation(), Some(binding));
+            let room_state = &d.engine.online.projection;
+            assert_eq!(room_state.session_id(), Some(room.as_str()));
+            let owner = room_state.owner()?;
+            assert_eq!(
+                owner.generation,
+                initial_owner + 1,
+                "missed the reserved lease"
+            );
+            assert_eq!(owner.device_id.as_deref(), Some(peer.as_str()));
+            let view = d.engine.player_view();
+            if view
+                .devices
+                .iter()
+                .any(|row| row.id == peer.as_str() && row.can_play)
+            {
+                return None;
+            }
+            assert!(view.control && !view.playing && !view.wants_pause);
+            assert!(view.status.is_empty() && view.devices.iter().all(|row| !row.selected));
+            assert_eq!(view.output, "Output disconnected");
+            let checkpoint = room_state.confirmed_position_ms()?;
+            assert!(checkpoint >= 5_000);
+            Some((
+                super::Command::toggle(view.room_token, view.wants_pause),
+                checkpoint,
+            ))
+        })
+        .await;
+    desktop.engine.command(toggle.scoped(desktop.engine.epoch));
+    desktop.assert_silent();
+    desktop
+        .until(8, "Desktop Resume from Android checkpoint", |d| {
+            assert_eq!(d.engine.online_generation(), Some(binding));
+            let shared = &d.engine.online.projection;
+            assert_eq!(shared.session_id(), Some(room.as_str()));
+            if !d.engine.online.owns_output(&device) {
+                d.assert_silent();
+                return None;
+            }
+            assert_eq!(shared.owner()?.generation, initial_owner + 2);
+            let cursor = &shared.confirmed()?.cursor;
+            assert_eq!(
+                (cursor.key, &cursor.occurrence),
+                (visit.key, &visit.occurrence)
+            );
+            assert_eq!(cursor.position_ms, checkpoint);
+            assert!(cursor.desired_playing);
+            if !d.pcm.by_ref().take(PCM_BLOCK).any(|s| s.abs() > 0.001) {
+                return None;
+            }
+            let view = d.engine.player_view();
+            assert!(view.status.is_empty() && view.playing && view.wants_pause);
+            assert!(view.elapsed >= checkpoint as f64 / 1000.0);
+            assert!(
+                view.devices
+                    .iter()
+                    .any(|row| row.id == device.as_str() && row.selected)
+            );
+            Some(())
+        })
+        .await;
 }
 
 mod seek {

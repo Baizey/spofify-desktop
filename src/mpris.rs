@@ -28,6 +28,7 @@ struct View {
     title: String,
     duration_us: i64,
     playing: bool,
+    wants_pause: bool,
     control: bool,
     skip: bool,
     seek: bool,
@@ -183,6 +184,11 @@ impl Player {
     }
     fn send(&self, action: Action) -> fdo::Result<()> {
         let v = self.current().0;
+        let action = match action {
+            Action::Toggle if v.wants_pause => Action::Pause,
+            Action::Toggle => Action::Play,
+            other => other,
+        };
         let permitted = match action {
             Action::Next | Action::Previous => v.skip,
             Action::Seek(_) => v.seek,
@@ -444,6 +450,7 @@ pub fn attach(
                     title: ui.get_now_title().into(),
                     duration_us,
                     playing: ui.get_playing(),
+                    wants_pause: ui.get_wants_pause(),
                     control: available && ui.get_can_control(),
                     skip: available && ui.get_remote_controls(),
                 },
@@ -472,21 +479,11 @@ pub fn attach(
             {
                 continue;
             }
-            match tap.action {
-                Action::Toggle if next.control && tap.room_token == next.room_token => {
-                    dispatch(
-                        &ui,
-                        Command::GuardedToggle(tap.room_token).scoped(tap.epoch),
-                    );
-                }
-                _ => {
-                    if let Some(action) = tap.guarded_action(&next, pos) {
-                        dispatch(
-                            &ui,
-                            Command::Guarded(tap.room_token, action).scoped(tap.epoch),
-                        );
-                    }
-                }
+            if let Some(action) = tap.guarded_action(&next, pos) {
+                dispatch(
+                    &ui,
+                    Command::Guarded(tap.room_token, action).scoped(tap.epoch),
+                );
             }
         }
     });
@@ -532,7 +529,7 @@ mod tests {
             ("Previous", Action::Previous),
             ("Pause", Action::Pause),
             ("Play", Action::Play),
-            ("PlayPause", Action::Toggle),
+            ("PlayPause", Action::Play),
             ("Stop", Action::Stop),
         ] {
             proxy.call::<_, _, ()>(method, &())?;

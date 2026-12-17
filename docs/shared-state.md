@@ -11,6 +11,8 @@ Desktop, Mobile and Go upgrade in lockstep. Desktop and Go use v3 playback JSON 
 
 A successful local write does not prove acceptance or settlement. Terminal playback results carry a revision watermark. Pending commands are never replayed across bindings. Owners refresh every two seconds. Local audio can continue when the ten-second server lease expires.
 
+A reserved lease alone is not a selected output. The picker requires a connected, playable roster entry for the owner. Losing that entry drops playback evidence but retains measured progress, not an extrapolated position. Desktop does not select itself or start on loss. An explicit Play, Resume or exact queue Jump can recover on its issuer before expiry; only the server's grant authorizes that start. A failed but still reachable output remains selected. The dock offers Resume instead of Pause, and captures the displayed action before processing later roster changes.
+
 After an unexpected disconnect, an output still playing the shared queue sends its last confirmed `reattachBasis` and measured `returnCursor` without a local queue. The server decides whether an automatic fallback can yield to that device. The opening snapshot confirms the owner and cursor together, preserving the running decoder. Only a new visit during the handshake needs `reconcileClaim`. Another device's explicit claim takes priority. Work offline, a private queue or a local transport edit cancels the return.
 
 The on-wire contract is in the server's `docs/playback-sync-v3.md`. [Interoperability review](account-protocol-review.md) records historical v1 findings, not the current wire.

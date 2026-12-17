@@ -217,7 +217,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                 ui.get_room_token().into(),
                                 player::Action::Previous,
                             ),
-                            _ => Command::GuardedToggle(ui.get_room_token().into()),
+                            _ => Command::toggle(ui.get_room_token().into(), ui.get_wants_pause()),
                         },
                     ),
                     &ui,

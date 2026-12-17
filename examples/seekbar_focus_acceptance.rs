@@ -200,6 +200,58 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
             "{name}: waveform arrival"
         );
         crop.save(frames.join(format!("local-{name}.png"))).unwrap();
+        let missing = DockWaveform {
+            track_id: waveform.track_id.clone(),
+            binding: waveform.binding.clone(),
+            unavailable: true,
+            ..Default::default()
+        };
+        ui.set_dock_waveform(missing.clone());
+        assert!(
+            frame(ui) == plain,
+            "{name}: confirmed missing must paint Plain"
+        );
+        assert_eq!(ui.get_seekbar_style(), style);
+        assert_eq!(ui.get_waveform().row_count(), 0);
+        ui.set_local_playback(true);
+        ui.set_manual_offline(true);
+        let offline_missing = frame(ui);
+        if style == CapsuleBars {
+            offline_missing
+                .save(frames.join("offline-missing.png"))
+                .unwrap();
+        }
+        ui.set_seekbar_style(Plain);
+        assert!(frame(ui) == offline_missing, "{name}: offline missing");
+        ui.set_seekbar_style(style);
+        ui.set_manual_offline(false);
+        ui.set_local_playback(false);
+        ui.set_dock_waveform(DockWaveform {
+            binding: "retired".into(),
+            ..missing
+        });
+        assert!(
+            frame(ui) == waiting,
+            "{name}: stale absence leaked into this visit"
+        );
+        ui.set_dock_waveform(DockWaveform {
+            samples: ModelRc::new(VecModel::from(vec![0.0; 128])),
+            ..waveform.clone()
+        });
+        assert_eq!(
+            ui.get_waveform().row_count(),
+            128,
+            "{name}: silence is data"
+        );
+        assert_eq!(
+            frame(ui) == plain,
+            style == Plain,
+            "{name}: silence became absence"
+        );
+        if style == CapsuleBars {
+            frame(ui).save(frames.join("silent.png")).unwrap();
+        }
+        ui.set_dock_waveform(Default::default());
         ui.set_download_rail(ModelRc::new(VecModel::from(vec![0.5; 128])));
         let downloading = frame(ui);
         let online =
@@ -241,6 +293,32 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
         ui.set_dock_waveform(waveform.clone());
     }
 
+    // Inspect the same dock through failure, loss of a reserved owner and a
+    // subsequent grant. These mirror the synthetic engine fixture's views.
+    ui.set_elapsed(84.0);
+    ui.set_seekbar_style(CapsuleBars);
+    ui.set_dock_waveform(DockWaveform {
+        track_id: waveform.track_id.clone(),
+        binding: waveform.binding.clone(),
+        unavailable: true,
+        ..Default::default()
+    });
+    ui.set_output_glyph("mobile-output".into());
+    ui.set_player_status("Playback could not start on the selected device.".into());
+    frame(ui).save(frames.join("failed-mobile.png")).unwrap();
+    ui.set_player_status(Default::default());
+    ui.set_output_glyph("neutral-output".into());
+    frame(ui).save(frames.join("disconnected.png")).unwrap();
+    ui.set_output_glyph("desktop-output".into());
+    ui.set_wants_pause(true);
+    ui.set_playing(true);
+    frame(ui).save(frames.join("recovered.png")).unwrap();
+    ui.set_playing(false);
+    ui.set_wants_pause(false);
+    ui.set_output_glyph(Default::default());
+    ui.set_dock_waveform(waveform.clone());
+    ui.set_elapsed(96.0);
+
     // The dock can paint before the first playback snapshot restores the track.
     ui.set_now_track_id("".into());
     for (style, name) in styles {
@@ -279,7 +357,7 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
     for (track, binding, duration) in [
         ("next-track", "fixture-visit", 240.0),
         ("fixture-track", "next-visit", 240.0),
-        ("fixture-track", "fixture-visit", 220.0),
+        ("fixture-track", "fixture-visit", 0.0),
     ] {
         ui.set_now_track_id(track.into());
         ui.set_loudness_source_token(binding.into());
@@ -295,6 +373,15 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
     }
     ui.set_now_track_id("fixture-track".into());
     ui.set_loudness_source_token("fixture-visit".into());
+    ui.set_duration(220.0);
+    let mismatch = frame(ui);
+    assert_eq!(ui.get_waveform().row_count(), 0);
+    assert_eq!(ui.get_seekbar_style(), Ribbon);
+    ui.set_seekbar_style(Plain);
+    assert!(
+        frame(ui) == mismatch,
+        "confirmed duration mismatch must paint Plain"
+    );
     ui.set_duration(240.0);
     ui.set_page_kind("now".into());
     ui.set_seekbar_style(Plain);
@@ -428,6 +515,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_dock_waveform(DockWaveform {
         track_id: ui.get_now_track_id(),
         binding: ui.get_loudness_source_token(),
+        unavailable: false,
         min_seconds: 239.75,
         max_seconds: 240.25,
         samples: ModelRc::new(VecModel::from(seekbar::timeline_levels(&bins))),
