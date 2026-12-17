@@ -2435,6 +2435,15 @@ mod tests {
 
     #[tokio::test]
     async fn pause_cancels_pending_play_even_when_the_selected_output_left_during_dispatch() {
+        check_pending_play_pause(false);
+    }
+
+    #[tokio::test]
+    async fn pause_on_the_natural_successor_cancels_a_play_admitted_before_eof() {
+        check_pending_play_pause(true);
+    }
+
+    fn check_pending_play_pause(advance: bool) {
         let (mut e, mut peer, mut pcm) = start_fixture();
         let mut room = roster_snapshot(&e, Some("phone"), 2);
         room.player.cursor.desired_playing = true;
@@ -2453,8 +2462,33 @@ mod tests {
         });
         let play = next_command(&mut peer).unwrap();
         e.tick_with_event(Some(receipt(&play, 2, socket::ResultStatus::Accepted)));
+        let original = e.player_view();
+        if advance {
+            // Natural EOF updates the displayed visit without reflecting or
+            // superseding the unresolved catalog lookup.
+            room.revision += 1;
+            room.player.cursor.key = 2;
+            room.player.cursor.occurrence = Some("successor".into());
+            e.tick_with_event(Some(start_event(EventKind::State(socket::StateUpdate {
+                generation: room.owner.generation,
+                revision: room.revision,
+                delta: socket::PlayerDelta {
+                    cursor: Some(room.player.cursor.clone()),
+                    ..Default::default()
+                },
+                command: None,
+            }))));
+        }
         let view = e.player_view();
         assert!(view.wants_pause);
+        if advance {
+            assert_ne!(original.room_token, view.room_token);
+            e.command(crate::engine::Command::toggle(original.room_token, true).scoped(e.epoch));
+            assert!(
+                next_command(&mut peer).is_none(),
+                "late Pause must not retarget"
+            );
+        }
         room.devices.retain(|d| d.device_id != "phone");
         peer.events
             .try_send(start_event(EventKind::Ownership(socket::Ownership {
@@ -2467,9 +2501,21 @@ mod tests {
         );
         let cancel = next_command(&mut peer).expect("cancel unresolved Play on the detached lease");
         assert_eq!(cancel["action"]["type"], "pause");
-        assert_eq!(cancel["basis"], play["basis"]);
-        e.tick_with_event(Some(receipt(&play, 2, socket::ResultStatus::Stale)));
-        e.tick_with_event(Some(receipt(&cancel, 2, socket::ResultStatus::Unavailable)));
+        let mut basis = play["basis"].clone();
+        basis["revision"] = room.revision.into();
+        basis["key"] = room.player.cursor.key.into();
+        basis["occurrence"] = room.player.cursor.occurrence.unwrap().into();
+        assert_eq!(cancel["basis"], basis);
+        e.tick_with_event(Some(receipt(
+            &play,
+            room.revision,
+            socket::ResultStatus::Stale,
+        )));
+        e.tick_with_event(Some(receipt(
+            &cancel,
+            room.revision,
+            socket::ResultStatus::Unavailable,
+        )));
         assert!(next_command(&mut peer).is_none());
         assert!(!e.player_view().wants_pause);
         assert!(pcm.by_ref().take(80).all(|s| s == 0.0));

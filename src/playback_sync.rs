@@ -121,9 +121,14 @@ impl Projection {
                         && interrupts_play(&p.action)
                 })
                 .is_some_and(|p| {
+                    // Natural EOF doesn't cancel a catalog lookup. Only
+                    // Resume is tied to the visit on which it was issued.
                     p.terminal_revision.is_none()
-                        && matches!(p.action, Action::Play { .. } | Action::Resume)
-                        && p.basis.occurrence == room.player.cursor.occurrence
+                        && match p.action {
+                            Action::Play { .. } => true,
+                            Action::Resume => p.basis.occurrence == room.player.cursor.occurrence,
+                            _ => false,
+                        }
                 })
         })
     }
@@ -1528,6 +1533,23 @@ mod tests {
         room.apply_snapshot(decode(snapshot("room", "conn", 2, 10)));
         assert!(!room.remote_stalled(Some(22_000)));
         assert_eq!(room.confirmed_position_ms(), Some(500));
+    }
+
+    #[test]
+    fn pending_resume_cannot_authorize_pause_on_a_natural_successor() {
+        let mut room = room();
+        register(&mut room, 1, Action::Resume);
+        assert!(room.pending_start());
+        assert_eq!(
+            update(
+                &mut room,
+                11,
+                json!({"cursor":cursor(2, "visit-b", 0, true)}),
+                None
+            ),
+            Apply::Applied
+        );
+        assert!(!room.pending_start());
     }
 
     #[test]
