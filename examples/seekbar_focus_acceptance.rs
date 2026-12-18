@@ -78,8 +78,7 @@ fn focus(
     let right = expected.iter().map(|p| p.0).max().unwrap();
     let top = expected.first().unwrap().1;
     let bottom = expected.last().unwrap().1;
-    // Track-only ink is 3px tall; the thumb remains taller, including at zero.
-    assert!(bottom - top >= 6, "{label}: resting thumb missing");
+    assert!(bottom - top >= 6, "{label}: missing waveform or thumb");
     assert_eq!(right - left < 10, zero, "{label}: resting fill geometry");
     for _ in 0..32 {
         press(ui, Key::Tab);
@@ -91,12 +90,15 @@ fn focus(
         after.save(frames.join(format!("{label}-tab.png"))).unwrap();
         assert!(
             painted == expected,
-            "{label}: Tab must recolor the exact active bar/thumb pixels"
+            "{label}: Tab must recolor the exact active pixels"
         );
+        // A partially played capsule can extend two pixels beyond the last
+        // fully opaque pixel. Solid accent pixels must still match exactly.
+        let clipped_bar = crop == DOCK && ui.get_seekbar_style() == PlaybackSeekStyle::CapsuleBars;
+        let right_edge = right + if clipped_bar { 2 } else { 1 };
         assert!(
             points(crop).all(|(x, y)| {
-                // Allow one extra pixel of antialiasing at the accent's edges.
-                (x >= left - 1 && x <= right + 1 && y >= top - 1 && y <= bottom + 1)
+                (x >= left - 1 && x <= right_edge && y >= top - 1 && y <= bottom + 1)
                     || before.get_pixel(x, y) == after.get_pixel(x, y)
             }),
             "{label}: Tab painted outside the accent (outline or layout shift)"
@@ -154,16 +156,20 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
     // The topmost active pixel is part of the thumb, not the thin plain track.
     let (thumb_x, _) = ink(&plain, dock, PRIMARY)[0];
     let thumb_core = [thumb_x - 2, SEEK_Y - 2, thumb_x + 3, SEEK_Y + 3];
+    let has_thumb = |image: &RgbaImage, color| {
+        points(thumb_core).all(|(px, py)| *image.get_pixel(px, py) == color)
+    };
     let [x, y, right, bottom] = dock;
     let mut rendered = Vec::new();
-    let mut thumb_only = None;
+    let mut pending = None;
     let mut downloads = Vec::new();
     for (style, name) in styles {
         ui.set_seekbar_style(style);
         let with_samples = frame(ui);
-        assert!(
-            points(thumb_core).all(|(px, py)| *with_samples.get_pixel(px, py) == PRIMARY),
-            "{name}: moved or recolored the shared thumb"
+        assert_eq!(
+            has_thumb(&with_samples, PRIMARY),
+            style == Plain,
+            "{name}: only Plain should have a thumb"
         );
         assert!(
             points([0, 0, plain.width(), plain.height()]).all(|(px, py)| {
@@ -179,20 +185,14 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
 
         ui.set_dock_waveform(Default::default());
         let waiting = frame(ui);
-        assert!(
-            points(thumb_core).all(|(px, py)| *waiting.get_pixel(px, py) == PRIMARY),
-            "{name}: loading moved the thumb"
-        );
         let crop = image::imageops::crop_imm(&waiting, x, y, right - x, bottom - y).to_image();
         if style != Plain {
             assert!(
-                ink(&waiting, dock, PRIMARY)
-                    .iter()
-                    .all(|&(px, _)| px.abs_diff(thumb_x) <= 7),
-                "{name}: progress rail appeared before the samples"
+                ink(&waiting, dock, PRIMARY).is_empty(),
+                "{name}: progress rail or thumb appeared before the samples"
             );
             assert!(
-                thumb_only.get_or_insert_with(|| crop.clone()) == &crop,
+                pending.get_or_insert_with(|| crop.clone()) == &crop,
                 "{name}: displayed a substitute waveform"
             );
         }
@@ -256,6 +256,11 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
         ui.set_dock_waveform(Default::default());
         ui.set_download_rail(ModelRc::new(VecModel::from(vec![0.5; 128])));
         let downloading = frame(ui);
+        assert_eq!(
+            has_thumb(&downloading, PRIMARY),
+            style == Plain,
+            "{name}: unexpected thumb state during download"
+        );
         let online =
             image::imageops::crop_imm(&downloading, x, y, right - x, bottom - y).to_image();
         assert!(
@@ -281,8 +286,7 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
             frame(ui) == with_samples,
             "{name}: a download replaced the measured contour"
         );
-        // Offline mode also mutes the disabled thumb. Compare like-for-like
-        // with and without a still-pending download in that same mode.
+        // Compare with and without a pending download in the same offline mode.
         ui.set_dock_waveform(Default::default());
         ui.set_manual_offline(true);
         let offline = frame(ui);
@@ -397,9 +401,9 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
         ui.set_seekbar_style(style);
         let focused = frame(ui);
         assert_eq!(
-            *focused.get_pixel(thumb_x, SEEK_Y),
-            FOCUS,
-            "{name}: focus was lost"
+            has_thumb(&focused, FOCUS),
+            style == Plain,
+            "{name}: unexpected focused thumb state"
         );
         let differs = |px, py| resting.get_pixel(px - x, py - y) != focused.get_pixel(px, py);
         assert!(
@@ -408,22 +412,21 @@ fn check_styles(ui: &AppWindow, frames: &Path, dock: Crop) {
         );
         assert!(
             points([thumb_x + 8, y, right, bottom]).all(|(px, py)| !differs(px, py)),
-            "{name}: focus changed paint beyond the shared thumb"
+            "{name}: focus changed paint beyond the playback position"
         );
     }
     press(ui, Key::Tab);
     ui.set_seekbar_style(CapsuleBars);
     println!(
-        "PASS six dock forms across History, Search, Settings and Now Playing; stable thumb, focus and stale waveform fallback"
+        "PASS six dock forms across History, Search, Settings and Now Playing; Plain-only thumb, focus and stale waveform fallback"
     );
 }
 
 fn check_timeline(ui: &AppWindow, frames: &Path, label: &str, crop: Crop) -> u32 {
     ui.set_elapsed(96.0);
     let focused = focus(ui, frames, label, crop, PRIMARY, false);
-    // The thumb extends beyond the active track. Sample just inside its
-    // painted right edge instead of assuming the old timeline width.
-    let thumb_x = ink(&focused, crop, FOCUS)
+    // Start the drag just inside the right edge of the played region.
+    let drag_x = ink(&focused, crop, FOCUS)
         .into_iter()
         .map(|(x, _)| x)
         .max()
@@ -434,14 +437,14 @@ fn check_timeline(ui: &AppWindow, frames: &Path, label: &str, crop: Crop) -> u32
         (ui.get_elapsed() - 97.0).abs() < 0.01,
         "{label}: Right did not commit a seek"
     );
-    drag(ui, frames, label, crop, thumb_x as f32, SEEK_Y as f32, 50.0);
+    drag(ui, frames, label, crop, drag_x as f32, SEEK_Y as f32, 50.0);
     assert!(
         ui.get_elapsed() > 107.0,
         "{label}: drag did not commit a seek"
     );
     press(ui, Key::Tab);
     println!("PASS {label}: arrow and drag seek");
-    thumb_x
+    drag_x
 }
 
 fn check_seek_preview(ui: &AppWindow) {
@@ -707,6 +710,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         check_timeline(&ui, &frames, "now-dock-waveform", DOCK);
         ui.set_page_kind("history".into());
+        ui.set_seekbar_style(PlaybackSeekStyle::Plain);
         let thumb_x = check_timeline(&ui, &frames, "dock", DOCK);
         let unmuted = focus(&ui, &frames, "volume", VOLUME, PRIMARY, false);
         press(&ui, Key::RightArrow);
