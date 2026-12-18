@@ -323,7 +323,7 @@ def assert_dock_anchor(window, elements=None):
     left, top, right, bottom = bounds(dock)
     width, height = window.dimensions()
     check(abs(bounds(work)[3] - top) <= 1, "workspace and dock do not meet without overlap")
-    max_height = 160 if width < 820 else 100  # Compact metadata reserves extra height at large density.
+    max_height = 150 if width < 820 else 100
     check(left == 0 and abs(right - width) <= 1 and abs(bottom - height) <= 1 and 48 < bottom - top <= max_height,
           f"dock not anchored to client bottom or unexpected height: {bounds(dock)}")
     return dock
@@ -389,7 +389,7 @@ def assert_dock_layout(window, title=DOCK_TITLE):
     width, height = window.dimensions()
     catalog = element_id(elements, "catalog-scroll")
     check(catalog and abs(bounds(catalog)[3] - top) <= 1, "catalog viewport and dock do not meet without overlap")
-    check(bottom - top <= (150 if width < 820 else 100), "populated dock exceeds the default-density height budget")
+    check(bottom - top <= (150 if width < 820 else 100), "populated dock exceeds the height budget")
     dock_controls = window.subtree(dock, max_elements=1000)
     transport = element_type(dock_controls, "Transport")
     assert_transport(window, transport, "dock")
@@ -674,10 +674,10 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
 
     synthetic = ready is not None and api is None
     if synthetic:
-        density_file = Path(env["XDG_CONFIG_HOME"]) / "spofify-desktop" / "appearance.json"
-        density_file.parent.mkdir()
-        legacy = '{"version":1,"theme":"light","scale_percent":115}'
-        density_file.write_text(legacy)
+        appearance = Path(env["XDG_CONFIG_HOME"]) / "spofify-desktop" / "appearance.json"
+        appearance.parent.mkdir()
+        legacy = '{"version":1,"theme":"light","scale_percent":120,"seekbar_style":"ribbon"}'
+        appearance.write_text(legacy)
 
     failures = []
     with desktop(binary, root, env, pixels, multisize=ready is not None) as window:
@@ -725,18 +725,19 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
 
         if synthetic:
             window.click("Settings")
-            window.find("Density", roles=("Groupbox",))
-            check(window.find("Large", roles=("Button",)).get("accessibleChecked"),
-                  "legacy appearance scale was not preserved")
-            check(density_file.read_text() == legacy, "loading density rewrote the legacy file")
+            window.find("Seekbar style", roles=("Groupbox",))
+            check(window.find("Ribbon", roles=("Button",)).get("accessibleChecked"),
+                  "legacy seekbar style was not preserved")
+            check(appearance.read_text() == legacy, "loading appearance rewrote the legacy file")
             window.absent(r"Appearance on this device|Account colors|Theme|Dark|Light|Jade|Ember|Violet")
-            window.click("Standard")
-            check(window.find("Standard", roles=("Button",)).get("accessibleChecked"),
-                  "updated density was not selected")
-            check(json.loads(density_file.read_text()) == {"version": 1, "scale_percent": 100},
-                  "changing density did not write density-only settings")
+            window.absent(r"Density|Compact|Standard|Large")
+            window.click("Capsule bars")
+            check(window.find("Capsule bars", roles=("Button",)).get("accessibleChecked"),
+                  "default seekbar style was not selected")
+            check(json.loads(appearance.read_text()) == {"version": 1},
+                  "restoring the default seekbar style left obsolete settings")
             window.click("History")
-            print("PASS preserved legacy density and removed theme choices", flush=True)
+            print("PASS preserved seekbar style and dropped obsolete appearance settings", flush=True)
             root_navigation(window, wide=True)
             playlist_back(window, wide=True)
             playlist_hit_checks(window)
@@ -767,7 +768,7 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
             typed_catalog(window, COMPACT[0], capture=True, check_compact_targets=True)
             window.click("Settings")
             window.find("Work offline", roles=("Button",))
-            window.find("Standard", roles=("Button",))
+            window.find("Crossfade", roles=("Button",))
             window.pixels("06-settings-compact", COMPACT[0])
             # Give the duplicate-row gestures room to use the actual hit targets,
             # independent of how the direct actions wrap in the compact checks.

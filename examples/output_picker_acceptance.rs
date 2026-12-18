@@ -1,8 +1,8 @@
 //! Synthetic native fixture. Build with `SLINT_STYLE=fluent-dark cargo build
 //! --example output_picker_acceptance` to match the app's build style. Run with
 //! `SLINT_BACKEND=winit-software` on an isolated display; pass a new screenshot
-//! directory and optionally `review` (960×1080), `compact`, or `large`
-//! (150% text at 480×440). Fit the requested viewport inside the test display.
+//! directory and optionally `review` (960×1080) or `compact` (480×440).
+//! Fit the requested viewport inside the test display.
 //! No application runtime, account, audio, or socket is started.
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model, ModelRc, SharedString, Timer, VecModel};
@@ -14,7 +14,7 @@ use std::time::Duration;
 slint::slint! {
     import { DeviceRow, OutputPicker } from "../ui/output-picker.slint";
     import { Theme } from "../ui/theme.slint";
-    export { Theme, DeviceRow }
+    export { DeviceRow }
     export component Fixture inherits Window {
         in property <length> fixture-width: 900px;
         in property <length> fixture-height: 550px;
@@ -148,7 +148,7 @@ fn band(y: f32, height: f32, x: f32, width: f32, frame: &image::RgbaImage, rgb: 
         .sum()
 }
 
-fn exercise(ui: &Fixture, actions: &RefCell<Vec<RowAction>>, output: PathBuf, density: f32) {
+fn exercise(ui: &Fixture, actions: &RefCell<Vec<RowAction>>, output: PathBuf) {
     let width = ui.get_fixture_width();
     let height = ui.get_fixture_height();
     let trigger = (width - 82., height - 40.);
@@ -167,9 +167,9 @@ fn exercise(ui: &Fixture, actions: &RefCell<Vec<RowAction>>, output: PathBuf, de
             .expect("visible, viewport-clamped picker") as f32
             - 1.
     };
-    let header = 46f32.max(37. * density);
-    let one = 38f32.max(30. * density);
-    let two = 46f32.max(40. * density);
+    let header = 46.;
+    let one = 38.;
+    let two = 46.;
     set(ui, baseline());
     click(ui, trigger);
     assert!(ui.get_open());
@@ -567,17 +567,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mode = args.next();
     assert!(args.next().is_none());
     std::fs::create_dir(&output)?;
-    let (width, height, density) = match mode.as_deref().and_then(|m| m.to_str()) {
-        None => (900., 550., 1.),
-        Some("review") => (960., 1080., 1.),
-        Some("compact") => (480., 440., 1.),
-        Some("large") => (480., 440., 1.5),
-        _ => panic!("expected review, compact or large"),
+    let (width, height) = match mode.as_deref().and_then(|m| m.to_str()) {
+        None => (900., 550.),
+        Some("review") => (960., 1080.),
+        Some("compact") => (480., 440.),
+        _ => panic!("expected review or compact"),
     };
     let ui = Fixture::new()?;
     ui.set_fixture_width(width);
     ui.set_fixture_height(height);
-    ui.global::<Theme>().set_density(density);
     let actions = Rc::new(RefCell::new(Vec::new()));
     let out = actions.clone();
     ui.on_action(move |op, id, name, binding| {
@@ -591,7 +589,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Do not unwind across the platform event loop.
         *done.borrow_mut() = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || {
-                exercise(&weak.unwrap(), &actions, output, density);
+                exercise(&weak.unwrap(), &actions, output);
             },
         )));
         slint::quit_event_loop().unwrap();
@@ -600,6 +598,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(failure) = result.take().expect("fixture did not finish") {
         std::panic::resume_unwind(failure);
     }
-    println!("PASS native output-picker ({width}x{height}, density {density})");
+    println!("PASS native output-picker ({width}x{height})");
     Ok(())
 }

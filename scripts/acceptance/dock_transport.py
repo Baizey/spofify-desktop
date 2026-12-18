@@ -205,8 +205,8 @@ def compare(before, after, *, icon_changes=False):
                   f"{action} ink moved or changed: {position} → {next_position}")
 
 
-def transition(window, root, pictures, failures, width, *, keyboard=False, unknown=False, dense=False):
-    options = ("-unknown-duration" if unknown else "") + ("-density-125" if dense else "")
+def transition(window, root, pictures, failures, width, *, keyboard=False, unknown=False):
+    options = "-unknown-duration" if unknown else ""
     prefix = f"{width}-{'keyboard' if keyboard else 'pointer'}{options}"
 
     def read(phase, **options):
@@ -218,9 +218,9 @@ def transition(window, root, pictures, failures, width, *, keyboard=False, unkno
     def release(name):
         (root / name).touch(exist_ok=False)
 
-    for gate in (("unknown-duration",) if unknown else ()) + (("dense",) if dense else ()):
-        release(gate)
-        wait(f"fixture consumed {gate}", lambda: not (root / gate).exists())
+    if unknown:
+        release("unknown-duration")
+        wait("fixture consumed unknown-duration", lambda: not (root / "unknown-duration").exists())
     if keyboard:
         # Pointer Pause from the preceding run owns real focus but no ring.
         # Tab must move to Next, not restart the focus chain elsewhere.
@@ -293,8 +293,6 @@ def main():
                 transition(window, root, args.pixels, failures, mode[0])
             window.resize(COMPACT)
             transition(window, root, args.pixels, failures, COMPACT[0], keyboard=True, unknown=True)
-            window.resize(MINIMUM)
-            transition(window, root, args.pixels, failures, MINIMUM[0], dense=True)
     check(not failures, f"{len(failures)} dock transition check(s) failed")
     print("PASS dock and painted transport stay stable across pointer and keyboard playback transitions")
 

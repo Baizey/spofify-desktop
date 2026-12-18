@@ -11,7 +11,7 @@ use slint::{ComponentHandle, LogicalPosition, SharedString, Timer};
 
 use crate::{AppWindow, FIRST, click, delivery, frame, save_png};
 
-const DOCK_TOP: u32 = 1080; // DockLayout's wide, standard-density 100px lane.
+const DOCK_TOP: u32 = 1080; // DockLayout's wide 100px lane.
 const TIMELINE: Rect = [525, 1133, 1300, 1156];
 const DOCK_PLAY: (f32, f32) = (830.0, 1110.0);
 const FOCUS: Rgba<u8> = Rgba([223, 189, 120, 255]);

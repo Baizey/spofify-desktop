@@ -146,10 +146,14 @@ pub(super) fn run(
             let verse = LogicalPosition::new(285., center_y as f32 + 3.);
             move_pointer(&ui, verse);
             button(&ui, verse, true);
-            // Shift-Tab reveals the linked playback source above the visible
-            // deck without sending a wheel or move event to the mouse grabber.
+            // The source row and reader can both fit. Go past the source and
+            // album to the artist so the reader must scroll back on refocus,
+            // without sending a wheel or move event to the mouse grabber.
+            const TABS_TO_ARTIST: usize = 3;
             key(&ui, Key::Shift.into(), true);
-            press(&ui, Key::Tab);
+            for _ in 0..TABS_TO_ARTIST {
+                press(&ui, Key::Tab);
+            }
             key(&ui, Key::Shift.into(), false);
             let shifted = frame(&ui);
             save("outer-shifted", &shifted);
@@ -160,12 +164,14 @@ pub(super) fn run(
                     center_y - 4..center_y + 12,
                     GOLD
                 ),
-                "revealing the source link did not scroll the outer deck"
+                "revealing the artist link did not scroll the outer deck"
             );
             let weak = ui.as_weak();
             Timer::single_shot(Duration::from_millis(60), move || {
                 let ui = weak.unwrap();
-                press(&ui, Key::Tab); // Returns focus to the lyric reader and reveals it again.
+                for _ in 0..TABS_TO_ARTIST {
+                    press(&ui, Key::Tab);
+                }
                 let restored = frame(&ui);
                 assert_eq!(
                     thumb_y(&restored, rail_x, 120..280, GOLD),

@@ -77,8 +77,8 @@ export component PlaylistDetailHeader inherits Rectangle {
     property <string> save-name: save-command == "remove" ? "Remove from Saved" : save-command == "unpin-playlist" ? "Remove offline save" : "Save offline";
     property <bool> listening: play || queue || save-command != "" || add-songs;
     property <bool> editing: rename || rules || edit-order || remove-action == "delete";
-    property <bool> tight: self.width < 315px * Theme.density;
-    property <length> title-size: (self.compact ? 29px : 35px) * Theme.density;
+    property <bool> tight: self.width < 315px;
+    property <length> title-size: self.compact ? 29px : 35px;
     // Size the inline lane for pending and progress, not each changing count.
     // A longer exceptional notice still gets the full width instead of elision.
     property <bool> inline-feedback: offline-feedback != "" && save-command != "" && self.width
@@ -109,14 +109,14 @@ export component PlaylistDetailHeader inherits Rectangle {
                         accessible-role: text; accessible-label: self.text;
                     }
                 }
-                if root.metadata != "": Caption { text: root.metadata; font-size: 13px * Theme.density; }
+                if root.metadata != "": Caption { text: root.metadata; font-size: 13px; }
                 if root.description != "": Rectangle {
                     min-width: 0px;
-                    height: min(description-copy.preferred-height, 40px * Theme.density);
+                    height: min(description-copy.preferred-height, 40px);
                     clip: true;
                     description-copy := Caption {
                         width: parent.width; height: parent.height;
-                        text: root.description; color: Theme.text; font-size: 13px * Theme.density;
+                        text: root.description; color: Theme.text; font-size: 13px;
                         vertical-alignment: top; wrap: word-wrap;
                     }
                 }
@@ -173,7 +173,7 @@ export component PlaylistDetailHeader inherits Rectangle {
                     }
                 }
                 if root.inline-feedback: Caption {
-                    text: root.offline-feedback; font-size: 13px * Theme.density;
+                    text: root.offline-feedback; font-size: 13px;
                     min-width: self.preferred-width;
                     accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
                 }
@@ -236,18 +236,18 @@ export component PlaylistDetailHeader inherits Rectangle {
             }
         }
         if root.offline-feedback != "" && !root.inline-feedback: Caption {
-            text: root.offline-feedback; font-size: 13px * Theme.density; wrap: word-wrap;
+            text: root.offline-feedback; font-size: 13px; wrap: word-wrap;
             accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
         }
         if root.status != "" || root.loading: Caption {
             text: root.status != "" ? root.status : "Loading…";
             color: root.error ? Theme.error : Theme.muted;
-            font-size: 13px * Theme.density; wrap: word-wrap;
+            font-size: 13px; wrap: word-wrap;
             accessible-role: text; accessible-label: self.text;
             accessible-live-region: root.error ? assertive : polite;
         }
         Divider { }
     }
-    measure-routine := Caption { text: "Waiting to download"; font-size: 13px * Theme.density; visible: false; }
-    measure-feedback := Caption { text: root.offline-feedback; font-size: 13px * Theme.density; visible: false; }
+    measure-routine := Caption { text: "Waiting to download"; font-size: 13px; visible: false; }
+    measure-feedback := Caption { text: root.offline-feedback; font-size: 13px; visible: false; }
 }

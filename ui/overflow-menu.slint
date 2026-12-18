@@ -54,8 +54,8 @@ export component OverflowMenu inherits Rectangle {
     horizontal-stretch: 0;
     vertical-stretch: 0;
     forward-focus: trigger;
-    property <length> menu-width: 244px + max(0, Theme.density - 1) * 80px;
-    property <length> item-height: max(37px, 34px * Theme.density);
+    property <length> menu-width: 244px;
+    property <length> item-height: 37px;
     property <length> anchor-y: self.absolute-position.y;
     property <bool> wheel-scroll: scroll-window-width > 0px && window-height > 0px;
 

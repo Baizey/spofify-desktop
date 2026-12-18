@@ -114,7 +114,7 @@ export component WorkspaceRail inherits Rectangle {
         settings := RailAction {
             text: "Settings"; icon: "⚙"; leading: true; quiet: true; min-width: 0px;
             selected: root.kind == "settings" || root.kind == "appearance" || root.kind == "account";
-            accessible-description: self.selected ? "Current section" : "Connection, density and account";
+            accessible-description: self.selected ? "Current section" : "Listening, seekbar style and account";
             enabled: !root.locked; clicked => { root.navigate("settings"); }
         }
     }

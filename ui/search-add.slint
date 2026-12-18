@@ -56,9 +56,9 @@ component DestinationRow inherits Action {
     label := Caption {
         x: DestinationGuides.text-inset; width: parent.width - self.x - 26px;
         y: (parent.height - self.height - (root.detail == "" ? 0px : byline.height + 2px)) / 2;
-        height: min(self.preferred-height, 51px * Theme.density);
+        height: min(self.preferred-height, 51px);
         text: root.row-label; color: root.selected ? Theme.primary : Theme.text;
-        font-size: 13px * Theme.density; font-weight: 600; wrap: word-wrap;
+        font-size: 13px; font-weight: 600; wrap: word-wrap;
         accessible-role: none;
     }
     byline := Caption {
@@ -134,7 +134,7 @@ export component SearchAddProgress inherits Rectangle {
         width: max(0px, (root.active ? cancel-action.x - 8px : parent.width - 6px) - self.x);
         height: max(0px, parent.height - 2 * self.y);
         text: root.status; wrap: word-wrap; vertical-alignment: center;
-        font-size: 12px * Theme.density;
+        font-size: 12px;
         color: root.error ? Theme.error : Theme.text;
         accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
     }
@@ -268,7 +268,7 @@ export component SearchAddPicker inherits Rectangle {
             }
             Caption {
                 x: 1px + DestinationGuides.text-inset; y: 1px; width: parent.width - self.x - 80px; height: picker.title-height;
-                text: "Add to playlist"; color: Theme.text; font-size: 14px * Theme.density; font-weight: 700;
+                text: "Add to playlist"; color: Theme.text; font-size: 14px; font-weight: 700;
                 accessible-role: none;
             }
             if root.blocked != "": Caption {

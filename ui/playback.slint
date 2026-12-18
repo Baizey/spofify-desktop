@@ -168,17 +168,16 @@ component VolumeSlider inherits Rectangle {
         y: 24px; height: 14px;
         property <string> percent: round(slider.value) + "%";
         // The small dock has room for only one of these at a time.
-        text: parent.width >= 78px * Theme.density ? "Desktop " + self.percent
+        text: parent.width >= 78px ? "Desktop " + self.percent
             : slider.has-focus ? self.percent : "Desktop";
-        font-size: 10px * Theme.density; horizontal-alignment: center;
+        font-size: 10px; horizontal-alignment: center;
         accessible-role: none;
     }
 }
 
 export global DockLayout {
-    // Keep the compact metadata and seek lanes stable across playback states,
-    // with more room for the title and credits at larger text scales.
-    out property <length> compact-metadata-height: 62px + 40px * max(0, Theme.density - 1);
+    // Keep the compact metadata and seek lanes stable across playback states.
+    out property <length> compact-metadata-height: 62px;
     out property <length> status-height: 18px;
 
     // Reserve both lanes across empty and active playback, including requests

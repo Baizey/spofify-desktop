@@ -3,7 +3,7 @@ import { PlaybackSeekStyle, SeekBarForm } from "seekbar-form.slint";
 
 export component SettingsLabel inherits Text {
     color: Theme.text;
-    font-size: 14px * Theme.density;
+    font-size: 14px;
     font-weight: 600;
     vertical-alignment: center;
     wrap: word-wrap;
@@ -11,7 +11,7 @@ export component SettingsLabel inherits Text {
 
 export component SettingsValue inherits Caption {
     min-width: 0px;
-    font-size: 13px * Theme.density;
+    font-size: 13px;
     wrap: word-wrap;
     overflow: clip;
     accessible-role: text;
@@ -21,7 +21,7 @@ export component SettingsValue inherits Caption {
 component SettingsAction inherits Action {
     in property <length> focus-origin;
     callback focused(length, length);
-    height: max(34px, 34px * Theme.density);
+    height: 34px;
     // Track the position in the page, not the window. Round out floating-point
     // jitter from subtracting translated coordinates during manual scrolling.
     property <length> page-y: round((root.absolute-position.y - root.focus-origin) / 1px) * 1px;
@@ -38,14 +38,13 @@ export component SettingsChoice inherits SettingsAction {
     accessible-checked: self.selected;
     // The mark makes the checked state recognizable without relying on tint.
     if root.selected: Rectangle {
-        x: root.leading ? 5px : (parent.width - self.width) / 2;
-        y: root.leading ? (parent.height - self.height) / 2 : parent.height - 6px;
-        width: root.leading ? 2px : 14px; height: root.leading ? 18px : 2px; border-radius: 1px;
+        x: (parent.width - self.width) / 2;
+        y: parent.height - 6px;
+        width: 14px; height: 2px; border-radius: 1px;
         background: Theme.primary; accessible-role: none;
     }
 }
 
-// A section surface. The body stays top-aligned if its neighbor is taller.
 export component SettingsPanel inherits Rectangle {
     in property <string> title;
     in property <length> inset;
@@ -65,7 +64,7 @@ export component SettingsPanel inherits Rectangle {
         alignment: start;
         SettingsLabel {
             text: root.title;
-            font-size: 19px * Theme.density;
+            font-size: 19px;
             font-weight: 700;
             accessible-role: none;
         }
@@ -82,7 +81,7 @@ export component SettingsRow inherits Rectangle {
     in property <color> status-color: Theme.muted;
     property <length> gap: 8px;
     property <bool> has-text: root.title != "" || root.detail != "" || root.status != "";
-    property <length> min-label-width: (root.detail == "" ? 112px : 136px) * Theme.density;
+    property <length> min-label-width: root.detail == "" ? 112px : 136px;
     property <bool> stacked: root.has-text && root.width < root.min-label-width + controls.width + root.gap;
     min-height: root.stacked ? description.height + root.gap + controls.height : max(description.height, controls.height);
     vertical-stretch: 0;
@@ -149,7 +148,6 @@ export component Settings inherits Rectangle {
     in property <string> music-storage;
     in property <bool> crossfade-enabled;
     in property <string> crossfade-status;
-    in property <float> scale;
     in property <PlaybackSeekStyle> seekbar-style;
     in property <bool> tokens-allowed;
     in property <bool> return-to-tokens;
@@ -158,19 +156,16 @@ export component Settings inherits Rectangle {
     callback toggle-offline();
     callback crossfade-changed(bool);
     callback open-downloads();
-    callback density-changed(float);
     callback seekbar-style-changed(PlaybackSeekStyle);
     callback focused(length, length);
     min-height: content.preferred-height;
     vertical-stretch: 0;
     property <length> gap: 12px;
     property <length> inset: root.width < 400px ? 12px : 18px;
-    property <bool> split: root.width >= 640px + 100px * max(0, Theme.density - 1);
-    property <length> panel-width: root.split ? (root.width - root.gap) / 2 : root.width;
     property <length> origin: root.absolute-position.y;
-    // Keep equal columns and the full "Threaded ribbon" label at each density.
+    // Keep equal columns and the full "Threaded ribbon" label.
     property <length> style-space: root.width - 2 * root.inset;
-    property <length> style-minimum: 32px + 134px * Theme.density;
+    property <length> style-minimum: 166px;
     property <int> columns: root.style-space >= 3 * root.style-minimum + 16px ? 3
         : root.style-space >= 2 * root.style-minimum + 8px ? 2 : 1;
 
@@ -179,78 +174,42 @@ export component Settings inherits Rectangle {
         spacing: root.gap;
         alignment: start;
 
-        Rectangle {
-            // A single instance and reading order at every width keeps focus
-            // and density selection intact while the page reflows.
-            min-height: root.split ? max(listening.min-height, density-panel.min-height)
-                : listening.min-height + root.gap + density-panel.min-height;
-            vertical-stretch: 0;
-            listening := SettingsPanel {
-                x: 0px; y: 0px; width: root.panel-width;
-                height: root.split ? parent.height : self.min-height;
-                inset: root.inset;
-                title: "Listening";
-                SettingsRow {
-                    title: "Connection";
-                    status: root.reconnecting ? "Reconnecting…" : root.offline ? "Offline" : "Online";
-                    status-color: root.reconnecting ? Theme.tertiary : root.offline ? Theme.subtle : Theme.primary;
-                    detail: root.offline ? "Downloaded music only" : "";
-                    SettingsAction {
-                        text: root.manual-offline ? "Go online" : "Work offline";
-                        primary: root.manual-offline;
-                        focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
-                        clicked => { root.toggle-offline(); }
-                    }
-                }
-                Divider { }
-                SettingsRow {
-                    title: "Crossfade";
-                    SettingsChoice {
-                        text: root.crossfade-enabled ? "On" : "Off";
-                        min-width: 58px;
-                        selected: root.crossfade-enabled;
-                        accessible-label: "Crossfade";
-                        focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
-                        clicked => { root.crossfade-changed(!root.crossfade-enabled); }
-                    }
-                }
-                if root.crossfade-status != "": SettingsNotice { text: root.crossfade-status; error: true; }
-                Divider { }
-                SettingsRow {
-                    title: "Music storage";
-                    detail: root.music-storage;
-                    SettingsAction {
-                        text: "Manage downloads";
-                        focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
-                        clicked => { root.open-downloads(); }
-                    }
+        SettingsPanel {
+            inset: root.inset;
+            title: "Listening";
+            SettingsRow {
+                title: "Connection";
+                status: root.reconnecting ? "Reconnecting…" : root.offline ? "Offline" : "Online";
+                status-color: root.reconnecting ? Theme.tertiary : root.offline ? Theme.subtle : Theme.primary;
+                detail: root.offline ? "Downloaded music only" : "";
+                SettingsAction {
+                    text: root.manual-offline ? "Go online" : "Work offline";
+                    primary: root.manual-offline;
+                    focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
+                    clicked => { root.toggle-offline(); }
                 }
             }
-            density-panel := SettingsPanel {
-                x: root.split ? listening.width + root.gap : 0px;
-                y: root.split ? 0px : listening.height + root.gap;
-                width: root.panel-width;
-                height: root.split ? parent.height : self.min-height;
-                inset: root.inset;
-                title: "Density";
-                VerticalLayout {
-                    spacing: 8px;
-                    for choice in [{ name: "Compact", scale: 0.85 }, { name: "Standard", scale: 1.0 }, { name: "Large", scale: 1.2 }]: SettingsChoice {
-                        text: choice.name;
-                        leading: true; leading-inset: 16px;
-                        height: max(38px, (root.split ? 52px : 38px) * Theme.density);
-                        property <string> percent: round((self.selected ? root.scale : choice.scale) * 100) + "%";
-                        accessible-description: self.percent;
-                        Caption {
-                            x: parent.width - self.width - 16px; width: self.preferred-width; height: parent.height;
-                            text: parent.percent; color: parent.selected ? Theme.primary : Theme.muted;
-                            accessible-role: none;
-                        }
-                        selected: choice.scale == 0.85 ? root.scale < 0.95
-                            : choice.scale == 1.0 ? root.scale >= 0.95 && root.scale < 1.10 : root.scale >= 1.10;
-                        focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
-                        clicked => { root.density-changed(choice.scale); }
-                    }
+            Divider { }
+            SettingsRow {
+                title: "Crossfade";
+                SettingsChoice {
+                    text: root.crossfade-enabled ? "On" : "Off";
+                    min-width: 58px;
+                    selected: root.crossfade-enabled;
+                    accessible-label: "Crossfade";
+                    focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
+                    clicked => { root.crossfade-changed(!root.crossfade-enabled); }
+                }
+            }
+            if root.crossfade-status != "": SettingsNotice { text: root.crossfade-status; error: true; }
+            Divider { }
+            SettingsRow {
+                title: "Music storage";
+                detail: root.music-storage;
+                SettingsAction {
+                    text: "Manage downloads";
+                    focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
+                    clicked => { root.open-downloads(); }
                 }
             }
         }
@@ -270,7 +229,7 @@ export component Settings inherits Rectangle {
                     text: choice.name;
                     min-width: floor((root.style-space + 8px) / root.columns / 1px) * 1px - 8px;
                     horizontal-stretch: 1;
-                    height: 36px * Theme.density + self.label-bottom-inset;
+                    height: 36px + self.label-bottom-inset;
                     label-bottom-inset: 30px;
                     selected: root.seekbar-style == choice.style;
                     focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
@@ -320,7 +279,7 @@ export component Settings inherits Rectangle {
             alignment: start;
             SettingsLabel {
                 text: "Version";
-                font-size: 13px * Theme.density;
+                font-size: 13px;
                 accessible-role: text;
                 accessible-label: self.text;
             }

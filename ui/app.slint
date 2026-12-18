@@ -310,8 +310,6 @@ export component AppWindow inherits Window {
     in property <bool> crossfade-enabled;
     in property <string> crossfade-status;
     callback crossfade-changed(bool);
-    in property <float> density-scale: 1.0;
-    callback density-changed(float);
     in property <PlaybackSeekStyle> seekbar-style: PlaybackSeekStyle.capsule-bars;
     callback seekbar-style-changed(PlaybackSeekStyle);
 
@@ -336,9 +334,8 @@ export component AppWindow inherits Window {
     in property <string> device-picker-binding;
     callback device-action(string, string, string, string);
 
-    default-font-size: 13px * Theme.density;
+    default-font-size: 13px;
     background: Theme.bg;
-    changed density-scale => { Theme.density = clamp(root.density-scale, 0.85, 1.25); }
     property <image> no-artwork;
 
     property <bool> compact: self.width < 820px;
@@ -454,7 +451,7 @@ export component AppWindow inherits Window {
         update-message := Text {
             x: 12px; y: 8px; width: parent.width - 24px;
             text: root.update-notice; wrap: word-wrap;
-            color: Theme.muted; font-size: 12px * Theme.density;
+            color: Theme.muted; font-size: 12px;
             accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
         }
         Divider { y: parent.height - 1px; }
@@ -820,7 +817,7 @@ export component AppWindow inherits Window {
                         height: back-button.height;
                         text <=> root.query; prefix: "⌕"; clearable: true; enabled: !root.editor-open;
                         field-label: "Search tracks, albums or artists";
-                        placeholder-text: self.width < 360px * Theme.density
+                        placeholder-text: self.width < 360px
                             ? "Search music" : "Search tracks, albums or artists";
                         cleared => { shell.edited-search(); }
                         edited => { shell.edited-search(); }
@@ -1127,16 +1124,14 @@ export component AppWindow inherits Window {
                                 music-storage: root.music-storage;
                                 open-downloads => { shell.route("offline"); }
                                 crossfade-changed(enabled) => { root.crossfade-changed(enabled); }
-                                scale: root.density-scale;
                                 sign-out => { root.sign-out(); } toggle-offline => { root.flip-offline(); }
-                                density-changed(scale) => { root.density-changed(scale); }
                                 seekbar-style: root.seekbar-style;
                                 seekbar-style-changed(style) => { root.seekbar-style-changed(style); }
                                 focused(y, h) => { catalog-scroll.reveal(catalog.y + self.y + y, h); }
                             }
                             if root.is-history && !root.history-show-top && root.browse-rows.length == 0 && !root.page-busy && !root.page-error: VerticalLayout {
                                 spacing: 12px;
-                                Caption { text: "No recent plays"; font-size: 14px * Theme.density; wrap: word-wrap; }
+                                Caption { text: "No recent plays"; font-size: 14px; wrap: word-wrap; }
                                 HorizontalLayout {
                                     Action {
                                         text: "Search music"; icon: "⌕";
@@ -1534,7 +1529,7 @@ export component AppWindow inherits Window {
                         HorizontalLayout {
                             spacing: 12px;
                             Text {
-                                text: root.catalog-title; font-size: 22px * Theme.density; font-weight: 750;
+                                text: root.catalog-title; font-size: 22px; font-weight: 750;
                                 color: Theme.text; vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
                             }
                             Action {
@@ -1590,7 +1585,7 @@ export component AppWindow inherits Window {
                     padding-top: 10px; padding-bottom: 5px; spacing: 8px;
                     HorizontalLayout {
                         height: 41px; spacing: 8px; padding-left: 4px;
-                        Text { text: "Queue"; color: Theme.text; font-size: 22px * Theme.density; font-weight: 750; vertical-alignment: center; horizontal-stretch: 1; }
+                        Text { text: "Queue"; color: Theme.text; font-size: 22px; font-weight: 750; vertical-alignment: center; horizontal-stretch: 1; }
                         Action {
                             text: shell.queue-order-edit ? "Done" : "Edit order";
                             visible: root.queue-order-token != "" || shell.queue-order-edit;

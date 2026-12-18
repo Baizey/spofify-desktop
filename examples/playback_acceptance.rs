@@ -150,7 +150,6 @@ fn picker_fixture(ui: &AppWindow) -> Option<(Rc<File>, Timer)> {
                 roster[0].available = false;
                 load_roster(&ui, &roster);
             }
-            "density-max" => ui.set_density_scale(1.25),
             "offline" => ui.set_manual_offline(true),
             "reconnect" => ui.set_reconnecting(true),
             "online" => {

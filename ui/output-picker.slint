@@ -14,7 +14,7 @@ component OutputDeviceVisuals inherits Rectangle {
     out property <string> detail: current ? "Selected output" : reason;
     in property <length> action-size;
     property <color> icon-ink: current ? Theme.primary : eligible ? Theme.muted : Theme.subtle;
-    height: detail == "" ? max(38px, 30px * Theme.density) : max(46px, 40px * Theme.density);
+    height: detail == "" ? 38px : 46px;
     accessible-role: none;
 
     Glyph {
@@ -31,7 +31,7 @@ component OutputDeviceVisuals inherits Rectangle {
         Text {
             text: root.device.name;
             color: root.current || root.eligible ? Theme.text : Theme.muted;
-            font-size: 14px * Theme.density;
+            font-size: 14px;
             font-weight: root.current ? 700 : 400;
             overflow: elide; min-width: 0px;
             accessible-role: none;
@@ -43,7 +43,7 @@ component OutputDeviceVisuals inherits Rectangle {
     }
     if root.current: Text {
         x: parent.width - 2 * root.action-size; width: root.action-size; height: parent.height;
-        text: "✓"; color: Theme.primary; font-size: 16px * Theme.density; font-weight: 700;
+        text: "✓"; color: Theme.primary; font-size: 16px; font-weight: 700;
         horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
     }
     if root.show-arrow: Text {
@@ -130,7 +130,7 @@ export component OutputPicker inherits Action {
         // Slint positions the PopupWindow once per open. Bottom-align the panel
         // inside a fixed envelope so rename and roster refresh cannot grow it over
         // the trigger or push it below the viewport.
-        height: min(max(286px, 222px * Theme.density), max(header.height, root.anchor-y - 14px));
+        height: min(286px, max(header.height, root.anchor-y - 14px));
         x: clamp((root.width - self.width) / 2, 8px - root.anchor-x,
             root.window-width - root.anchor-x - self.width - 8px);
         y: -self.height - 6px;
@@ -172,7 +172,7 @@ export component OutputPicker inherits Action {
             property <length> row-right: 14px;
             property <length> edge: 16px;
             property <length> action-size: 32px;
-            property <length> editor-button-height: max(32px, 27px * Theme.density);
+            property <length> editor-button-height: 32px;
             property <int> edit-index: -1;
             property <string> edit-id;
             property <string> original-name;
@@ -216,11 +216,11 @@ export component OutputPicker inherits Action {
                 if save && changed-name { root.device-action("rename", id, name, binding); }
             }
             header := Rectangle {
-                x: 0px; y: 0px; width: parent.width; height: max(46px, 37px * Theme.density);
+                x: 0px; y: 0px; width: parent.width; height: 46px;
                 Text {
                     x: panel.edge; width: close-button.x - self.x - 4px; height: parent.height;
                     text: "Playback devices"; color: Theme.text;
-                    font-size: 15px * Theme.density; font-weight: 700;
+                    font-size: 15px; font-weight: 700;
                     vertical-alignment: center; overflow: elide;
                 }
                 close-button := Action {
@@ -364,7 +364,7 @@ export component OutputPicker inherits Action {
                                 spacing: 8px; padding-top: 5px; padding-bottom: 6px;
                                 Caption { text: "Device name"; font-weight: 600; accessible-role: none; }
                                 Rectangle {
-                                    height: max(34px, 29px * Theme.density);
+                                    height: 34px;
                                     background: Theme.bg; clip: true;
                                     border-width: name-field.has-focus ? 2px : 1px;
                                     border-color: Theme.field-border(name-field.has-focus);
@@ -380,7 +380,7 @@ export component OutputPicker inherits Action {
                                         name-field := TextInput {
                                             x: 10px; height: parent.height; width: parent.width - 2 * self.x;
                                             single-line: true; vertical-alignment: center;
-                                            color: Theme.text; font-size: 14px * Theme.density;
+                                            color: Theme.text; font-size: 14px;
                                             selection-background-color: Theme.primary.with-alpha(0.3);
                                             selection-foreground-color: Theme.text;
                                             enabled: edit-ui.live;

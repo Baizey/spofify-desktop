@@ -14,7 +14,7 @@
 //! `--check` exercises native input, implies overflow mode, and saves the
 //! opening frame and suffixed interaction frames next to the supplied path.
 //! `--check-lyrics` exercises the lyric reader only. Add `--narrow` for the
-//! 480×440 minimum viewport at the largest text size (set the Cage mode to match).
+//! 480×440 minimum viewport (set the Cage mode to match).
 
 #[path = "../src/lyric_seek.rs"]
 mod lyric_seek;
@@ -231,9 +231,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (width, height) = if narrow { (480., 440.) } else { (1660., 1180.) };
     ui.set_inspection_width(width);
     ui.set_inspection_height(height);
-    if narrow {
-        ui.set_density_scale(1.25);
-    }
     ui.set_signed_in(true);
     ui.set_page_kind("history".into());
     ui.set_can_control(true);

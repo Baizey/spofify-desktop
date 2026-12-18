@@ -56,7 +56,6 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_player_status("".into());
             }
             "" if !ui.get_playing() && consume("unknown-duration") => ui.set_duration(0.0),
-            "" if !ui.get_playing() && consume("dense") => ui.set_density_scale(1.25),
             "" if ui.get_playing() && consume("tick") => ui.set_elapsed(61.0),
             _ => {}
         }
