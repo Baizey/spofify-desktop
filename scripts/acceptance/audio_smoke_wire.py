@@ -366,7 +366,7 @@ def audio_fixture(*, wav=None, peer_class=Peer, port=0, accepted_connections=Non
                 return self.reply(dict(version=1, trackId=TRACK_ID, recordingVersion="recording-v1",
                                        sourceGeneration="local-v1", state="plain", plainText="Fixture verse",
                                        attribution=dict(name="Fixture lyrics", ownership="library"),
-                                       lines=[], offlineTransferAllowed=False))
+                                       lines=[], offlineTransferAllowed=True))
             if path.path == "/search":
                 query = parse_qs(path.query).get("query", [""])[0].strip().lower()
                 items = [CATALOG] if query and query in TITLE.lower() else []

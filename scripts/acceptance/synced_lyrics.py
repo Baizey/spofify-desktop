@@ -75,7 +75,7 @@ def lyrics_path(track):
 
 def payload(track, state, *, source=None, ownership="library", generation="local-v1", lines=(), **fields):
     result = dict(version=1, trackId=track[0], recordingVersion="recording-v1",
-                  sourceGeneration=generation, offlineTransferAllowed=False,
+                  sourceGeneration=generation, offlineTransferAllowed=state in ("plain", "timed"),
                   state=state, lines=list(lines), **fields)
     if source:
         result["attribution"] = dict(name=source, ownership=ownership)
