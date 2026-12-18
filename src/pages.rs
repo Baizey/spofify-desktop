@@ -33,6 +33,7 @@ pub enum Route {
     Search(String),
     Album(String),
     Artist(String),
+    // Account list projection for the sidebar, not a navigation destination.
     Playlists,
     Playlist(String),
     Picker(String),
@@ -1261,6 +1262,13 @@ fn playlist_selection(
 fn playlist_row(summary: PlaylistSummary) -> Row {
     let name = title(&summary.name, "Untitled playlist");
     let playback = playlist_selection(&summary, &playlist_context(&summary, &name));
+    let mut metadata = playlist_metadata(&summary);
+    if !summary.evaluation_ready() {
+        // Only editing the rules can proceed without an accepted row snapshot.
+        metadata.capabilities.play = false;
+        metadata.capabilities.edit_metadata = false;
+        metadata.capabilities.delete = false;
+    }
     Row {
         kind: "playlist".into(),
         title: name,
@@ -1268,7 +1276,7 @@ fn playlist_row(summary: PlaylistSummary) -> Row {
         id: summary.id.clone(),
         key: RowKey::Playlist(summary.id.clone()),
         route: Some(Route::Playlist(summary.id.clone())),
-        playlist: Some(playlist_metadata(&summary)),
+        playlist: Some(metadata),
         playable: playback.is_some(),
         playback,
         ..Row::default()

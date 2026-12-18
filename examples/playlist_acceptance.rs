@@ -18,7 +18,8 @@ const DUPLICATES: [usize; 5] = [99, 100, 1099, 1100, COUNT - 1];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
-    Playlists,
+    History,
+    Settings,
     Manual,
     Rules,
     Offline,
@@ -29,7 +30,8 @@ enum Page {
 impl Page {
     fn kind(self) -> &'static str {
         match self {
-            Self::Playlists => "playlists",
+            Self::History => "history",
+            Self::Settings => "settings",
             Self::Manual => "playlist-manual",
             Self::Rules => "playlist-rules",
             Self::Offline => "offline",
@@ -40,12 +42,21 @@ impl Page {
 
     fn title(self) -> &'static str {
         match self {
-            Self::Playlists => "Playlists",
+            Self::History => "History",
+            Self::Settings => "Settings",
             Self::Manual => "Synthetic Manual",
             Self::Rules => "Synthetic Rules",
             Self::Offline => "Saved offline",
             Self::Saved => "Synthetic Saved",
             Self::Album => "Synthetic Album",
+        }
+    }
+
+    fn playlist_id(self) -> &'static str {
+        match self {
+            Self::Manual => "fixture-manual",
+            Self::Rules => "fixture-rules",
+            _ => "",
         }
     }
 
@@ -115,25 +126,32 @@ fn track(page: Page, index: usize) -> BrowseRow {
     }
 }
 
-fn root_row(page: Page) -> BrowseRow {
-    BrowseRow {
-        kind: if page == Page::Saved {
-            "saved-collection"
-        } else {
-            page.kind()
-        }
-        .into(),
+fn rail_playlist(page: Page) -> RailPlaylist {
+    let rules = page == Page::Rules;
+    RailPlaylist {
+        id: page.playlist_id().into(),
         title: page.title().into(),
-        subtitle: format!("{COUNT} songs").into(),
-        can_open: true,
-        ..BrowseRow::default()
+        revision: if rules { "11" } else { "7" }.into(),
+        actions: model(if rules {
+            vec!["queue".into(), "unpin-playlist".into(), "rules".into()]
+        } else {
+            vec!["queue".into(), "pin-playlist".into(), "rename".into()]
+        }),
+        offline: if rules {
+            PlaylistListOffline {
+                mark: PlaylistOfflineMark::Saved,
+                description: "Saved on this device".into(),
+                ..Default::default()
+            }
+        } else {
+            Default::default()
+        },
     }
 }
 
 fn show(ui: &AppWindow, page: Page, has_parent: bool, generation: usize) {
     // Publish routes and models in the same order as the application.
     ui.set_playlist_order_scope("".into());
-    ui.set_manual_offline(matches!(page, Page::Offline | Page::Saved));
     ui.set_page_album_id(
         if page == Page::Album {
             "fixture-album"
@@ -144,6 +162,7 @@ fn show(ui: &AppWindow, page: Page, has_parent: bool, generation: usize) {
     );
     ui.set_page_kind(page.kind().into());
     ui.set_page_key(page.kind().into());
+    ui.set_active_playlist(page.playlist_id().into());
     ui.set_page_title(page.title().into());
     ui.set_playlist_metadata(match page {
         Page::Manual => format!("{COUNT} songs").into(),
@@ -152,15 +171,21 @@ fn show(ui: &AppWindow, page: Page, has_parent: bool, generation: usize) {
         _ => Default::default(),
     });
     ui.set_playlist_offline_state(PlaylistOfflineState {
-        saved: page == Page::Saved,
+        saved: matches!(page, Page::Rules | Page::Saved),
         ..Default::default()
     });
     ui.set_can_back(has_parent);
     ui.set_page_busy(false);
     ui.set_browse_model_key(generation.to_string().into());
     let rows = match page {
-        Page::Playlists => vec![root_row(Page::Manual), root_row(Page::Rules)],
-        Page::Offline => vec![root_row(Page::Saved)],
+        Page::History | Page::Settings => vec![],
+        Page::Offline => vec![BrowseRow {
+            kind: Page::Saved.kind().into(),
+            title: Page::Saved.title().into(),
+            subtitle: format!("{COUNT} songs").into(),
+            can_open: true,
+            ..Default::default()
+        }],
         Page::Album => vec![track(Page::Saved, 0)],
         _ => (0..COUNT).map(|index| track(page, index)).collect(),
     };
@@ -182,6 +207,12 @@ fn show(ui: &AppWindow, page: Page, has_parent: bool, generation: usize) {
     ui.set_playlist_actions(PlaylistActions {
         play: page.is_detail(),
         queue: matches!(page, Page::Manual | Page::Rules),
+        offline_action: match page {
+            Page::Manual => "pin-playlist",
+            Page::Rules => "unpin-playlist",
+            _ => "",
+        }
+        .into(),
         rename: page == Page::Manual,
         rules: page == Page::Rules,
         remove_action: if page == Page::Saved {
@@ -190,7 +221,6 @@ fn show(ui: &AppWindow, page: Page, has_parent: bool, generation: usize) {
             ""
         }
         .into(),
-        ..PlaylistActions::default()
     });
     ui.set_playlist_order_scope(
         if page == Page::Manual {
@@ -210,7 +240,8 @@ fn show_manual_loading(ui: &AppWindow, generation: usize) {
     ui.set_page_title("Playlist".into());
     ui.set_playlist_metadata(Default::default());
     ui.set_playlist_offline_state(Default::default());
-    ui.set_can_back(true);
+    ui.set_active_playlist(Page::Manual.playlist_id().into());
+    ui.set_can_back(false);
     ui.set_page_busy(true);
     ui.set_browse_model_key(generation.to_string().into());
     ui.set_browse_rows(Default::default());
@@ -228,11 +259,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_signed_in(true);
     ui.set_account_label("Disposable UI fixture".into());
     let generation = Rc::new(Cell::new(0));
-    show(&ui, Page::Playlists, false, generation.get());
-    let stack = Rc::new(RefCell::new(vec![Page::Playlists]));
+    ui.set_rail_playlists(model(vec![
+        rail_playlist(Page::Manual),
+        rail_playlist(Page::Rules),
+    ]));
+    ui.set_rail_can_create(true);
+    show(&ui, Page::History, false, generation.get());
+    let stack = Rc::new(RefCell::new(vec![Page::History]));
     let title_origin = Rc::new(RefCell::new(None::<slint::SharedString>));
     let return_origin = title_origin.clone();
 
+    let window = ui.as_weak();
+    let routes = stack.clone();
+    let events = journal.clone();
+    let version = generation.clone();
+    ui.on_rail_playlist_action(move |id, revision, op| {
+        record(&events, format_args!("rail\t{id}\t{revision}\t{op}"));
+        if op != "open" {
+            return;
+        }
+        let Some(page) = [Page::Manual, Page::Rules]
+            .into_iter()
+            .find(|page| page.playlist_id() == id.as_str())
+        else {
+            return;
+        };
+        *routes.borrow_mut() = vec![page];
+        version.set(version.get() + 1);
+        show(&window.unwrap(), page, false, version.get());
+    });
     let window = ui.as_weak();
     let routes = stack.clone();
     let events = journal.clone();
@@ -249,8 +304,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "back" if routes.len() > 1 => {
                 routes.pop();
             }
-            "playlists" => *routes = vec![Page::Playlists],
-            "offline" => *routes = vec![Page::Offline],
+            "history" => *routes = vec![Page::History],
+            "settings" => *routes = vec![Page::Settings],
+            "offline" => *routes = vec![Page::Settings, Page::Offline],
             _ => return,
         }
         let next = *routes.last().unwrap();
@@ -267,7 +323,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if version.get() == token {
                     version.set(token + 1);
                     let ui = window.unwrap();
-                    show(&ui, next, true, version.get());
+                    show(&ui, next, false, version.get());
                     if let Some(key) = origin
                         && let Some(index) = ui
                             .get_browse_rows()
@@ -305,8 +361,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             format_args!("row\t{}\t{op}\t{index}\t{id}", page.kind()),
         );
         let destination = match (page, op.as_str(), index) {
-            (Page::Playlists, "open", 0) => Page::Manual,
-            (Page::Playlists, "open", 1) => Page::Rules,
             (Page::Offline, "open", 0) => Page::Saved,
             _ => return,
         };

@@ -2,7 +2,7 @@
 
 `src/main.rs` installs Slint callbacks. The GUI thread never waits for a library read, decoder, artwork request, or playlist write. Account changes advance the shared epoch. Player controls, browser events, MPRIS intents and completed reads are checked against their scope before use.
 
-The sidebar switches between independent sections. History is the initial section, not the parent of Playlists, Saved offline or Settings. Back retraces a drill-down within the current section, including a search and its results. The bottom player is present only while there is a current track, including a paused one.
+History, each sidebar playlist and Settings are independent navigation roots. History opens first. Expanding or scrolling Playlists leaves the current page alone. The sidebar follows the account playlist projection and download status independently of the page; actions reference the account epoch, playlist ID and revision. Back retraces drill-downs within a root, including searches and Settings → Saved offline → saved collection. The bottom player is present only while there is a current track, including a paused one.
 
 ## Data ownership
 

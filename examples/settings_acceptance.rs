@@ -17,6 +17,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let weak = ui.as_weak();
     ui.global::<ApiTokens>().on_open(move || {
         let ui = weak.unwrap();
+        assert_eq!(ui.get_page_kind(), "settings");
+        assert!(ui.get_settings_account());
         let panel = ui.global::<ApiTokens>();
         panel.invoke_show(TokenPage::List);
         panel.set_loaded(true);
@@ -58,7 +60,16 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
     let weak = ui.as_weak();
-    ui.on_navigate(move |route| weak.unwrap().set_page_kind(route));
+    ui.on_navigate(move |route| {
+        let ui = weak.unwrap();
+        let route = if route == "back" && ui.get_page_kind() == "offline" {
+            "settings".into()
+        } else {
+            route
+        };
+        ui.set_can_back(route == "offline");
+        ui.set_page_kind(route);
+    });
     let weak = ui.as_weak();
     ui.on_page_action(move |operation, request| {
         if operation == "offline" {

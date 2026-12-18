@@ -30,7 +30,9 @@ Online playback and search require a working [playback sync v3](docs/shared-stat
 
 ## Listen offline
 
-While connected, choose **Save offline** on tracks, albums, artists, or playlists. Open **Saved offline** to see saved music and check playlist download progress. Streaming alone doesn't save a track.
+Expand **Playlists** in the sidebar to open a playlist. Use **+** to create a manual or rules playlist. Right-click a name or press **Shift+F10** for playlist actions.
+
+While connected, choose **Save offline** on tracks, albums, artists, or playlists. Open **Settings → Saved offline** to see saved music and check playlist download progress. Streaming alone doesn't save a track.
 
 Choose **Settings → Player & device → Work offline** to search and play downloaded music without connecting to the server. To reopen offline later, make sure **Keep me signed in** succeeds while online, finish your downloads, and switch to **Work offline** before quitting. The keyring must be unlocked when you reopen Spofify. Downloads stay on this computer and are tied to your account and server address. Lyrics are available offline only when included in the download. Offline listens aren't added to server history.
 

@@ -251,8 +251,7 @@ def exercise(window, wire, output):
     window.absent("(Open artist|Artist|Search artists.*)", roles=("Button",))
     window.key(ESCAPE)
     direct(catalog(), 0, "history", paint=True)
-    window.click("Playlists")
-    window.click("Open " + re.escape(base.PLAYLIST))
+    window.open_playlist(base.PLAYLIST)
     plain(catalog(), "playlist")
     direct(catalog(), 1, "playlist")
     check(not wire.searches, f"metadata issued a Search request: {wire.searches}")
@@ -349,8 +348,7 @@ def paired_api(ready):
 
 
 def paired(window, descriptor, output):
-    window.click("Playlists")
-    window.click("Open " + re.escape(descriptor["playlistName"]))
+    window.open_playlist(descriptor["playlistName"])
     for width in (1280, 480):
         resize(window, (width, 840 if width == 1280 else 570))
         source = subtree(window, "catalog-scroll")

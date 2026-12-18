@@ -20,7 +20,8 @@ from time import sleep
 
 sys.dont_write_bytecode = True
 from fixture import Failure, check, private_env
-from native import DOWN, END, ESCAPE, RETURN, bounds, contains, desktop, element_id, element_type, named, wait
+from native import (DOWN, END, ESCAPE, F10, RETURN, SAVED, SHIFT, bounds, contains,
+                    desktop, element_id, element_type, named, wait)
 
 
 COUNT = 1207
@@ -199,17 +200,45 @@ class Review:
             self.evidence(boundary=[number, number + 1], boxes=[earlier, later])
         self.expect()
 
-    def open_detail(self, kind, name, parent, index):
-        self.window.click(f"Open {name}")
-        self.expect("row", parent, "open", index, "")
+    def sidebar(self):
+        window = self.window
+        window.section("History")
+        window.rail_playlist("Synthetic Manual")  # Expanded without a click.
+        window.click("Playlists")
+        window.section("History")
+        window.absent("Synthetic Manual|Synthetic Rules", roles=("Button",))
+        window.click("Playlists")
+        rules = window.rail_playlist("Synthetic Rules")
+        check("Saved on this device" in rules.get("accessibleDescription", ""), "missing sidebar download state")
+        window.playlist_menu("Synthetic Rules")
+        option = "Remove offline save · Synthetic Rules"
+        check(window.find(option, roles=("Button",)).get("accessibleChecked"), "saved action is unchecked")
+        window.key(ESCAPE)
+        window.absent(option, roles=("Button",))
+        window.shortcut(SHIFT, F10)  # Dismissal restored the playlist, not the heading.
+        window.click("Add to queue · Synthetic Rules")
+        self.expect("rail", "fixture-rules", "11", "queue")
+        window.section("History")
+        for option, mode in (("New playlist", "new-manual"), ("New rules playlist", "new-rules")):
+            window.click("Create playlist")
+            window.click(option)
+            self.expect("page", "history", "prepare-" + mode, "")
+            window.title(option)
+            window.click("Cancel")
+            self.expect("page", "history", "cancel-form", mode)
+            window.section("History")
+        print("PASS sidebar expansion, download state, right-click/keyboard action and both creation forms", flush=True)
+
+    def open_detail(self, kind, name, playlist_id, revision):
+        self.window.open_playlist(name)
+        self.expect("rail", playlist_id, revision, "open")
         self.detail = kind
-        self.window.title(name)
-        self.window.find("Back", roles=("Button",))
+        check(self.window.rail_playlist(name).get("accessibleChecked"), "opened playlist is not selected")
         self.window.absent(PAGER, roles=("Button",))
         self.context(1)
 
     def manual(self):
-        self.open_detail("playlist-manual", "Synthetic Manual", "playlists", 0)
+        self.open_detail("playlist-manual", "Synthetic Manual", "fixture-manual", "7")
         self.boundaries([100])
         self.alignment([100, 101, 102], "01-manual-old-boundary")
         self.face(100)
@@ -298,13 +327,14 @@ class Review:
         self.window.absent("Done", roles=("Button",))
         check(bounds(self.context(1100)[0]) == before, "Edit order / Done changed playlist scroll")
         self.window.pixels("05-manual-order-done")
-        self.window.click("Back")
-        self.expect("navigate", self.detail, "back")
-        self.window.find("Open Synthetic Manual", roles=("Button",))
+        self.window.back_control(enabled=False)
+        self.key(ESCAPE)
+        self.expect()
+        self.context(1100)
         print("PASS manual continuous boundaries, last row, exact pointer/keyboard play and menu, Back and Done", flush=True)
 
     def rules(self):
-        self.open_detail("playlist-rules", "Synthetic Rules", "playlists", 1)
+        self.open_detail("playlist-rules", "Synthetic Rules", "fixture-rules", "11")
         self.boundaries([100, 1100, 1200, 100])
         self.face(101)
         self.drag_scrollbar_to_tail()
@@ -322,15 +352,22 @@ class Review:
         self.expect()
         self.window.click("Add to queue · Repeated recording")
         self.row_action("queue", COUNT)
-        self.window.click("Back")
-        self.expect("navigate", self.detail, "back")
-        self.window.find("Open Synthetic Rules", roles=("Button",))
-        print("PASS rules continuous boundaries, exact last-row play/menu and Back", flush=True)
+        self.window.back_control(enabled=False)
+        print("PASS rules continuous boundaries, exact last-row play/menu and root navigation", flush=True)
 
     def saved(self):
-        self.window.click("Saved offline")
-        self.expect("navigate", "playlists", "offline")
-        self.open_detail("saved-collection", "Synthetic Saved", "offline", 0)
+        self.window.click("Settings")
+        self.expect("navigate", self.detail, "settings")
+        self.window.click(SAVED)
+        self.expect("navigate", "settings", "offline")
+        self.window.saved_tab()
+        self.window.click("Open Synthetic Saved")
+        self.expect("row", "offline", "open", 0, "")
+        self.detail = "saved-collection"
+        self.window.title("Synthetic Saved")
+        self.window.back_control(enabled=True)
+        self.window.absent(PAGER, roles=("Button",))
+        self.context(1)
         self.boundaries([100])
         self.reveal(99, 101)
         _, unavailable = self.context(99)
@@ -347,7 +384,13 @@ class Review:
         self.alignment([1205, 1206, COUNT], "08-saved-last")
         self.key(ESCAPE)
         self.expect("navigate", self.detail, "back")
+        self.window.saved_tab()
         self.window.find("Open Synthetic Saved", roles=("Button",))
+        self.window.click_element(self.window.back_control(enabled=True))
+        self.expect("navigate", "offline", "back")
+        self.window.back_control(enabled=False)
+        check(self.window.find("Player & device", roles=("Button",)).get("accessibleChecked"),
+              "Back from Saved offline did not restore the default Settings tab")
         print("PASS Saved continuous boundaries, unavailable occurrence, exact last-row play and Back", flush=True)
 
 
@@ -375,6 +418,7 @@ def main():
             with desktop(binary, runtime, env, output) as window:
                 check(window.window_properties()["scaleFactor"] == 1, "expected a scale-1 native display")
                 review = Review(window, journal)
+                review.sidebar()
                 review.manual()
                 review.rules()
                 review.saved()

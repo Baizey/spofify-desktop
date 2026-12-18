@@ -982,7 +982,8 @@ impl PersonalAccess {
                         .filter(|p| p.kind == PlaylistKind::Derived)
                         && !state.replica.can_play_shared_playlist(&meta.id)
                     {
-                        meta.capabilities.play = false;
+                        // Keep the summary capability for requesting a fresh detail
+                        // from the sidebar. Only that live detail can authorize the save.
                         meta.capabilities.copy_to_manual = false;
                         row.playable = false;
                         row.playback = None;
@@ -1067,7 +1068,7 @@ impl PersonalAccess {
                     return Some(None);
                 }
                 Effect::Delete { id } if change.deleted.as_ref() == Some(id) => {
-                    return Some(Some(Route::Playlists));
+                    return Some(Some(Route::History));
                 }
                 Effect::Rules {
                     id,

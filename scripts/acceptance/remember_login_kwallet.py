@@ -25,7 +25,7 @@ from fixture import Api, Failure, check, fixture, private_env, stop
 from native import REMEMBER_LOGIN, bounds, desktop, element_id, login_options, player_bar, verify, wait
 from remember_login import SERVER, assert_idle, disabled_login, interrupted, no_profile_secrets, store_metadata
 from remember_login_wire import recorded_origin, vacant_output
-from workspace_checks import open_manual, open_playlists, play_manual
+from workspace_checks import open_manual, play_manual
 
 DBUS = "org.freedesktop.DBus"
 NAME = "org.freedesktop.secrets"
@@ -157,7 +157,6 @@ def sign_out(window):
 
 def play_pause(window, receipt, pcm):
     from audio_smoke import heard_tone
-    open_playlists(window)
     open_manual(window)
     mark = len(receipt.events())
     baseline = pcm.stat().st_size
