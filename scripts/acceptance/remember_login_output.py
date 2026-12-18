@@ -14,7 +14,7 @@ from fixture import Failure, check
 from native import Window, mcp_class, player_bar, wait
 from playback import Peer
 from remember_login_wire import admitted, event, no_writes, settle, state, vacant_output
-from workspace_checks import open_manual, open_playlists, play_manual
+from workspace_checks import open_manual, play_manual
 
 
 @contextmanager
@@ -191,7 +191,6 @@ def output_relaunches(binary, root, env, receipt, pcm, mark, *, on_restore, remo
         wait("Go default output grant", lambda: latest_grant(receipt, mark, old))
         # A passive real Go observer fences canonical state at disconnect.
         with Peer(remote_api) as observer:
-            open_playlists(window)
             open_manual(window)
             play_mark, start = len(receipt.events()), pcm.stat().st_size
             play_manual(window)

@@ -1,10 +1,86 @@
 import { ScrollView } from "std-widgets.slint";
+import { OverflowMenu } from "overflow-menu.slint";
+import { PlaylistListIndicator, PlaylistListOffline, PlaylistOfflineMark } from "playlist-list-offline.slint";
 import { Action, Caption, Divider, Eyebrow, Theme } from "theme.slint";
+
+export struct RailPlaylist {
+    id: string, title: string, revision: string, actions: [string], offline: PlaylistListOffline,
+}
 
 component RailAction inherits Action {
     accessible-checkable: true;
     accessible-checked: self.selected;
     animate background { duration: Theme.reduce-motion || self.has-hover || self.has-focus || !self.enabled || self.selected ? 0ms : 85ms; easing: ease-out; }
+}
+
+component RailHeading inherits RailAction {
+    in property <bool> expanded;
+    in property <bool> compact;
+    leading: true; leading-inset: compact ? 5px : 10px;
+    quiet: true; min-width: 0px; height: 32px;
+    accessible-expanded: expanded;
+    accessible-checkable: false;
+    Text {
+        x: parent.width - self.width - (root.compact ? 1px : 5px); y: 0px;
+        width: 14px; height: parent.height;
+        text: root.expanded ? "⌄" : "›"; color: Theme.muted;
+        horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
+    }
+}
+
+component RailScroll inherits ScrollView {
+    @children
+    horizontal-scrollbar-policy: always-off;
+    content-width: self.visible-width;
+    function fit() { self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px); }
+    changed content-height => { self.fit(); }
+    changed visible-height => { self.fit(); }
+    public function reveal(y: length, h: length) {
+        if y < -self.content-y { self.content-y = -y; }
+        else if y + h > -self.content-y + self.visible-height {
+            self.content-y = min(0px, self.visible-height - y - h);
+        }
+    }
+}
+
+// Keep the full name lane until the row is hovered or reached by keyboard.
+// A context click, Menu, Shift+F10 and the trailing button share one popup.
+component PlaylistLeaf inherits TouchArea {
+    in property <RailPlaylist> entry;
+    in property <bool> selected;
+    in property <length> window-height;
+    callback activated(string);
+    callback focused();
+    property <bool> show-actions: menu.visible && (self.has-hover || face.has-focus || menu.engaged);
+    mouse-cursor: MouseCursor.pointer;
+    face := RailAction {
+        x: 0px; y: 0px; width: parent.width - (root.show-actions ? menu.width : 0px); height: parent.height;
+        leading: true; leading-inset: 31px; min-width: 0px; quiet: true;
+        enabled: root.enabled; text: root.entry.title; selected: root.selected;
+        accessible-description: root.entry.offline.description;
+        click-scope: root.entry.id + "|" + root.entry.revision;
+        changed has-focus => { if self.has-focus { root.focused(); } }
+        clicked => { root.activated("open"); }
+        context-requested => { return menu.open-menu(); }
+        if root.entry.offline.mark == PlaylistOfflineMark.None: Divider {
+            x: 14px; y: 0px; width: root.selected ? 2px : 1px; height: parent.height;
+            background: root.selected ? Theme.primary : Theme.line;
+        }
+        if root.entry.offline.mark != PlaylistOfflineMark.None: PlaylistListIndicator {
+            x: 0px; y: 0px; width: 30px; height: parent.height;
+            status: root.entry.offline; badge: root.entry.offline.retained;
+        }
+    }
+    menu := OverflowMenu {
+        x: parent.width - self.width; y: 0px; width: 28px; height: parent.height;
+        visible: root.enabled && root.entry.actions.length > 0;
+        opacity: root.show-actions ? 1 : 0;
+        label: "Show actions for " + root.entry.title; open-label: "Hide actions for " + root.entry.title;
+        item-context: root.entry.title; context-key: face.click-scope;
+        actions: root.entry.actions; window-height: root.window-height; align-menu-left: true;
+        focused => { root.focused(); }
+        action(op) => { if root.enabled { root.activated(op); } }
+    }
 }
 
 export component WorkspaceRail inherits Rectangle {
@@ -14,35 +90,38 @@ export component WorkspaceRail inherits Rectangle {
     in property <bool> locked;
     in property <string> history-leaf: "recent";
     property <bool> history-open: root.kind == "history" || root.kind == "recent";
+    in property <[RailPlaylist]> playlists;
+    in property <string> active-playlist;
+    in property <bool> can-create;
+    in property <length> window-height;
+    in-out property <bool> playlists-open: true;
+    changed active-playlist => { if self.active-playlist != "" { self.playlists-open = true; } }
+    callback playlist-action(string, string, string);
     callback history-changed(string);
     callback navigate(string);
     public function restore-focus() {
-        if root.kind == "offline" || root.kind == "saved-collection" { saved.take-focus(); }
-        else if root.kind == "settings" || root.kind == "appearance" || root.kind == "account" { settings.take-focus(); }
-        else if root.kind == "playlists" || root.kind == "playlist" || root.kind == "playlist-manual" || root.kind == "playlist-rules" || root.kind == "picker" { playlists.take-focus(); }
+        if settings.selected { settings.take-focus(); }
+        else if root.active-playlist != "" || root.kind == "playlist" || root.kind == "playlist-manual" || root.kind == "playlist-rules" || root.kind == "picker" { playlist-heading.take-focus(); }
         else { history.take-focus(); }
     }
     background: Theme.rail;
-    property <bool> short: root.height < 370px;
+    property <bool> short: root.height < 440px;
+    property <length> gap: root.short ? 2px : 5px;
     property <length> left-inset: root.compact ? 7px : 14px;
     property <length> right-inset: root.compact ? 7px : 15px;
     Divider { x: parent.width - 1px; y: 0px; width: 1px; height: parent.height; }
-    // Keep account and Settings above the dock even if banners reduce the rail viewport.
-    scroll := ScrollView {
-        x: 0px; y: 0px; width: parent.width; height: max(0px, footer.y);
-        horizontal-scrollbar-policy: always-off;
-        content-width: self.visible-width; content-height: nav.preferred-height;
-        function reveal(y: length, h: length) {
-            if y < -self.content-y { self.content-y = -y; }
-            else if y + h > -self.content-y + self.visible-height {
-                self.content-y = min(0px, self.visible-height - y - h);
-            }
-        }
+    // At minimum height reserve room for playlist rows even with History
+    // expanded. Only scroll the upper navigation if a banner crowds it out.
+    nav-scroll := RailScroll {
+        x: 0px; y: 0px; width: parent.width;
+        height: min(nav.preferred-height, max(0px, footer.y - heading.height - 3 * root.gap
+            - min(2, root.playlists.length) * list.pitch));
+        content-height: nav.preferred-height;
         nav := VerticalLayout {
-            x: 0px; y: 0px; width: scroll.visible-width; height: self.preferred-height;
+            x: 0px; y: 0px; width: root.width; height: self.preferred-height;
             padding-left: root.left-inset; padding-right: root.right-inset;
-            padding-top: root.short ? 4px : 12px; spacing: root.short ? 2px : 5px;
-            HorizontalLayout {
+            padding-top: root.short ? 4px : 12px; spacing: root.gap;
+            if !root.history-open || root.height >= 330px: HorizontalLayout {
                 height: root.short ? 34px : 40px; spacing: root.compact ? 7px : 10px;
                 Rectangle {
                     width: root.compact ? 22px : 30px;
@@ -53,19 +132,14 @@ export component WorkspaceRail inherits Rectangle {
                     vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide;
                 }
             }
-            Rectangle { height: root.short ? 3px : 13px; }
-            Eyebrow { text: "YOUR LIBRARY"; color: Theme.muted; height: root.short ? 18px : 22px; }
-            history := RailAction {
-                text: "History"; icon: "◷"; leading: true; quiet: true; min-width: 0px; height: 32px;
-                accessible-expanded: root.history-open;
-                accessible-checkable: false;
+            if !root.short: Rectangle { height: 13px; }
+            if !root.history-open || root.height >= 350px: Eyebrow {
+                text: "YOUR LIBRARY"; color: Theme.muted; height: root.short ? 18px : 22px;
+            }
+            history := RailHeading {
+                text: "History"; icon: "◷"; compact: root.compact; expanded: root.history-open;
                 enabled: !root.locked; clicked => { root.navigate("history"); }
-                changed has-focus => { if self.has-focus { scroll.reveal(self.y, self.height); } }
-                Text {
-                    x: parent.width - self.width - 12px; y: 0px; height: parent.height;
-                    text: root.history-open ? "⌄" : "›"; color: Theme.muted;
-                    vertical-alignment: center; accessible-role: none;
-                }
+                changed has-focus => { if self.has-focus { nav-scroll.reveal(self.y, self.height); } }
             }
             if root.history-open: leaves := Rectangle {
                 height: entries.preferred-height;
@@ -75,11 +149,11 @@ export component WorkspaceRail inherits Rectangle {
                     for leaf in [{ name: "Recent", id: "recent" }, { name: "Top", id: "top" },
                                  { name: "Year", id: "year" }, { name: "Month", id: "month" }]: RailAction {
                         text: leaf.name; quiet: true; leading: true;
-                        leading-inset: 12px; label-min-inset: 0px; min-width: 0px; height: root.short ? 26px : 28px;
+                        leading-inset: 12px; label-min-inset: 0px; min-width: 0px; height: root.short ? 25px : 28px;
                         selected: root.history-leaf == leaf.id;
                         enabled: !root.locked;
                         clicked => { root.history-changed(leaf.id); }
-                        changed has-focus => { if self.has-focus { scroll.reveal(leaves.y + self.y, self.height); } }
+                        changed has-focus => { if self.has-focus { nav-scroll.reveal(leaves.y + self.y, self.height); } }
                         if self.selected: Rectangle {
                             x: 0px; y: 4px; width: 2px; height: parent.height - 8px;
                             background: Theme.primary; border-radius: 1px; accessible-role: none;
@@ -87,34 +161,57 @@ export component WorkspaceRail inherits Rectangle {
                     }
                 }
             }
-            playlists := RailAction {
-                text: "Playlists"; icon: "playlists"; leading: true; quiet: true; min-width: 0px;
-                selected: root.kind == "playlists" || root.kind == "playlist" || root.kind == "playlist-manual" || root.kind == "playlist-rules" || root.kind == "picker";
-                accessible-description: self.selected ? "Current section" : "Your playlists";
-                enabled: !root.locked; clicked => { root.navigate("playlists"); }
-                changed has-focus => { if self.has-focus { scroll.reveal(self.y, self.height); } }
-            }
-            Rectangle { height: root.short ? 3px : 13px; }
-            Divider { }
-            Eyebrow { text: "ON THIS DEVICE"; color: Theme.muted; height: root.short ? 19px : 25px; letter-spacing: root.compact ? 0.6px : 1.2px; }
-            saved := RailAction {
-                text: "Downloads"; icon: "↓"; leading: true; quiet: true; min-width: 0px;
-                selected: root.kind == "offline" || root.kind == "saved-collection";
-                accessible-description: self.selected ? "Current section" : "Music saved on this device";
-                enabled: !root.locked; clicked => { root.navigate("offline"); }
-                changed has-focus => { if self.has-focus { scroll.reveal(self.y, self.height); } }
-            }
+        }
+    }
+    heading := Rectangle {
+        x: root.left-inset; y: nav-scroll.height + root.gap;
+        width: parent.width - self.x - root.right-inset; height: 32px;
+        playlist-heading := RailHeading {
+            x: 0px; width: parent.width - (root.can-create ? create.width : 0px);
+            text: "Playlists"; icon: "playlists"; compact: root.compact; expanded: root.playlists-open;
+            selected: !root.playlists-open && root.active-playlist != "";
+            enabled: !root.locked; clicked => { root.playlists-open = !root.playlists-open; }
+        }
+        create := OverflowMenu {
+            x: parent.width - self.width; y: 0px; width: root.compact ? 28px : 32px; height: parent.height;
+            visible: root.can-create && !root.locked;
+            closed-icon: "+"; label: "Create playlist"; align-menu-left: true;
+            window-height: root.window-height;
+            actions: ["new-manual", "new-rules"];
+            action(op) => { if self.visible { root.playlist-action("", "", op); } }
+        }
+    }
+    list := RailScroll {
+        x: 0px; y: heading.y + heading.height + root.gap; width: parent.width;
+        height: max(0px, footer.y - self.y - root.gap);
+        visible: root.playlists-open && root.playlists.length > 0;
+        accessible-role: AccessibleRole.list;
+        accessible-label: "Playlists";
+        accessible-item-count: root.playlists.length;
+        property <length> pitch: root.short ? 28px : 30px;
+        content-height: root.playlists.length * self.pitch;
+        for i in root.playlists.length: PlaylistLeaf {
+            x: root.left-inset; y: i * list.pitch; height: list.pitch;
+            width: list.visible-width - self.x - (list.content-height > list.visible-height ? 15px : root.right-inset);
+            entry: root.playlists[i]; selected: root.active-playlist != "" && self.entry.id == root.active-playlist;
+            enabled: list.visible && !root.locked; window-height: root.window-height;
+            init => { if self.selected { list.reveal(self.y, self.height); } }
+            changed selected => { if self.selected { list.reveal(self.y, self.height); } }
+            focused => { list.reveal(self.y, self.height); }
+            activated(op) => { root.playlist-action(self.entry.id, self.entry.revision, op); }
         }
     }
     footer := VerticalLayout {
         x: 0px; y: root.height - self.height; width: parent.width; height: self.preferred-height;
         padding-left: root.left-inset; padding-right: root.right-inset;
-        padding-bottom: root.short ? 4px : 12px; spacing: root.short ? 2px : 5px;
+        padding-bottom: root.short ? 4px : 12px; spacing: root.gap;
         if root.account != "": Caption { text: root.account; height: root.short ? 18px : 22px; }
         settings := RailAction {
             text: "Settings"; icon: "⚙"; leading: true; quiet: true; min-width: 0px;
-            selected: root.kind == "settings" || root.kind == "appearance" || root.kind == "account";
-            accessible-description: self.selected ? "Current section" : "Listening, seekbar style and account";
+            height: root.short ? 32px : 38px;
+            selected: root.kind == "settings" || root.kind == "appearance" || root.kind == "account"
+                || root.kind == "offline" || root.kind == "saved-collection";
+            accessible-description: self.selected ? "Current section" : "Player, account and saved music";
             enabled: !root.locked; clicked => { root.navigate("settings"); }
         }
     }

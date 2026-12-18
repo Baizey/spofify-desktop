@@ -41,7 +41,6 @@ from settings import resize
 
 MODE = (1280, 840)
 ROW_TITLE = TITLES[1]
-SAVED = "Saved offline"
 SONG = re.compile(r"Song (\d+)(?:, (?:Playing|Current track))?")
 FORBIDDEN = r"Load more|Show more|Next page|Previous page|First page|Last page|Retry|Try again"
 
@@ -194,10 +193,14 @@ class Review(View):
         return next((e for e in children if e.get("accessibleRole") == "Button" and e.get("accessibleEnabled", True)
                      and self.window.matches(e, label)), None)
 
-    def open_detail(self, title):
-        self.window.click("Open " + name_filter(title))
-        self.window.title(title)
-        self.find("Back")
+    def open_detail(self, title, *, saved=False):
+        if saved:
+            self.window.open_saved()
+            self.window.click("Open " + name_filter(title))
+            self.window.title(title)
+            self.window.back_control(enabled=True)
+        else:
+            self.window.open_playlist(title)
 
     def nav(self, name):
         self.window.click(name)
@@ -211,8 +214,7 @@ class Review(View):
             return next((e for e in self.window.elements() if self.window.matches(e, "Remove offline save") and
                          e.get("accessibleChecked") and e.get("accessibleDescription") == "Saved on this device"), None)
         wait(f"committed offline audio for {title}", committed, 28)
-        self.window.click("Back")
-        self.find("Open " + name_filter(title))
+        check(self.window.rail_playlist(title).get("accessibleDescription"), "missing sidebar download state")
 
     def geometry(self, title, rows, labels):
         self.park()
@@ -313,24 +315,21 @@ class Review(View):
         drifts = {key: gap for key, gap in metrics.items() if gap > 1}
         check(not drifts, f"{label}: more than 1px shared-geometry or rendered ink drift {drifts}")
 
-    def list_page(self, tag):
-        self.nav("Playlists")
-        lines = {}
-        try:
-            for label in (MANUAL, RULES):
-                face = self.find("Open " + name_filter(label))
-                line = next((e for e in self.window.elements() if element_type([e], "MediaLine") and contains(e, face)), None)
-                check(line, f"{label}: missing ordinary playlist row")
-                lines[label] = line
-        except Failure:
-            self.frame(tag + "-playlists-missing-rows")
-            raise
-        self.event(listing=tag, rows={name: bounds(line) for name, line in lines.items()})
-        return self.sample(tag + "-playlists", "Playlists", lines)
+    def sidebar(self, tag):
+        self.nav("History")
+        self.park()
+        rows = {name: self.window.rail_playlist(name) for name in (MANUAL, RULES)}
+        geometry = {"row:" + name: bounds(face) for name, face in rows.items()}
+        mark = element_type(self.window.subtree(rows[MANUAL]), "PlaylistListIndicator")
+        check(mark and contains(rows[MANUAL], mark), "missing or clipped manual download mark")
+        geometry["control:download"] = bounds(mark)
+        png = self.frame(tag + "-playlists")
+        self.event(listing=tag, boxes=geometry, sha256=sha256(png).hexdigest())
+        return Frame(png, geometry)
 
-    def detail_top(self, tag, title):
+    def detail_top(self, tag, title, *, saved=False):
         try:
-            self.open_detail(title)
+            self.open_detail(title, saved=saved)
             wait("first five rows in native detail", lambda: all(n in self.visible_songs() for n in (1, 5)), 4)
             rows = self.near(1, 5)
         except Failure:
@@ -342,8 +341,8 @@ class Review(View):
                   rows[n][0] for n in range(1, 6)}
         return self.sample(tag + "-top", title, points, ("Play", "Add to queue", "Remove offline save"))
 
-    def detail(self, tag, title):
-        top = self.detail_top(tag, title)
+    def detail(self, tag, title, *, saved=False):
+        top = self.detail_top(tag, title, saved=saved)
         self.window.absent(FORBIDDEN, roles=("Button",))
         if tag == "offline-rules":
             self.window.absent(r"Play(?: track:)? " + name_filter(TITLES[4]), roles=("Button",))
@@ -368,8 +367,11 @@ class Review(View):
             check(self.focused_song(last), f"{tag}: End did not visibly focus the final occurrence")
             self.frame(tag + "-end")
         self.window.shortcut(ALT, LEFT)
-        self.find("Open " + name_filter(title))
-        self.window.absent("Back", roles=("Button",))
+        if saved:
+            self.window.saved_tab()
+        else:
+            self.window.back_control(enabled=False)
+            self.window.title(title)
         return top
 
     def focused_song(self, number):
@@ -395,15 +397,15 @@ class Review(View):
         return self.sample(tag + "-search", "Search", {ROW_TITLE: line}), search.get("accessibleLabel")
 
     def search(self, tag):
-        self.nav("Playlists")
+        self.nav("History")
         query(self.window, ROW_TITLE)
         result = self.sample_search(tag)
         self.window.shortcut(ALT, LEFT)
-        self.window.section("Playlists")
+        self.window.section("History")
         return result
 
     def album_from_search(self, *, offline):
-        self.nav("Playlists")
+        self.nav("History")
         query(self.window, ROW_TITLE)
         self.window.title("Search")
         self.clicked("recording title opens its album", lambda: self.find("Open album for " + name_filter(ROW_TITLE)))
@@ -419,7 +421,7 @@ class Review(View):
         self.window.click("Back")
         self.sample_search("title-back-offline" if offline else "title-back-online")
         self.window.shortcut(ALT, LEFT)
-        self.window.section("Playlists")
+        self.window.section("History")
 
     def fixture_offline_intent(self, root):
         path = root / "parity-mode-intent"
@@ -433,7 +435,7 @@ class Review(View):
 
     def in_place(self, root, title=None):
         tag = "in-place-manual" if title else "in-place-search"
-        self.nav("Playlists")
+        self.nav("History")
         if title:
             self.open_detail(title)
             self.near(99, 102)
@@ -460,9 +462,9 @@ class Review(View):
             after, after_label = self.sample_search(tag + "-after")
             check(label == after_label, "mode change changed Search input identity")
             self.compare(tag, before, after)
-        self.window.shortcut(ALT, LEFT)
-        self.window.section("Playlists")
-        self.window.absent("Back", roles=("Button",))
+            self.window.shortcut(ALT, LEFT)
+            self.window.section("History")
+        self.window.back_control(enabled=False)
 
     def go_offline(self, tag):
         self.nav("Settings")
@@ -604,18 +606,13 @@ class Review(View):
         self.frame("offline-header-play-ordered-duplicates")
         self.window.click("Close play queue")
 
-    def playlist_card_play(self):
-        self.nav("Playlists")
-        open_label = "Open " + name_filter(RULES)
-        # Hover the native face by geometry; the ordinary Play control may
-        # appear over the leading artwork instead of occupying a fixed column.
-        x, y = center(bounds(self.find(open_label)))
-        self.window.mcp.call("move_pointer", {"windowHandle": self.window.handle, "position": {"x": x, "y": y}})
-        self.clicked("Play partial Rules from its card", lambda: self.find("Play " + name_filter(RULES)))
-        self.find(open_label)  # Play must not open detail.
+    def partial_rules_play(self):
+        self.open_detail(RULES)
+        self.find("Add to queue")
+        self.clicked("Play partial Rules from detail", lambda: self.header_button("Play"))
         self.window.click("Play queue")
         self.queue([TITLES[i] for i in [*ORDER[:4], ORDER[5]]])
-        self.frame("offline-playlists-card-play")
+        self.frame("offline-rules-detail-play")
         self.window.click("Close play queue")
 
 
@@ -690,7 +687,6 @@ def journey(window, output, magick, wire, ready, args, root, pcm):
                         and e.get("accessibleRole") == "Button" and e.get("accessibleEnabled")), None)
     if close_queue:
         window.click_element(close_queue)
-    review.nav("Playlists")
     with verify(failures, f"online save {MANUAL}"):
         review.pin(MANUAL)
     if args.frames_first:
@@ -699,7 +695,7 @@ def journey(window, output, magick, wire, ready, args, root, pcm):
             if mode == "offline":
                 review.go_offline("first")
             with verify(failures, f"{mode} Playlists"):
-                captures[mode, "Playlists"] = review.list_page(mode)
+                captures[mode, "Playlists"] = review.sidebar(mode)
             with verify(failures, f"{mode} partial Rules"):
                 captures[mode, "partial Rules"] = review.detail_top(mode + "-partial-rules", RULES)
         for label in ("Playlists", "partial Rules"):
@@ -708,26 +704,24 @@ def journey(window, output, magick, wire, ready, args, root, pcm):
                     review.compare(label, captures["online", label], captures["offline", label])
         return failures
     online = {}
-    for tag, run in (("list", lambda: review.list_page("online")),
+    for tag, run in (("list", lambda: review.sidebar("online")),
                      ("manual", lambda: review.detail("online-manual", MANUAL)),
                      ("rules", lambda: review.detail("online-rules", RULES)),
                      ("search", lambda: review.search("online"))):
         with verify(failures, "online " + tag):
             online[tag] = run()
-        review.nav("Playlists")
-    review.nav(SAVED)
     with verify(failures, "online Saved detail"):
-        online["saved"] = review.detail("online-saved", MANUAL)
+        online["saved"] = review.detail("online-saved", MANUAL, saved=True)
     with verify(failures, "online Search title opens complete album"):
         review.album_from_search(offline=False)
     review.go_offline("first")
     with verify(failures, "offline Search title opens verified partial album"):
         review.album_from_search(offline=True)
-    for tag, run in (("list", lambda: review.list_page("offline")),
+    for tag, run in (("list", lambda: review.sidebar("offline")),
                      ("manual", lambda: review.detail("offline-manual", MANUAL)),
                      ("rules", lambda: review.detail("offline-rules", RULES)),
                      ("search", lambda: review.search("offline")),
-                     ("saved", lambda: (review.nav(SAVED), review.detail("offline-saved", MANUAL))[1])):
+                     ("saved", lambda: review.detail("offline-saved", MANUAL, saved=True))):
         with verify(failures, "offline " + tag):
             offline = run()
             if tag in online:
@@ -736,21 +730,19 @@ def journey(window, output, magick, wire, ready, args, root, pcm):
                     check(online[tag][1] == offline[1], f"mode-specific Search identity {online[tag][1]!r} → {offline[1]!r}")
                 else:
                     review.compare(tag, online[tag], offline)
-        review.nav(SAVED if tag == "saved" else "Playlists")
     with verify(failures, "ordinary offline Play and ordered duplicate queue"):
-        review.nav("Playlists")
         review.playback(MANUAL, pcm)
-    with verify(failures, "offline ordinary playlist card Play"):
-        review.playlist_card_play()
+    with verify(failures, "offline partial Rules detail Play"):
+        review.partial_rules_play()
     with verify(failures, "cancel explicit reconnect"):
         review.reconnect("cancel", success=False)
     with verify(failures, "explicit reconnect succeeds"):
         review.reconnect("return", success=True)
     with verify(failures, "repeat physical mode transition"):
         review.go_offline("repeat")
-        review.list_page("repeat-offline")
+        review.sidebar("repeat-offline")
         review.reconnect("repeat-return", success=True)
-        review.list_page("repeat-online")
+        review.sidebar("repeat-online")
     if args.in_place_fixture:
         for title in (MANUAL, None):
             with verify(failures, f"in-place mode change of {title or 'Search'}"):

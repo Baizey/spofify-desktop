@@ -4,8 +4,8 @@ import re
 from time import monotonic, sleep
 
 from fixture import Failure, check
-from native import (ALT, CONTROL, DESKTOP, ESCAPE, LEFT, OFFLINE_SWITCH, OLD_NAV, PLAYLIST,
-                    RETURN, SAVED, TAB, TRACK, assert_disjoint, assert_dock_anchor, assert_empty_dock, bounds, contains,
+from native import (ALT, COMPACT, CONTROL, DESKTOP, ESCAPE, F10, LEFT, OFFLINE_SWITCH, OLD_NAV, PLAYLIST,
+                    RETURN, SAVED, SHIFT, TAB, TRACK, assert_disjoint, assert_dock_anchor, assert_empty_dock, bounds, contains,
                     dock_identity, element_id, element_type, named, player_bar, wait)
 from wire_ui import (ALBUM_NAME, ARTIST_NAME, ENTRIES, GUEST_NAME, ID_ONLY_RELEASE,
                      LARGE_MANUAL, LARGE_PLAYLIST_COUNT, LARGE_RULE, NAME_ONLY,
@@ -16,19 +16,13 @@ QUEUE_TITLE = "Queue"
 QUEUE_CONTROLS = ("Shuffle", r"Repeat: (off|one|all)")
 
 
-def open_playlists(window):
-    window.click("Playlists")
-    window.section("Playlists")
-    window.find(f"Open {PLAYLIST}", roles=("Button",))
-
-
 def open_manual(window):
-    window.click(f"Open {PLAYLIST}")
+    window.open_playlist(PLAYLIST)
     manual_detail(window)
 
 
 def play_manual(window):
-    actions = element_id(window.elements(), "playlist-tools")
+    actions = element_id(window.elements(), "playlist-header")
     check(actions, "missing playlist actions for Play")
     window.click("Play", within=actions)
 
@@ -50,7 +44,7 @@ def playlist_option_trigger(title):
 
 EDITORS = {"Rename": ("Rename playlist", "Playlist name"),
            "Edit rules": ("Edit playlist rules", None),
-           "Delete": ("Delete this playlist?", None)}
+           "Delete": ("Delete “{}”?", None)}
 DETAIL_ACTIONS = ("Play", "Add to queue", "Save offline", "Remove offline save",
                   "Remove from Saved", *EDITORS)
 
@@ -68,10 +62,11 @@ def row_offline_option(window, title, *, saved=False):
 def detail_actions(window, expected, *, optional=()):
     def read():
         elements = window.elements()
-        toolbar = element_id(elements, "playlist-tools")
+        toolbar = element_id(elements, "playlist-header")
         if toolbar is None:
             return None
-        buttons = [e for e in window.subtree(toolbar) if e.get("accessibleRole") == "Button"]
+        buttons = [e for e in window.subtree(toolbar) if e.get("accessibleRole") == "Button"
+                   and e.get("size", {}).get("width", 0) > 0]
         labels = [e.get("accessibleLabel") for e in buttons]
         return (elements, toolbar, buttons, labels) if all(label in labels for label in expected) else None
 
@@ -91,8 +86,11 @@ def detail_actions(window, expected, *, optional=()):
               f"detail action {label} is undersized or clipped: {bounds(button)}")
         if label in expected:
             check(button.get("accessibleEnabled", True), f"detail action {label} is disabled")
-        if label == "Save offline" or (label == "Remove offline save" and "Rename" in expected):
-            check(button.get("accessibleCheckable") and button.get("accessibleChecked", False) == (label != "Save offline"),
+        if label in ("Save offline", "Remove offline save"):
+            # A pending pin can be removed before its first download is committed.
+            checked = button.get("accessibleChecked", False)
+            check(button.get("accessibleCheckable") and (not checked or label == "Remove offline save")
+                  and checked == (button.get("accessibleDescription") == "Saved on this device"),
                   f"wrong accessible offline state for direct action {label}")
     assert_disjoint(list(zip(labels, buttons)))
     if "Play" in expected:
@@ -120,7 +118,7 @@ def cancel_and_reopen_editor(window, title, action, activate):
     dock = dock_identity(window)
 
     def opened():
-        window.title(heading)
+        window.title(heading.format(title))
         check(dock_identity(window) == dock, f"opening {action} moved or replaced the dock")
         if action == "Edit rules":
             window.find("Add include filter", roles=("Button",))
@@ -145,7 +143,8 @@ def cancel_and_reopen_editor(window, title, action, activate):
 
 
 def manual_actions(window, *, capture=None):
-    detail_actions(window, ("Play", "Add to queue", "Save offline", "Rename", "Delete"))
+    detail_actions(window, ("Play", "Add to queue", "Save offline", "Rename", "Delete"),
+                   optional=("Add songs", "Edit order"))
     if capture:
         window.pixels(capture)
     print(f"PASS {window.dimensions()[0]:g}px manual playlist has single direct actions", flush=True)
@@ -153,20 +152,19 @@ def manual_actions(window, *, capture=None):
 
 def playlist_case_actions(window, summary, activate=None, *, capture=None):
     title = summary["name"]
-    label = re.escape(title)
     count = summary["trackCount"]
     ready = summary["kind"] == "manual" or summary.get("evaluationState") == "ready"
     playable = ready and summary["capabilities"]["play"] and summary["availableCount"] > 0
-    row_play = f"Play {label}"
-    window.find(f"Open {label}", roles=("Button",))
-    if playable:
-        window.find(row_play, roles=("Button",))
+    window.playlist_menu(title)
+    window.absent(playlist_option("Play", title), roles=("Button",))
+    if ready and summary["capabilities"]["play"]:
+        row_offline_option(window, title)
     else:
-        window.absent(row_play, roles=("Button",))
-    window.click(playlist_option_trigger(title))
-    row_offline_option(window, title)
+        window.absent(playlist_option("Save offline", title), roles=("Button",))
     row_actions = (*EDITORS, "Add to queue")
-    expected_row = set(editor_actions(summary)) | ({"Add to queue"} if playable else set())
+    # A derived collection requires a current detail before queueing.
+    can_queue = playable and summary["kind"] == "manual"
+    expected_row = set(editor_actions(summary)) | ({"Add to queue"} if can_queue else set())
     for action in row_actions:
         pattern = playlist_option(action, title)
         if action in expected_row:
@@ -174,26 +172,25 @@ def playlist_case_actions(window, summary, activate=None, *, capture=None):
         else:
             window.absent(pattern, roles=("Button",))
     window.key(ESCAPE)
-    if activate and playable:
-        activate(lambda: window.click(row_play))
-
-    window.click(f"Open {label}")
-    window.title(title)
+    window.open_playlist(title)
     if not count:
         window.title("No items here yet")
     # The direct Save action is also a readiness fence for committed detail.
     actions = detail_actions(window, (*(("Play", "Add to queue") if playable else ()),
-                                      "Save offline", *editor_actions(summary)))
+                                      "Save offline", *editor_actions(summary)),
+                             optional=("Add songs", "Edit order") if summary["kind"] == "manual" else ())
+    if playable and summary["kind"] == "derived":
+        window.playlist_menu(title)
+        window.find(playlist_option("Add to queue", title), roles=("Button",))
+        window.key(ESCAPE)
     if capture and window.output:
         window.pixels(capture, DESKTOP[0])
     if activate and playable:
         activate(lambda: window.click_element(actions["Play"]))
-    window.click("Back")
-    playlists_root(window)
+    window.back_control(enabled=False)
 
 
 def synthetic_playlist_actions(window, play_requests):
-    open_playlists(window)
     expected = play_requests()
     for summary, _, _ in (*NEGATIVE_PLAYLISTS, LARGE_MANUAL, LARGE_RULE):
         kind = "derived" if summary["kind"] == "derived" else "playlist"
@@ -211,8 +208,8 @@ def synthetic_playlist_actions(window, play_requests):
                               capture="playlist-actions-wire-large-rules" if summary == LARGE_RULE[0] else None)
     sleep(0.6)  # Drain accidental asynchronous Play from the final navigation.
     check(play_requests() == expected, "playlist navigation sent an unexpected Play")
-    print("PASS synthetic row/detail Play and exact context for 1,161-song manual/rule playlists; "
-          "no Play for empty, no-audio, forbidden or stale cases; offline commands in ellipses", flush=True)
+    print("PASS sidebar permissions and detail Play context for 1,161-song manual/rule playlists; "
+          "no Play for empty, no-audio, forbidden or stale cases", flush=True)
 
 
 def seed_playlist_actions(api, track_id):
@@ -259,10 +256,9 @@ def seed_playlist_actions(api, track_id):
 def real_playlist_actions(window, api, ready):
     from playback import Peer
 
-    window.click("History")  # Don't re-render the playlist list for each seed commit.
+    window.click("History")
     window.section("History")
     cases = seed_playlist_actions(api, ready["duplicateTrackId"])
-    open_playlists(window)
     for summary in cases:
         kind = "derived" if summary["kind"] == "derived" else "playlist"
         identity = "occurrenceId" if kind == "derived" else "entryId"
@@ -281,14 +277,15 @@ def real_playlist_actions(window, api, ready):
                       "Go Play did not use the complete canonical collection and its correct context")
 
         playlist_case_actions(window, summary, activate)
-    print("PASS real Go 0/1,161 manual and rule playlists; both Play surfaces queue all occurrences with canonical context",
+    print("PASS real Go 0/1,161 manual and rule playlists; detail Play queues all occurrences with canonical context",
           flush=True)
 
 
 def cancel_remove_confirmation(window, title, action="Remove offline save"):
     window.click(action)
-    window.title("Remove this saved collection?")
-    window.find("Remove from Saved", roles=("Button",))
+    heading = f"Remove offline save for “{title}”?" if action == "Remove offline save" else f"Remove from Saved: “{title}”?"
+    window.title(heading)
+    window.find(action, roles=("Button",), within=element_type(window.elements(), "Editor"))
     window.find("Cancel", roles=("Button",))
     window.key(RETURN)  # The default must cancel, never remove the pin.
     window.title(title)
@@ -299,28 +296,15 @@ def cancel_remove_confirmation(window, title, action="Remove offline save"):
 def real_playlist_offline_actions(window, ready, *, offline_mode):
     # Use the smaller stock rule playlist for a bounded sync. Check durable
     # intent in both menus, not completion of the background media transfer.
-    open_playlists(window)
     target = next(t for t in ready["targets"] if t.get("playlistKind") == "derived")
     name = target["name"]
     label = re.escape(name)
-    window.click(f"Open {label}")
+    window.playlist_menu(name)
+    window.click(row_offline_option(window, name))
     window.title(name)
-    detail_actions(window, ("Play", "Add to queue", "Save offline", "Rename", "Edit rules", "Delete"))
-    window.click("Save offline")
-
-    def visit_saved():
-        def open_section():
-            elements = window.elements()
-            current = any(window.matches(e, SAVED) and (e.get("accessibleDescription") or "").startswith("Current section")
-                          for e in elements)
-            # Back can be disabled during a durable write on the detail page.
-            if current and named(window, elements, SAVED, role="Text"):
-                return True
-            # Navigation presses during the durable write are ignored.
-            window.click(SAVED)
-            return False
-
-        wait("Saved offline listing after durable playlist change", open_section)
+    window.back_control(enabled=False)
+    pinned = ("Play", "Add to queue", "Remove offline save", "Rename", "Edit rules", "Delete")
+    detail_actions(window, pinned)  # The committed pin, not the initial click, fences navigation.
 
     def work_offline():
         window.click("Settings")
@@ -354,38 +338,41 @@ def real_playlist_offline_actions(window, ready, *, offline_mode):
         window.absent(playlist_option("Add to queue", track), roles=("Button",))
 
     def row_toggle(saved):
-        window.click(playlist_option_trigger(name))
+        face = window.rail_playlist(name)
+        check(bool(face.get("accessibleDescription")) == saved, "incorrect sidebar download description")
+        check(bool(element_type(window.subtree(face), "PlaylistListIndicator")) == saved,
+              "sidebar download indicator and saved state disagree")
+        window.playlist_menu(name)
         row_offline_option(window, name, saved=saved)
         if saved and window.output:
             window.pixels("playlist-actions-real-row-saved")
         window.key(ESCAPE)
 
     def detail_toggle(saved):
-        window.click(f"Open {label}")
-        window.title(name)
+        window.open_playlist(name)
         detail_actions(window, ("Play", "Add to queue", "Remove offline save" if saved else "Save offline",
                                 "Rename", "Edit rules", "Delete"))
         if not saved and window.output:
             window.pixels("playlist-actions-real-detail-unsaved")
 
-    visit_saved()
-    window.find(f"Open {label}", roles=("Button",))
+    window.open_saved()
     window.click(f"Open {label}")
     window.title(name)
-    saved_detail_actions("Remove offline save", offline=False)
-    print("PASS playlist Save created durable intent visible in Saved offline and its online detail", flush=True)
-    open_playlists(window)
+    window.back_control(enabled=True)
+    detail_actions(window, pinned)  # Online pins redirect to their live playlist.
+    print("PASS sidebar Save created durable intent visible in Saved offline and its online detail", flush=True)
     row_toggle(saved=True)
     detail_toggle(saved=True)
     cancel_remove_confirmation(window, name)
-    detail_actions(window, ("Play", "Add to queue", "Remove offline save", "Rename", "Edit rules", "Delete"))
+    detail_actions(window, pinned)
     print("PASS online row reflects durable pin; direct detail removal asks for confirmation with Cancel first", flush=True)
 
     work_offline()
-    visit_saved()
+    window.open_saved()
     window.resize(offline_mode)
     check(window.dimensions()[0] == offline_mode[0], f"expected {offline_mode[0]} logical px for Saved detail")
-    window.click(f"Show actions for {label}")
+    # The sidebar exposes a different menu for this same playlist.
+    window.click(f"Show actions for {label}", within=element_id(window.elements(), "catalog-list"))
     row_offline_option(window, name, saved=True)
     window.key(ESCAPE)
     window.click(f"Open {label}")
@@ -396,11 +383,10 @@ def real_playlist_offline_actions(window, ready, *, offline_mode):
         window.pixels("playlist-actions-real-offline-detail-saved")
     cancel_remove_confirmation(window, name)
     window.key(RETURN)  # Reopen from the restored direct removal action.
-    window.title("Remove this saved collection?")
-    window.click("Remove from Saved")
-    window.title(SAVED)  # A successful removal returns to the listing itself.
-    window.section(SAVED)
-    window.back_control(enabled=False)
+    window.title(f"Remove offline save for “{name}”?")
+    window.click("Remove offline save", within=element_type(window.elements(), "Editor"))
+    window.saved_tab()  # A successful removal returns to the listing itself.
+    window.back_control(enabled=True)
 
     def only_independent_save_remains():
         buttons = [e for e in window.elements() if e.get("accessibleRole") == "Button"]
@@ -414,7 +400,7 @@ def real_playlist_offline_actions(window, ready, *, offline_mode):
     window.click("Go online")
     window.find("Work offline", roles=("Button",))
     window.section("Settings")
-    open_playlists(window)
+    window.find("Create playlist", roles=("Button",))  # Account actions are live again.
     row_toggle(saved=False)
     detail_toggle(saved=False)
     print("PASS real Go fixture: online row/detail reflect durable Save; offline detail removes only the playlist; "
@@ -424,29 +410,27 @@ def real_playlist_offline_actions(window, ready, *, offline_mode):
     # the UI to reach the same legacy Saved Collection detail/remove path.
     album = next(t["name"] for t in ready["targets"] if t["kind"] == "album")
     album_label = re.escape(album)
-    open_playlists(window)
     open_manual(window)
     window.click_element(track_link(window, title_link(TRACK)))
     window.title(album)
     window.click("Save offline")
     window.find(r"Saved (?:all \d+ tracks on this device\.|\d+ of \d+ tracks\. Some audio is unavailable\.)",
                 roles=("Text",), timeout=60)
-    visit_saved()
+    window.open_saved()
     window.click(f"Open {album_label}")
     window.title(album)
     saved_detail_actions("Remove from Saved", offline=False)
     work_offline()
-    visit_saved()
+    window.open_saved()
     window.click(f"Open {album_label}")
     window.title(album)
     saved_detail_actions("Remove from Saved", offline=True)
     cancel_remove_confirmation(window, album, "Remove from Saved")
     window.key(RETURN)
-    window.title("Remove this saved collection?")
-    window.click("Remove from Saved")
-    window.title(SAVED)
-    window.section(SAVED)
-    window.back_control(enabled=False)
+    window.title(f"Remove from Saved: “{album}”?")
+    window.click("Remove from Saved", within=element_type(window.elements(), "Editor"))
+    window.saved_tab()
+    window.back_control(enabled=True)
     window.find(f"Play track: {TRACK}", roles=("Button",))
     window.absent(f"Open {album_label}", roles=("Button",))
     print("PASS legacy Saved detail confirms removal and retains the independently saved track", flush=True)
@@ -468,6 +452,7 @@ def playlist_row_menu(window):
 
 def rules_editor(window, capture=None):
     dock = dock_identity(window)
+    window.click("Create playlist")
     window.click("New rules playlist")
     window.title("New rules playlist")
     check(dock_identity(window) == dock, "opening the new rules editor moved or replaced the dock")
@@ -489,13 +474,13 @@ def rules_editor(window, capture=None):
     if capture:
         window.pixels(capture)
     window.click("Cancel")
-    window.find(f"Open {PLAYLIST}", roles=("Button",))
-    window.find("New rules playlist", roles=("Button",))
+    manual_detail(window)
+    window.find("Create playlist", roles=("Button",))
     window.absent("Add include filter")
-    window.absent("Open Cancelled synthetic draft")
+    window.absent("Cancelled synthetic draft")
     window.absent(OFFLINE_SWITCH, roles=("Button", "Checkbox"))
     check(dock_identity(window) == dock, "cancelling the new rules editor moved or replaced the dock")
-    print("PASS rules editor has no connection switch and Cancel restores the playlist listing", flush=True)
+    print("PASS rules editor has no connection switch and Cancel restores the active playlist", flush=True)
 
 
 def committed_playlist_edits(window, api):
@@ -508,12 +493,12 @@ def committed_playlist_edits(window, api):
     begin = created = updated = None
     with Peer(api, name="Acceptance mutation observer") as observer:
         try:
-            open_playlists(window)
             begin = {p["id"] for p in observer.personal_snapshot["playlists"]}
+            window.click("Create playlist")
             window.click("New playlist")
             window.title("New playlist")
             window.fill("Playlist name", original)
-            window.click("Create playlist")
+            window.click("Create playlist", within=element_type(window.elements(), "Editor"))
             created = observer.personal_change(lambda ch: ch.get("playlist", {}).get("name") == original)["playlist"]
             pid = created["id"]
             check(pid not in begin and created["kind"] == "manual" and created["trackCount"] == 0,
@@ -543,11 +528,11 @@ def committed_playlist_edits(window, api):
 
             phase = "delete"
             window.click("Delete")
-            window.title("Delete this playlist?")
+            window.title(f"Delete “{renamed}”?")
             window.click("Delete playlist")
             observer.personal_change(lambda ch: ch.get("deleted") == pid)
-            window.find(f"Open {PLAYLIST}", roles=("Button",))
-            window.absent(f"Open {renamed}|Cancel|Working…", roles=("Button",))
+            window.rail_playlist(PLAYLIST)
+            window.absent(f"{renamed}|Cancel|Working…", roles=("Button",))
             with Peer(api, name="Acceptance deletion readback") as reader:
                 check({p["id"] for p in reader.personal_snapshot["playlists"]} == begin,
                       "fresh real socket did not confirm deletion and unchanged peer playlists")
@@ -569,6 +554,8 @@ def committed_playlist_edits(window, api):
 
 def check_navigation(window):
     window.absent(OLD_NAV, roles=("Button",))
+    window.absent(SAVED, roles=("Button",))
+    window.rail_playlist(PLAYLIST)  # Initially expanded; no overview navigation.
     window.absent(OFFLINE_SWITCH, roles=("Button", "Checkbox"))
 
 
@@ -718,7 +705,6 @@ def search_track_targets(window, width, capture, *, check_padding):
 def track_play_and_highlight(window, play_requests):
     # The synthetic peer observes commands and publishes a paused cursor from
     # those selections; it does not resolve media or execute playback.
-    open_playlists(window)
     open_manual(window)
     check(not play_requests(), "browsing, credits, or overflow sent an unexpected Play")
     _, children = track_row(window, occurrence=1)
@@ -860,15 +846,16 @@ def typed_catalog(window, width, *, capture=False, via_shortcut=False, check_com
     restored_tools = toolbar_layout(window, can_go_back=True, with_picker=True)
     check(same_tool_bounds(search_tools, restored_tools), "Back changed the Search toolbar or destination picker bounds")
     search_track_targets(window, width, capture, check_padding=check_compact_targets)
-    open_playlists(window)
-    window.back_control(enabled=False)
+    open_manual(window)
     print(f"PASS at {width}px: typed search, ID-only release, named credit routes and Back", flush=True)
 
 
 def check_shortcut_back(window):
-    open_manual(window)
+    window.click_element(track_link(window, title_link(TRACK)))
+    window.title(ALBUM_NAME)
     window.shortcut(ALT, LEFT)
-    playlists_root(window)
+    manual_detail(window)
+    window.back_control(enabled=False)
 
 
 def same_tool_bounds(before, after):
@@ -991,89 +978,49 @@ def root_navigation(window, *, wide):
     window.section("History")
     expected_tools = pane_layout(window, wide=wide)
     dock = assert_empty_dock(window)
-    # Exercise the actual rail, including both ways away from Saved offline.
-    for label in ("Playlists", "Saved offline", "History", "Saved offline", "Settings", "Playlists"):
-        window.click(label)
-        window.section(label)
-        actual_tools = pane_layout(window, wide=wide)
-        check(dock_identity(window) == dock, f"root {label} moved or replaced the empty dock")
+    for label in ("Settings", SAVED, "Back", "History"):
+        if label == SAVED:
+            window.open_saved()
+        else:
+            window.click(label)
+            window.section("Settings" if label == "Back" else label)
+        actual_tools = pane_layout(window, wide=wide, can_go_back=label == SAVED)
+        check(dock_identity(window) == dock, f"{label} moved or replaced the empty dock")
         check(same_tool_bounds(expected_tools, actual_tools),
-              f"toolbar moved on root {label}: {actual_tools} vs {expected_tools}")
-    window.find(f"Open {PLAYLIST}", roles=("Button",))
-    width, _ = window.dimensions()
-    print(f"PASS {width:g}px rail roots preserve the empty dock and toolbar geometry with Back disabled",
+              f"toolbar moved on {label}: {actual_tools} vs {expected_tools}")
+    print(f"PASS {window.dimensions()[0]:g}px rail roots and Settings tabs preserve dock and toolbar geometry",
           flush=True)
 
 
-def playlist_back(window, *, wide):
+def playlist_root(window, *, wide):
     before = pane_layout(window, wide=wide)
     dock = dock_identity(window)
     open_manual(window)
-    detail = pane_layout(window, wide=wide, can_go_back=True, order_lane=True)
-    check(dock_identity(window) == dock, "opening the playlist detail moved or replaced the dock")
-    check(same_tool_bounds(before, detail), f"enabling Back shifted the toolbar: root {before}, detail {detail}")
-    window.click("Back")
-    playlists_root(window)
-    check(same_tool_bounds(before, pane_layout(window, wide=wide)), "returning to Playlists shifted the toolbar")
-    check(dock_identity(window) == dock, "returning from playlist detail moved or replaced the dock")
-    print(f"PASS {window.dimensions()[0]:g}px playlist detail Back returns to the Playlists root", flush=True)
-
-
-def playlists_root(window):
-    window.section("Playlists")
-    window.find(f"Open {PLAYLIST}", roles=("Button",))
-    window.back_control(enabled=False)
-
-
-def playlist_hit_checks(window):
-    for region in ("subtitle", "whitespace"):
-        playlist_open_by_pointer(window, region)
-    playlist_overflow(window)
+    detail = pane_layout(window, wide=wide, order_lane=True)
+    check(same_tool_bounds(before, detail), "playlist root shifted the toolbar")
+    window.shortcut(ALT, LEFT)
+    manual_detail(window)
+    check(window.rail_playlist(PLAYLIST).get("accessibleChecked"), "current playlist not selected in sidebar")
+    check(dock_identity(window) == dock, "opening the playlist root moved or replaced the dock")
+    print(f"PASS {window.dimensions()[0]:g}px playlist detail is a root with Back disabled", flush=True)
 
 
 def playlist_editor_actions(window, rule_title):
     for title, actions in ((PLAYLIST, ("Rename", "Delete")), (rule_title, ("Edit rules",))):
         for action in actions:
-            open_playlists(window)
-            window.click(playlist_option_trigger(title))
+            window.playlist_menu(title)
             cancel_and_reopen_editor(window, title, action, lambda: window.click(playlist_option(action, title)))
-            window.click("Back")
-            playlists_root(window)
-        window.click(re.escape(f"Open {title}"))
-        window.title(title)
+            window.back_control(enabled=False)
+        window.open_playlist(title)
         if title == PLAYLIST:
             manual_actions(window)
         else:
             detail_actions(window, ("Save offline", "Rename", "Edit rules", "Delete"))
         for action in actions:
             cancel_and_reopen_editor(window, title, action, lambda: window.click(action))
-        window.click("Back")
-        playlists_root(window)
-    print(f"PASS {window.dimensions()[0]:g}px row and direct editors open, cancel and restore the detail action",
+        window.back_control(enabled=False)
+    print(f"PASS {window.dimensions()[0]:g}px sidebar and direct editors open, cancel and restore the detail action",
           flush=True)
-
-
-def playlist_hit_targets(window):
-    play = window.find(f"Play {PLAYLIST}", roles=("Button",))
-    overflow = window.find(playlist_option_trigger(PLAYLIST), roles=("Button",))
-    px, py, pr, pb = bounds(play)
-    ox, oy, oright, ob = bounds(overflow)
-    check(px < pr <= ox < oright and py < pb and oy < ob, "playlist Play and overflow hit targets overlap")
-    row = next((e for e in window.elements() if element_type([e], "MediaLine")
-                and bounds(e)[0] <= px and bounds(e)[2] >= oright
-                and bounds(e)[1] <= min(py, oy) < max(pb, ob) <= bounds(e)[3]), None)
-    check(row, f"could not find the visible playlist row for {PLAYLIST}")
-    elements = window.subtree(row)
-    cover = element_type(elements, "Cover")
-    if cover:
-        # Play now owns the cover hit target; playlist_case_actions separately
-        # verifies that this pointer action sends the exact collection Play.
-        check(all(abs(a - b) <= 1 for a, b in zip(bounds(play), bounds(cover))),
-              "playlist Play is not centered on the cover")
-    subtitle = next((e for e in elements if window.matches(e, r"Playlist · \d+ songs(?: · .+)?")), None)
-    # The noninteractive separator sits inside blank bottom padding, away
-    # from the controls and the copy. It supplies an MCP pointer coordinate.
-    return {"subtitle": subtitle, "whitespace": element_type(elements, "Divider")}, play, overflow
 
 
 def inside(point, element):
@@ -1081,26 +1028,18 @@ def inside(point, element):
     return x <= point[0] < right and y <= point[1] < bottom
 
 
-def playlist_open_by_pointer(window, region):
-    playlists_root(window)
-    targets, play, overflow = playlist_hit_targets(window)
-    target = targets[region]
-    check(target, f"missing {PLAYLIST} row {region} pointer target")
-    point = window.pointer_position_for_click(region, element=target)
-    check(inside(point, target) and not any(inside(point, e) for e in (play, overflow)),
-          f"{region} press {point} did not hit its own part of the playlist row")
-    manual_detail(window, timeout=2)
-    window.absent("Open Now Playing", roles=("Button",))
-    window.click("Back")
-    playlists_root(window)
-    print(f"PASS {window.dimensions()[0]:g}px playlist row {region} opens the correct detail by pointer", flush=True)
-
-
-def playlist_overflow(window):
-    playlists_root(window)
-    _, play, overflow = playlist_hit_targets(window)
-    point = window.pointer_position_for_click("playlist overflow", element=overflow)
-    check(inside(point, overflow) and not inside(point, play), "playlist overflow press hit the Play target")
+def playlist_hit_checks(window):
+    window.click("History")
+    window.section("History")
+    window.rail_playlist(PLAYLIST)
+    heading = window.find("Playlists", roles=("Button",))
+    create = window.find("Create playlist", roles=("Button",))
+    assert_disjoint([("Playlists", heading), ("Create playlist", create)])
+    window.click_element(heading)
+    window.absent(PLAYLIST, roles=("Button",))
+    window.section("History")
+    window.click("Playlists")
+    window.playlist_menu(PLAYLIST)
     save = row_offline_option(window, PLAYLIST)
     width, height = window.dimensions()
     for action in ("Add to queue", "Save offline", "Rename", "Delete"):
@@ -1111,16 +1050,19 @@ def playlist_overflow(window):
               f"playlist row action {label} is clipped: {bounds(button)}")
     window.absent(playlist_option("Edit rules", PLAYLIST), roles=("Button",))
     window.key(ESCAPE)
-    playlists_root(window)
+    window.section("History")
     window.absent(save, roles=("Button",))
-    window.key(RETURN)
+    window.shortcut(SHIFT, F10)
     window.find(save, roles=("Button",))
     window.key(ESCAPE)
-    window.find(playlist_option_trigger(PLAYLIST), roles=("Button",))
     window.absent(save, roles=("Button",))
+    target = window.rail_playlist(PLAYLIST)
+    point = window.pointer_position_for_click("playlist name", element=target)
+    check(inside(point, target), "press missed the playlist name")
+    manual_detail(window)
+    window.back_control(enabled=False)
     window.absent("Open Now Playing", roles=("Button",))
-    print(f"PASS {window.dimensions()[0]:g}px playlist row overflow offers Save offline and restores focus on Escape",
-          flush=True)
+    print(f"PASS {width:g}px playlist toggle, right-click, keyboard menu and direct root navigation", flush=True)
 
 
 def empty_devices(window, restore, *, wide, observer=False, capture=None):

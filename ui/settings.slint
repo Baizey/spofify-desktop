@@ -95,6 +95,7 @@ export component SettingsNotice inherits Rectangle {
 
 component SettingsTab inherits Action {
     in property <string> label;
+    in property <string> caption: root.label;
     quiet: true;
     pointer-focus-visible: false;
     accessible-label: root.label;
@@ -102,10 +103,10 @@ component SettingsTab inherits Action {
     accessible-checked: root.selected;
     selected-icon-only: true;
     width: words.preferred-width + 16px;
-    height: 39px;
     words := Text {
-        x: 8px; y: 0px; height: parent.height - 8px;
-        text: root.label;
+        x: 8px; y: 0px; width: parent.width - 16px; height: parent.height - 8px;
+        text: root.caption;
+        horizontal-alignment: center;
         color: root.selected ? Theme.primary : Theme.muted;
         font-size: 15px;
         font-weight: 630;
@@ -123,41 +124,63 @@ component SettingsTab inherits Action {
 export component Settings inherits VerticalLayout {
     in property <string> version;
     in property <bool> account;
+    in property <bool> saved;
     in property <bool> writing;
     callback select-account(bool);
+    callback select-saved();
     callback top();
+    property <bool> compact: root.width < 380px;
+    public function open-saved() {
+        if root.writing { return; }
+        saved-tab.take-focus();
+        root.select-saved();
+    }
     vertical-stretch: 0;
     spacing: root.width < 400px ? 20px : 36px;
     alignment: start;
     changed account => { root.top(); }
+    changed saved => { root.top(); }
     Rectangle {
         property <bool> stacked: root.version != "" && self.width < tabs.preferred-width + build.preferred-width + 16px;
-        height: self.stacked ? 65px : 39px;
+        height: tabs.height + (self.stacked ? 26px : 0px);
         Rectangle {
-            y: 38px; height: 1px; background: Theme.line;
+            y: tabs.height - 1px; height: 1px; background: Theme.line;
             accessible-role: none;
         }
         tabs := HorizontalLayout {
-            x: -8px; y: 0px; width: self.preferred-width; height: 39px;
-            spacing: root.width < 400px ? 4px : 26px;
+            x: -8px; y: 0px; width: self.preferred-width; height: root.compact ? 59px : 39px;
+            spacing: root.width < 426px ? 4px : 26px;
             SettingsTab {
+                height: tabs.height;
                 label: "Player & device";
-                selected: !root.account;
+                caption: root.compact ? "Player &\ndevice" : self.label;
+                selected: !root.account && !root.saved;
                 enabled: !root.writing;
                 keyboard-focus-changed(focused) => { if focused { root.top(); } }
                 clicked => { root.select-account(false); }
             }
             SettingsTab {
+                height: tabs.height;
                 label: "Account";
                 selected: root.account;
+                enabled: root.account || !root.writing;
                 keyboard-focus-changed(focused) => { if focused { root.top(); } }
                 clicked => { root.select-account(true); }
+            }
+            saved-tab := SettingsTab {
+                height: tabs.height;
+                label: "Saved offline";
+                caption: root.compact ? "Saved\noffline" : self.label;
+                selected: root.saved;
+                enabled: !root.writing;
+                keyboard-focus-changed(focused) => { if focused { root.top(); } }
+                clicked => { if !root.saved { root.select-saved(); } }
             }
         }
         build := Caption {
             x: parent.stacked ? 0px : parent.width - self.width;
-            y: parent.stacked ? 43px : 0px;
-            height: parent.stacked ? 22px : 31px;
+            y: parent.stacked ? tabs.height + 4px : 0px;
+            height: parent.stacked ? 22px : tabs.height - 8px;
             width: min(parent.width, self.preferred-width);
             text: root.version == "" ? "" : "Version " + root.version;
             color: Theme.subtle;

@@ -33,7 +33,7 @@ OFFLINE_SWITCH = r"Work offline|Go online|Stay offline"
 OLD_NAV = r"Liked|Like|Unlike|Home|Search|Albums|Artists|Downloads"
 SAVED = "Saved offline"
 ESCAPE, CONTROL, ALT, LEFT, DOWN, RETURN = "\x1b", "\x11", "\x12", "\uf702", "\uf701", "\n"
-END, TAB = "\uf72b", "\t"
+END, TAB, SHIFT, F10 = "\uf72b", "\t", "\x10", "\uf70d"
 
 
 def mcp_class():
@@ -125,16 +125,70 @@ class Window:
 
     def section(self, label):
         def current():
-            return next((e for e in self.elements() if self.matches(e, label)
-                         and e.get("accessibleRole") == "Button"
-                         and (e.get("accessibleDescription") or "").split(",")[0] == "Current section"), None)
+            elements = self.elements()
+            button = named(self, elements, label)
+            if button and (button.get("accessibleDescription") or "").split(",")[0] == "Current section":
+                return button
+            # History exposes the current leaf rather than checking the heading.
+            if label == "History" and button and any(
+                    self.matches(e, "Recent|Top|Year|Month") and e.get("accessibleChecked") for e in elements):
+                return button
         return wait(f"current section {label}", current)
+
+    def rail_playlist(self, title):
+        # A collection with the same title can also be in Saved offline.
+        viewport = self.find("Playlists", roles=("List",))
+        scan_from_top = True
+
+        def visible():
+            nonlocal scan_from_top
+            button = named(self, self.subtree(viewport, max_elements=1000), re.escape(title))
+            if button and contains(viewport, button):
+                return button if button.get("accessibleEnabled") else None
+            # Fully clipped rows aren't in the MCP tree. Scan the sidebar's
+            # own viewport, without scrolling the active catalog or History.
+            _, top, _, bottom = bounds(viewport)
+            if button:
+                delta = top - bounds(button)[1]
+            else:
+                delta = 10000 if scan_from_top else -0.75 * (bottom - top)
+                scan_from_top = False
+            self.scroll_catalog(delta, within=viewport)
+        return wait(f"visible playlist in sidebar: {title}", visible)
+
+    def open_playlist(self, title):
+        self.click_element(self.rail_playlist(title))
+        self.title(title)
+        self.back_control(enabled=False)
+
+    def playlist_menu(self, title):
+        button = self.rail_playlist(title)
+        self.mcp.call("click_element", {"elementHandle": button["handle"], "action": "SingleClick", "button": "Right"})
+
+    def settings_tab(self, label):
+        self.section("Settings")
+        viewport = wait("Settings viewport", lambda: element_id(self.elements(), "catalog-scroll"))
+        # The previous visit may have scrolled down to the connection controls.
+        self.scroll_catalog(1600, within=viewport)
+
+        def selected():
+            tab = named(self, self.elements(), label)
+            return tab and tab.get("accessibleChecked") and contains(viewport, tab)
+        wait(f"selected Settings tab: {label}", selected)
+        return viewport
+
+    def saved_tab(self):
+        self.settings_tab(SAVED)
+
+    def open_saved(self):
+        self.click("Settings")
+        self.settings_tab("Player & device")
+        self.click(SAVED)
+        self.saved_tab()
 
     def reveal_connection(self):
         # Connection follows the seekbar gallery, which wraps on narrow displays.
-        self.section("Settings")
-        viewport = wait("Settings viewport", lambda: element_id(self.elements(), "catalog-scroll"))
-        self.scroll_catalog(-1600, within=viewport)
+        self.scroll_catalog(-1600, within=self.settings_tab("Player & device"))
 
     def dimensions(self):
         props = self.window_properties()
@@ -655,9 +709,8 @@ def save_fixture_track(window):
     window.click(f"Save offline · {TRACK}")
     window.title("Saved on this device.")
     window.absent(row_menu, roles=("Button",))
-    window.click(SAVED)
-    window.section(SAVED)
-    window.back_control(enabled=False)
+    window.open_saved()
+    window.back_control(enabled=True)
     window.find(f"Play track: {TRACK}", roles=("Button",))
     window.absent(OFFLINE_SWITCH, roles=("Button", "Checkbox"))
     print("PASS independently saved fixture track is in the Saved offline listing", flush=True)
@@ -673,8 +726,8 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
                   playlist_actions_only=False, playlist_offline_only=False):
     from workspace_checks import (check_navigation, check_shortcut_back, committed_playlist_edits,
                                   compact_queue, dock_title_routes, empty_devices, manual_actions, open_manual,
-                                  pane_layout, playlist_back, playlist_editor_actions, playlist_hit_checks, playlist_row_menu,
-                                  playlists_root, queue_state, real_playlist_actions, real_playlist_offline_actions,
+                                  pane_layout, playlist_root, playlist_editor_actions, playlist_hit_checks, playlist_row_menu,
+                                  queue_state, real_playlist_actions, real_playlist_offline_actions,
                                   root_navigation, rules_editor, synthetic_playlist_actions, track_face,
                                   track_play_and_highlight, typed_catalog, wide_queue_toggle)
 
@@ -715,7 +768,6 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
             check(api is not None and pcm is None, "playlist-only modes require the real Go fixture without PCM")
             if playlist_offline_only:
                 print("REAL GO PLAYLIST OFFLINE ONLY — no large seeding or Play", flush=True)
-                window.click("Playlists")
                 open_manual(window)
                 save_fixture_track(window)
                 real_playlist_offline_actions(window, ready, offline_mode=MINIMUM)
@@ -745,7 +797,7 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
             window.click("History")
             print("PASS preserved seekbar style and dropped obsolete appearance settings", flush=True)
             root_navigation(window, wide=True)
-            playlist_back(window, wide=True)
+            playlist_root(window, wide=True)
             playlist_hit_checks(window)
             from wire_ui import NEGATIVE_PLAYLISTS
             rule_title = NEGATIVE_PLAYLISTS[1][0]["name"]
@@ -756,7 +808,7 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
             playlist_editor_actions(window, rule_title)
             open_manual(window)
             manual_actions(window, capture="03-playlist-actions-480")
-            window.click("Back")
+            window.back_control(enabled=False)
             window.resize(DESKTOP)
             rules_editor(window, "03-rules-editor")
             typed_catalog(window, DESKTOP[0], capture=True, via_shortcut=True)
@@ -764,13 +816,11 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
             open_manual(window)
             manual_actions(window, capture="04-playlist-actions-1910")
             playlist_row_menu(window)
-            wide_queue_toggle(window, lambda: window.title(PLAYLIST), can_go_back=True, order_lane=True)
+            wide_queue_toggle(window, lambda: window.title(PLAYLIST), order_lane=True)
             window.resize(COMPACT)
-            pane_layout(window, wide=False, can_go_back=True, order_lane=True)
-            compact_queue(window, lambda: window.title(PLAYLIST), can_go_back=True, capture="05-queue-empty-compact")
+            pane_layout(window, wide=False, order_lane=True)
+            compact_queue(window, lambda: window.title(PLAYLIST), capture="05-queue-empty-compact")
             manual_actions(window, capture="05-playlist-actions-640")
-            window.click("Back")
-            window.find(f"Open {PLAYLIST}", roles=("Button",))
             typed_catalog(window, COMPACT[0], capture=True, check_compact_targets=True)
             window.click("Settings")
             window.find("Player & device", roles=("Button",))
@@ -792,8 +842,9 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
             # settled output, not rejection of actions during a handoff.
             observe("desktop selected as the real Go output", selected_desktop, timeout=20)
 
-            def restore_playlists():
-                playlists_root(window)
+            def still_history():
+                window.section("History")
+                window.back_control(enabled=False)
 
             for mode in (DESKTOP, WIDE, COMPACT):
                 if mode != DESKTOP:
@@ -801,14 +852,16 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
                     window.click("History")
                 wide = mode != COMPACT
                 root_navigation(window, wide=wide)
-                playlist_back(window, wide=wide)
+                playlist_root(window, wide=wide)
                 playlist_hit_checks(window)
-                empty_devices(window, restore_playlists, wide=wide, observer=True,
+                window.click("History")
+                still_history()
+                empty_devices(window, still_history, wide=wide, observer=True,
                               capture="03-devices" if mode == DESKTOP else None)
                 if wide:
-                    wide_queue_toggle(window, restore_playlists)
+                    wide_queue_toggle(window, still_history)
                 else:
-                    compact_queue(window, restore_playlists, capture="05-queue-empty-compact")
+                    compact_queue(window, still_history, capture="05-queue-empty-compact")
             window.resize(DESKTOP)
             open_manual(window)
             manual_actions(window)
@@ -838,15 +891,13 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
                     print("PASS real Go online track rendered 220 Hz PCM", flush=True)
             window.find(DOCK_TITLE, roles=("Button",), within=player_bar(window))
             check(dock_identity(window) == before_selection, "starting playback moved or replaced the empty dock")
-            window.click("Back")
-            restore_playlists()
+            window.back_control(enabled=False)
             print("PASS native track double-click selects the exact canonical Go occurrence without opening detail", flush=True)
-            open_manual(window)
             for mode in (DESKTOP, WIDE):
                 if mode != DESKTOP:
                     window.resize(mode)
                 window.title(PLAYLIST)
-                pane_layout(window, wide=True, can_go_back=True, order_lane=True)
+                pane_layout(window, wide=True, order_lane=True)
                 queue_state(window, populated=True)
                 window.pixels(f"04-dock-{mode[0]}", mode[0])
                 with verify(failures, f"dock geometry at {mode[0]}"):
@@ -863,7 +914,7 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
             dock = player_bar(window)
             window.find(DOCK_TITLE, roles=("Button",), within=dock)
             before_pause = dock_identity(window)
-            pane_layout(window, wide=False, can_go_back=True, order_lane=True)
+            pane_layout(window, wide=False, order_lane=True)
             window.pixels("05-dock-compact", COMPACT[0])
             with verify(failures, "compact dock geometry"):
                 assert_dock_layout(window)
@@ -879,11 +930,11 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
             observe("paused or finished playback retains a canonical queue occurrence", paused_selection)
             window.find("Play", roles=("Button",), within=dock)
             check(dock_identity(window) == before_pause, "pausing moved or replaced the dock")
-            pane_layout(window, wide=False, can_go_back=True, order_lane=True)
+            pane_layout(window, wide=False, order_lane=True)
             assert_dock_layout(window)
             window.pixels("06-dock-paused-compact", COMPACT[0])
             print("PASS canonical paused selection retains the dock and its controls", flush=True)
-            compact_queue(window, lambda: window.title(PLAYLIST), can_go_back=True, populated=True,
+            compact_queue(window, lambda: window.title(PLAYLIST), populated=True,
                           capture="06-queue-paused-compact")
             full_player(window, "07-player-compact", COMPACT[0], failures)
             window.click("Back")
@@ -905,17 +956,16 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
         window.find("Go online", roles=("Button",))
         window.section("Settings")
         window.pixels("10-offline-settings")
-        window.click(SAVED)
-        window.section(SAVED)
+        window.open_saved()
         window.absent(OFFLINE_SWITCH, roles=("Button", "Checkbox"))
-        pane_layout(window, wide=True)
+        pane_layout(window, wide=True, can_go_back=True)
         before_saved_play = assert_empty_dock(window)
         window.find(f"Play {TRACK}", timeout=15, roles=("Button",))
         window.pixels("11-offline-ready")
         if pcm is not None:
             baseline = pcm.stat().st_size
         track_face(window, double=True)
-        window.section(SAVED)
+        window.saved_tab()
         window.find("Open album for Synthetic Tone 001", roles=("Button",), within=player_bar(window))
         check(dock_identity(window) == before_saved_play, "offline Play moved or replaced the empty dock")
         window.pixels("12-offline-dock")
@@ -926,7 +976,7 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
         print("PASS native save, manual offline switch and saved-audio dock", flush=True)
         full_player(window, "13-now-playing-wide", WIDE[0], failures)
         window.click("Back")
-        window.section(SAVED)
+        window.saved_tab()
         check(dock_identity(window) == before_saved_play, "Back to Saved offline moved or replaced the dock")
         window.click("Settings")
         window.reveal_connection()

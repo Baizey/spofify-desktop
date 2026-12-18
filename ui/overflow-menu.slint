@@ -47,7 +47,17 @@ export component OverflowMenu inherits Rectangle {
     callback scrolled(length);
     callback focused();
     callback trigger-focus-changed(bool);
+    out property <bool> engaged: trigger.has-focus || menu.is-open;
     public function take-focus() { if root.visible && root.actions.length > 0 { trigger.take-focus(); } }
+    public function open-menu() -> bool {
+        if !root.visible || root.actions.length == 0 { return false; }
+        if !menu.is-open {
+            // Slint restores the focus it saved immediately before showing the popup.
+            trigger.take-focus();
+            menu.show();
+        }
+        return true;
+    }
 
     width: text == "" ? 37px : trigger.min-width;
     height: 38px;
@@ -73,15 +83,10 @@ export component OverflowMenu inherits Rectangle {
         accessible-expanded: menu.is-open;
         changed has-focus => { if self.has-focus { root.focused(); } }
         keyboard-focus-changed(owns) => { root.trigger-focus-changed(owns); }
+        context-requested => { return root.open-menu(); }
         clicked => {
-            if menu.is-open {
-                menu.close();
-            } else if root.actions.length > 0 {
-                // For assistive activation as well as pointer/keyboard activation:
-                // Slint restores the focus it saved immediately before showing the popup.
-                self.take-focus();
-                menu.show();
-            }
+            if menu.is-open { menu.close(); }
+            else { root.open-menu(); }
         }
     }
 

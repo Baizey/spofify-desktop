@@ -36,12 +36,10 @@ sys.dont_write_bytecode = True
 import wire_ui
 from audio_smoke import child
 from fixture import Failure, check, private_env, stop
-from native import REMEMBER_LOGIN, Window, login_options, mcp_class, wait
-
-SAVED = "Downloads"
+from native import REMEMBER_LOGIN, SAVED, Window, login_options, mcp_class, wait
 from remember_login import SERVER, disabled_login, interrupted, sign_out, store_metadata
 from remember_login_output import close_toplevel
-from workspace_checks import open_manual, open_playlists
+from workspace_checks import open_manual
 
 LOGIN, SESSION = "/api/auth/login", "/api/auth/session"
 MODE = "X-Spofify-Session-Mode"
@@ -414,7 +412,6 @@ def scenarios(binary, root, env, ready, receipt, keyring, pixels, mcp_port=0):
     with launch() as window:
         login(window, remember=True)
         seed_saved_track(env, ready["origin"], ready["userId"])
-        open_playlists(window)
         open_manual(window)  # Observe real membership; a download alone cannot establish it.
         window.find(f"Play track: {wire_ui.TRACK_NAME}", roles=("Button",))
         work_offline(window, remember=True)
@@ -430,13 +427,11 @@ def scenarios(binary, root, env, ready, receipt, keyring, pixels, mcp_port=0):
         check(keyring() == keys + ["lookup"], "cold offline admission did not read exactly one active item")
         if pixels:
             window.pixels("01-cold-offline-account")
-        window.click(SAVED)
-        window.section(SAVED)
+        window.open_saved()
         window.absent("Offline mode", roles=("Text",))
         window.find(f"Play track: {wire_ui.TRACK_NAME}", roles=("Button",))
         if pixels:
             window.pixels("02-cold-saved-offline")
-        open_playlists(window)
         open_manual(window)
         window.find(f"Play track: {wire_ui.TRACK_NAME}", roles=("Button",))
         if pixels:
@@ -460,7 +455,6 @@ def scenarios(binary, root, env, ready, receipt, keyring, pixels, mcp_port=0):
             receipt.probe_release.set()
         window.find("Work offline", roles=("Button",))
         wait("committed online choice", lambda: active_mode("online"))
-        open_playlists(window)
         open_manual(window)
         window.find(f"Play track: {wire_ui.TRACK_NAME}", roles=("Button",))
         assert_online(receipt, mark)
@@ -471,7 +465,6 @@ def scenarios(binary, root, env, ready, receipt, keyring, pixels, mcp_port=0):
     mark = len(receipt.events())
     with launch() as window:
         window.section("History")
-        open_playlists(window)
         open_manual(window)
         assert_online(receipt, mark)
         print("PASS successful Go online persists; cold relaunch validates and opens online", flush=True)
@@ -575,20 +568,14 @@ def seeded_offline(binary, root, env, origin, receipt, keyring, pixels, mcp_port
         window.click("History")
         window.section("History")
         window.find(f"Play track: {wire_ui.TRACK_NAME}", roles=("Button",))
-        window.click("Playlists")
-        window.section("Playlists")
-        window.click("Open Unopened Mix")
-        window.title("Unopened Mix")
+        window.open_playlist("Unopened Mix")
         window.find("Playlist details not saved on this device.", roles=("Text",))
-        window.click("Playlists")
-        window.click("Open Fixture Mix")
-        window.title("Fixture Mix")
+        window.open_playlist("Fixture Mix")
         window.find("Unavailable Track", roles=("Text",))
         window.absent("Play track: Unavailable Track", roles=("Button",))
         if pixels:
             window.pixels("02-seeded-local-playlist-mixed-availability")
-        window.click(SAVED)
-        window.section(SAVED)
+        window.open_saved()
         action = f"Play track: {wire_ui.TRACK_NAME}"
         window.click_element(window.find(action, roles=("Button",)), double=True)
         window.find("Pause", roles=("Button",))
@@ -610,13 +597,12 @@ def seeded_offline(binary, root, env, origin, receipt, keyring, pixels, mcp_port
         wait("both plays after a clean cold restart", lambda: play_count(window) == 2)
         quiet(receipt, 0, "qualified offline play relaunch")
         print("PASS distinct same-track plays survive a clean offline relaunch", flush=True)
-        window.click(SAVED)
-        window.section(SAVED)
+        window.open_saved()
         window.find(action, roles=("Button",))
         audio.unlink()
         window.title("Nothing saved yet")
         window.absent(action, roles=("Button",))
-        print("PASS a deleted audio file is no longer available in Downloads", flush=True)
+        print("PASS a deleted audio file is no longer available in Saved offline", flush=True)
         sign_out(window)
         wait("seeded active slot cleared", lambda: keyring() == ["lookup", "lookup", "clear"]
              and not {"active", "cleanup"} & store_metadata(env).keys())

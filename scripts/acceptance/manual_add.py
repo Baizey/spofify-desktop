@@ -367,14 +367,10 @@ def popup_cases(view, size):
 
 def manual_route(view):
     w = view.window
-    w.click("Playlists")
     for unwanted in (READ_ONLY, RULES):
-        w.click(re.escape("Open " + unwanted))
-        w.title(unwanted)
+        w.open_playlist(unwanted)
         w.absent(re.escape(ADD), roles=("Button",))
-        w.click("Back")
-    w.click(re.escape("Open " + LONG))
-    w.title(LONG)
+    w.open_playlist(LONG)
     action = view.require(ADD, "Button")
     left, top, right, bottom = bounds(action)
     port_left, port_top, port_right, port_bottom = view.viewport()

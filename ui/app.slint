@@ -18,7 +18,8 @@ import { Settings } from "settings.slint";
 import { PlayerSettings } from "player-settings.slint";
 import { ApiTokens, TokenSettings, TokenPage, TokenCopy, TokenRow, TokenForm, TokenLifetime } from "tokens.slint";
 export { ApiTokens, TokenPage, TokenCopy, TokenRow, TokenForm, TokenLifetime }
-import { WorkspaceRail } from "workspace-parts.slint";
+import { WorkspaceRail, RailPlaylist } from "workspace-parts.slint";
+export { RailPlaylist }
 import { HistoryCalendar, HistoryTopControls } from "history-calendar.slint";
 export { HistoryTopControls }
 import { SearchAddChoice, SearchAddPicker, SearchAddProgress, SearchAddRow } from "search-add.slint";
@@ -28,7 +29,7 @@ export struct SearchAddSelection { id: string, name: string, detail: string, opt
 
 export struct BrowseRow {
     kind: string, title: string, subtitle: string, detail: string, playable: bool, can-open: bool, actions: [string], section: string,
-    track-unavailable: bool, download-missing: bool, playlist-list-offline: PlaylistListOffline,
+    track-unavailable: bool, download-missing: bool,
     credits: [ArtistCredit], album-id: string, album-name: string, track-id: string, occurrence-key: string, playlist-pinned: bool,
 }
 export struct QueueRow {
@@ -74,9 +75,6 @@ component BrowseLine inherits MediaLine {
     changed at-viewport-start => { if self.at-viewport-start { self.first-artwork-row(self.index); } }
     init => { if self.at-viewport-start { self.first-artwork-row(self.index); } }
     track-id: entry.track-id; title: entry.title; subtitle: entry.subtitle; kind: entry.kind;
-    playlist-list-row: page-kind == "playlists" && entry.kind == "playlist";
-    playlist-list-offline: entry.playlist-list-offline;
-    align-credit-fallback: self.playlist-list-row;
     availability-status: page-kind == "search" && entry.kind == "track" && entry.track-unavailable;
     property <string> download-separator: entry.detail == "" ? "" : page-kind == "history" ? "\n" : " · ";
     detail: page-kind == "search" ? (self.availability-status ? "Unavailable" : "")
@@ -171,6 +169,10 @@ export component AppWindow inherits Window {
     callback seek(float);
 
     in property <[BrowseRow]> browse-rows;
+    in property <[RailPlaylist]> rail-playlists;
+    in property <bool> rail-can-create;
+    in property <string> active-playlist;
+    callback rail-playlist-action(string, string, string);
     // The scroll surface owns geometry; the adapter mounts only these absolute indices.
     in property <[int]> visible-playlist-indices;
     callback playlist-viewport-changed(int, int);
@@ -366,14 +368,19 @@ export component AppWindow inherits Window {
     changed history-ranked-leaf => { root.history-rank-selection(root.history-ranked-leaf); }
     property <bool> is-playlist: page-kind == "playlist" || page-kind == "playlist-manual" || page-kind == "playlist-rules";
     property <bool> playlist-detail: self.is-playlist || self.page-kind == "saved-collection";
-    property <bool> is-settings: page-kind == "appearance" || page-kind == "settings" || page-kind == "account";
+    property <bool> settings-saved: page-kind == "offline";
+    property <bool> is-settings: page-kind == "appearance" || page-kind == "settings" || page-kind == "account" || settings-saved;
     property <bool> is-now: page-kind == "now";
-    property <bool> saved-view: page-kind == "offline" || page-kind == "saved-collection";
+    property <bool> saved-view: settings-saved || page-kind == "saved-collection";
     out property <bool> local-mode: manual-offline || reconnecting || connection-unavailable;
     in property <bool> rest-available;
     in-out property <bool> settings-account;
+    // Account can be requested while the Saved offline route is still on screen.
+    // Do not open its panel or fetch tokens until the Settings route arrives.
+    property <bool> account-tab: is-settings && !settings-saved && settings-account;
     changed is-settings => { if !self.is-settings { self.settings-account = false; } }
-    out property <bool> tokens-allowed: signed-in && is-settings && settings-account && rest-available && !manual-offline;
+    changed settings-saved => { if self.settings-saved { self.settings-account = false; } }
+    out property <bool> tokens-allowed: signed-in && account-tab && rest-available && !manual-offline;
     changed tokens-allowed => {
         if self.tokens-allowed { ApiTokens.open(); }
         else { ApiTokens.close(); }
@@ -477,7 +484,8 @@ export component AppWindow inherits Window {
     if root.signed-in: shell := FocusScope {
         x: 0px; y: update-banner.height; width: parent.width; height: parent.height - self.y;
         focus-on-tab-navigation: false; focus-on-click: false;
-        property <string> destination: root.page-kind;
+        // Switching Settings tabs must not move keyboard focus back to the shell.
+        property <string> destination: root.is-settings ? "settings" : root.page-kind;
         property <bool> editing: root.editor-open;
         property <string> account-scope: root.account-label;
         // Two account-local return slots, owned by the signed-in shell.
@@ -691,7 +699,7 @@ export component AppWindow inherits Window {
         }
         property <int> saved-pin-focus: root.saved-pin-focus-serial;
         changed saved-pin-focus => {
-            if (root.page-kind == "offline" || (root.page-kind == "playlists" && root.local-mode))
+            if root.page-kind == "offline"
                 && !root.editor-open && !root.compact-queue-open { rail.restore-focus(); }
         }
         function toggle-queue(by-pointer: bool) {
@@ -719,14 +727,12 @@ export component AppWindow inherits Window {
                 self.hide-queue(true);
                 return;
             }
-            if root.settings-account {
-                if target == "back" || target == "settings" {
-                    if ApiTokens.active && ApiTokens.page != TokenPage.list { ApiTokens.back(); }
-                    else { root.settings-account = false; }
-                    return;
-                }
-                root.settings-account = false;
+            if root.account-tab && (target == "back" || target == "settings") {
+                if ApiTokens.active && ApiTokens.page != TokenPage.list { ApiTokens.back(); }
+                else { root.settings-account = false; }
+                return;
             }
+            root.settings-account = false;
             self.leave-orders();
             self.returning = target == "back";
             if !self.returning { self.remember-scroll(-1, ""); }
@@ -770,7 +776,7 @@ export component AppWindow inherits Window {
                     if !event.repeat { self.hide-queue(false); }
                     return accept;
                 }
-                if root.can-back || root.settings-account {
+                if root.can-back || root.account-tab {
                     if !event.repeat { self.route("back"); }
                     return accept;
                 }
@@ -789,7 +795,26 @@ export component AppWindow inherits Window {
                 visible: !root.rule-editing;
                 x: 0px; y: 0px; width: root.rail-width; height: parent.height;
                 kind: root.page-kind; account: root.account-label; compact: root.compact;
-                locked: root.editor-open;
+                locked: root.editor-open || root.form-busy;
+                playlists: root.rail-playlists;
+                active-playlist: root.active-playlist;
+                can-create: root.rail-can-create && !root.local-mode;
+                window-height: root.height;
+                playlist-action(id, revision, op) => {
+                    if root.editor-open || root.form-busy { return; }
+                    if root.compact-queue-open { shell.hide-queue(false); }
+                    if op == "new-manual" || op == "new-rules" {
+                        root.edit-form(op);
+                        root.form-return = "rail-create";
+                    } else {
+                        if op != "queue" {
+                            shell.leave-orders();
+                            shell.returning = false;
+                            shell.restoring-key = "";
+                        }
+                        root.rail-playlist-action(id, revision, op);
+                    }
+                }
                 history-leaf: root.history-leaf;
                 history-changed(leaf) => {
                     if root.compact-queue-open { shell.hide-queue(false); }
@@ -817,7 +842,7 @@ export component AppWindow inherits Window {
                         secondary-ink: self.enabled ? Theme.text : Theme.subtle.with-alpha(0.72);
                         pointer-focus-visible: false;
                         accessible-label: "Back";
-                        enabled: (root.can-back || root.settings-account) && !root.editor-open && !root.compact-queue-open;
+                        enabled: (root.can-back || root.account-tab) && !root.editor-open && !root.compact-queue-open;
                         // Route Back moves focus before navigation; this only handles history disappearing independently.
                         changed enabled => {
                             if !self.enabled && self.has-focus && !root.editor-open && !root.compact-queue-open { search.take-focus(); }
@@ -1110,6 +1135,38 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
+                            if root.is-settings: settings := Settings {
+                                version: root.build-version;
+                                account: root.account-tab;
+                                saved: root.settings-saved;
+                                // Saved offline reuses the catalog actions and list immediately below.
+                                padding-bottom: self.saved ? self.spacing - catalog.spacing : 0px;
+                                writing: root.form-busy || (ApiTokens.busy && ApiTokens.page != TokenPage.list);
+                                select-account(selected) => {
+                                    if root.settings-saved { shell.route("settings"); }
+                                    root.settings-account = selected;
+                                }
+                                select-saved => { shell.route("offline"); }
+                                top => { catalog-scroll.set-scroll(0px); }
+                                if root.account-tab: TokenSettings {
+                                    account: root.account-label;
+                                    sign-out => { root.sign-out(); }
+                                    focused(y, h) => { catalog-scroll.reveal(self.absolute-position.y - catalog.absolute-position.y + y, h); }
+                                    top => { catalog-scroll.set-scroll(0px); }
+                                }
+                                if !root.account-tab && !root.settings-saved: PlayerSettings {
+                                    offline: root.show-offline-status; manual-offline: root.manual-offline;
+                                    reconnecting: root.show-reconnecting;
+                                    crossfade-enabled: root.crossfade-enabled; crossfade-status: root.crossfade-status;
+                                    music-storage: root.music-storage;
+                                    open-downloads => { settings.open-saved(); }
+                                    crossfade-changed(enabled) => { root.crossfade-changed(enabled); }
+                                    toggle-offline => { root.flip-offline(); }
+                                    seekbar-style: root.seekbar-style;
+                                    seekbar-style-changed(style) => { root.seekbar-style-changed(style); }
+                                    focused(y, h) => { catalog-scroll.reveal(self.absolute-position.y - catalog.absolute-position.y + y, h); }
+                                }
+                            }
                             if !root.history-show-top && root.page-actions.length > 0: FlexboxLayout {
                                 flex-wrap: wrap; spacing: 6px;
                                 for action in root.page-actions: Action {
@@ -1118,37 +1175,17 @@ export component AppWindow inherits Window {
                                         && (action != "queue" || !root.saved-view || root.saved-queue-enabled);
                                     property <int> resume: root.form-focus-serial;
                                     changed resume => { if root.form-return == action { self.take-focus(); } }
+                                    keyboard-focus-changed(focused) => {
+                                        if focused && root.settings-saved {
+                                            catalog-scroll.reveal(self.absolute-position.y - catalog.absolute-position.y, self.height);
+                                        }
+                                    }
                                     clicked => { root.catalog-action(action); }
                                 }
                             }
                             if !root.history-show-top && !root.playlist-detail && root.page-status != "": Notice { text: root.page-status; error: root.page-error; }
                             if !root.history-show-top && !root.playlist-detail && root.page-busy && root.page-status == "" && root.browse-rows.length == 0:
                                 Caption { text: "Loading…"; accessible-live-region: polite; }
-                            if root.is-settings: Settings {
-                                version: root.build-version;
-                                account: root.settings-account;
-                                writing: ApiTokens.busy && ApiTokens.page != TokenPage.list;
-                                select-account(selected) => { root.settings-account = selected; }
-                                top => { catalog-scroll.set-scroll(0px); }
-                                if root.settings-account: TokenSettings {
-                                    account: root.account-label;
-                                    sign-out => { root.sign-out(); }
-                                    focused(y, h) => { catalog-scroll.reveal(self.absolute-position.y - catalog.absolute-position.y + y, h); }
-                                    top => { catalog-scroll.set-scroll(0px); }
-                                }
-                                if !root.settings-account: PlayerSettings {
-                                    offline: root.show-offline-status; manual-offline: root.manual-offline;
-                                    reconnecting: root.show-reconnecting;
-                                    crossfade-enabled: root.crossfade-enabled; crossfade-status: root.crossfade-status;
-                                    music-storage: root.music-storage;
-                                    open-downloads => { shell.route("offline"); }
-                                    crossfade-changed(enabled) => { root.crossfade-changed(enabled); }
-                                    toggle-offline => { root.flip-offline(); }
-                                    seekbar-style: root.seekbar-style;
-                                    seekbar-style-changed(style) => { root.seekbar-style-changed(style); }
-                                    focused(y, h) => { catalog-scroll.reveal(self.absolute-position.y - catalog.absolute-position.y + y, h); }
-                                }
-                            }
                             if root.is-history && !root.history-show-top && root.browse-rows.length == 0 && !root.page-busy && !root.page-error: VerticalLayout {
                                 spacing: 12px;
                                 Caption { text: "No recent plays"; font-size: 14px; wrap: word-wrap; }
@@ -1160,13 +1197,13 @@ export component AppWindow inherits Window {
                                     Rectangle { horizontal-stretch: 1; }
                                 }
                             }
-                            if !root.is-history && !root.is-settings && root.browse-rows.length == 0 && !root.page-busy && !root.page-error
+                            if !root.is-history && (!root.is-settings || root.settings-saved) && root.browse-rows.length == 0 && !root.page-busy && !root.page-error
                                 && (!root.playlist-detail || root.page-status == ""):
                                 EmptyState {
                                     glyph: Copy.mark(root.page-kind);
                                     title: root.is-search && root.query == "" ? "What would you like to hear?"
                                         : root.is-search ? "No matching results" : root.page-kind == "picker" ? "No manual playlists"
-                                        : root.page-kind == "offline" ? "Nothing saved yet" : root.page-kind == "playlists" ? "No playlists yet"
+                                        : root.page-kind == "offline" ? "Nothing saved yet"
                                         : root.page-kind == "artist" ? "No releases found" : root.page-kind == "album" ? "No tracks found" : "No items here yet";
                                     subtitle: root.is-search && root.query == "" ? "Search by track, album or artist."
                                         : root.is-search ? "Try a different title, artist or album." : root.page-kind == "picker" ? "Create a manual playlist before adding tracks."
@@ -1184,7 +1221,7 @@ export component AppWindow inherits Window {
                                 Eyebrow { text: "YOUR PLAYS"; }
                                 Caption { text: root.artist-play-status; }
                             }
-                            if !root.is-history && !root.is-search && root.browse-rows.length > 0 && root.page-kind != "playlists" && !root.playlist-detail: Eyebrow {
+                            if !root.is-history && !root.is-search && root.browse-rows.length > 0 && !root.playlist-detail: Eyebrow {
                                 height: 30px; color: Theme.muted;
                                 text: root.page-kind == "artist" ? (root.artist-play-rows > 0 ? "YOUR PLAYS" : "DISCOGRAPHY")
                                     : root.page-kind == "album" ? "TRACKS" : root.page-kind == "picker" ? "MANUAL PLAYLISTS"
@@ -1370,8 +1407,7 @@ export component AppWindow inherits Window {
                                         shelf := MediaSlot {
                                             row-y: catalog-list.top + other-rows.y + shelf-row.y + self.y;
                                             scroll-y: catalog-scroll.content-y; viewport: catalog-scroll.visible-height;
-                                            credits: (root.page-kind == "playlists" && shelf-row.entry.kind == "playlist")
-                                                || shelf-row.entry.credits.length > 0 || shelf-row.entry.subtitle != "";
+                                            credits: shelf-row.entry.credits.length > 0 || shelf-row.entry.subtitle != "";
                                             album: Copy.show-browse-album(root.page-kind, shelf-row.entry.kind, shelf-row.entry.album-name);
                                             if self.near-viewport: BrowseLine {
                                                 width: parent.width; height: parent.height;
@@ -1390,11 +1426,7 @@ export component AppWindow inherits Window {
                                                     ? catalog-scroll.visible-height : 0px;
                                                 play-focus-evicted => { catalog-list.focus(); }
                                                 focused => { catalog-scroll.reveal(shelf.row-y, self.height); }
-                                                action(op) => {
-                                                    if root.page-kind == "playlists" && (op == "rename" || op == "rules" || op == "delete") {
-                                                        shell.browse("edit-" + op, i);
-                                                    } else { shell.browse(op, i); }
-                                                }
+                                                action(op) => { shell.browse(op, i); }
                                                 page-action(op, id) => { shell.entity(op, id, -1); }
                                             }
                                         }

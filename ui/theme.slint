@@ -75,6 +75,7 @@ export component Action inherits Rectangle {
     out property <bool> pointer-focused;
     out property <bool> focus-visible: root.enabled && key.has-focus && (root.pointer-focus-visible || !root.pointer-focused);
     callback clicked();
+    callback context-requested() -> bool;
     callback keyboard-focus-changed(bool);
     public function take-focus() { root.pointer-focused = false; key.focus(); }
     public function take-pointer-focus() { root.pointer-focused = true; key.focus(); }
@@ -127,6 +128,8 @@ export component Action inherits Rectangle {
         pointer-event(event) => {
             if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
                 root.pressed-scope = root.click-scope;
+            } else if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                root.context-requested();
             }
         }
         clicked => {
@@ -177,6 +180,8 @@ export component Action inherits Rectangle {
         }
         key-pressed(event) => {
             if !root.enabled || !root.keyboard-focusable { return reject; }
+            if !event.repeat && (event.text == Key.Menu || (event.modifiers.shift && event.text == Key.F10))
+                && root.context-requested() { return accept; }
             if event.text == Key.Space || event.text == Key.Return {
                 root.pointer-focused = false;
                 if !event.repeat { root.clicked(); }

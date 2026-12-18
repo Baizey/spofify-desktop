@@ -25,7 +25,7 @@ sys.dont_write_bytecode = True
 from fixture import Api, check, fixture, private_env, stop
 from native import REMEMBER_LOGIN, bounds, desktop, login_options, wait
 from remember_login_wire import recorded_origin, vacant_output
-from workspace_checks import open_manual, open_playlists, play_manual
+from workspace_checks import open_manual, play_manual
 
 
 SERVER = "Server( origin| URL| address)?"
@@ -197,7 +197,6 @@ def checks(binary, root, env, go, ready, receipt, keyring, first_socket_after, p
             on_restore()
             vacant_output(receipt, mark)
             print("PASS vacant Go output elected the playable desktop without automatic media or commands", flush=True)
-            open_playlists(window)
             open_manual(window)
             play_mark = len(receipt.events())
             play_manual(window)

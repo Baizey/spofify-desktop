@@ -301,8 +301,7 @@ class Review:
     def open(self, surface):
         self.surface = surface
         if surface == "playlist":
-            self.window.click("Playlists")
-            self.window.click(f"Open {PLAYLIST}")
+            self.window.open_playlist(PLAYLIST)
         # At 1280 px AppWindow opens the wide queue by default.
         if surface == "queue":
             self.frame("00-normal")

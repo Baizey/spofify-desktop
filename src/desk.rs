@@ -1,5 +1,8 @@
 //! Desktop browsing controller. A single owner accepts navigation and writes;
 //! cancellable reads populate bounded account-scoped snapshots off the UI thread.
+#[path = "desk/rail.rs"]
+mod rail;
+
 use crate::{
     AppWindow, BrowseRow, HistoryTopControls, PlaylistActions, PlaylistListOffline,
     PlaylistOfflineMark, PlaylistOfflineState, PlaylistSourceRestore, ReorderRow, SearchAddChoice,
@@ -69,6 +72,12 @@ impl Access {
 }
 enum Intent {
     Navigate(String),
+    Rail {
+        id: String,
+        revision: String,
+        op: String,
+    },
+    RailCreate(String, String),
     Search(String),
     Row(String, usize),
     Page(String, String),
@@ -418,6 +427,19 @@ impl Desk {
             }
         });
         let (d, w) = (self.clone(), ui.as_weak());
+        ui.on_rail_playlist_action(move |id, revision, op| {
+            if let Some(ui) = w.upgrade() {
+                d.submit(
+                    &ui,
+                    Intent::Rail {
+                        id: id.into(),
+                        revision: revision.into(),
+                        op: op.into(),
+                    },
+                );
+            }
+        });
+        let (d, w) = (self.clone(), ui.as_weak());
         ui.on_search_edited(move || {
             if let Some(ui) = w.upgrade() {
                 d.submit(&ui, Intent::Search(ui.get_query().to_string()));
@@ -553,7 +575,10 @@ impl Desk {
             if matches!(op.as_str(),"new-manual"|"new-rules"|"rename"|"rules"|"copy") {
                 val=serde_json::json!({"name":ui.get_form_name().as_str(),"description":ui.get_form_description().as_str(),"definition":ui.get_form_value().as_str()}).to_string();
             }
-            d.submit(&ui,Intent::Page(op,val));
+            let intent = if matches!(op.as_str(), "new-manual" | "new-rules") && ui.get_form_return() == "rail-create" {
+                Intent::RailCreate(op, val)
+            } else { Intent::Page(op,val) };
+            d.submit(&ui,intent);
         });
     }
 }
@@ -698,7 +723,7 @@ fn label(route: &Route) -> &'static str {
         Route::Search(_) => "Search",
         Route::Playlists => "Playlists",
         Route::Picker(_) => "Add to a playlist",
-        Route::Offline => "Downloads",
+        Route::Offline => "Saved offline",
         Route::Appearance => "Settings",
         Route::Now => "Now playing",
         Route::Queue => "Queue",
@@ -721,8 +746,7 @@ impl Navigation {
     fn named(name: &str) -> Option<Self> {
         Some(match name {
             "history" => Self::Section(Route::History),
-            "playlists" => Self::Section(Route::Playlists),
-            "offline" => Self::Section(Route::Offline),
+            "offline" => Self::Follow(Route::Offline),
             "appearance" | "settings" => Self::Section(Route::Appearance),
             "search" => Self::Follow(Route::Search(String::new())),
             "now" => Self::Follow(Route::Now),
@@ -959,8 +983,11 @@ struct RowEditor {
 impl RowEditor {
     fn select(row: &pages::Row, op: &str) -> Option<Self> {
         let m = playlist_list_target(row)?;
-        let op = PLAYLIST_EDITS.into_iter().find(|&action| action == op)?;
-        can_edit_playlist(m, op).then(|| Self {
+        let op = PLAYLIST_EDITS
+            .into_iter()
+            .chain(["pin-playlist"])
+            .find(|&action| action == op)?;
+        (op == "pin-playlist" || can_edit_playlist(m, op)).then(|| Self {
             op,
             id: m.id.clone(),
             revision: m.revision,
@@ -977,7 +1004,9 @@ impl RowEditor {
     fn matches(&self, route: &Route, page: &Page) -> bool {
         matches!(route, Route::Playlist(id) if id == &self.id)
             && page.playlist.as_ref().is_some_and(|m| {
-                m.id == self.id && m.revision == self.revision && can_edit_playlist(m, self.op)
+                m.id == self.id
+                    && m.revision == self.revision
+                    && (self.op == "pin-playlist" || can_edit_playlist(m, self.op))
             })
     }
 }
@@ -1048,9 +1077,10 @@ fn row_actions(
             if can_use_account && r.playable && r.playback.is_some() {
                 v.insert(0, "queue");
             }
-            // Download the playlist from its detail page, after the complete
-            // projection is available for offline browsing.
             if can_use_account {
+                if !pinned && m.capabilities.play {
+                    v.push("pin-playlist");
+                }
                 v.extend(
                     PLAYLIST_EDITS
                         .into_iter()
@@ -1171,18 +1201,6 @@ fn playlist_list_offline(status: Option<&playlist_pins::Status>) -> PlaylistList
         retained: status.has_committed && status.phase != Phase::Saved,
         percent: percent.into(),
         description: description.into(),
-    }
-}
-
-fn pin_row_copy(
-    route: &Route,
-    row: &pages::Row,
-    status: Option<&playlist_pins::Status>,
-) -> (slint::SharedString, PlaylistListOffline) {
-    match route {
-        Route::Playlists => (row.subtitle.as_str().into(), playlist_list_offline(status)),
-        Route::Offline => (pin_subtitle(row, status), PlaylistListOffline::default()),
-        _ => (row.subtitle.as_str().into(), PlaylistListOffline::default()),
     }
 }
 
@@ -1671,7 +1689,9 @@ impl Browser {
         } else {
             p.title.clone()
         };
-        let message = if self.message.is_empty() {
+        let message = if self.saving_from_rail() && !self.error {
+            "Preparing offline save…".into()
+        } else if self.message.is_empty() {
             p.status.clone()
         } else {
             self.message.clone()
@@ -1699,7 +1719,7 @@ impl Browser {
             !offline && (!route.personal() || self.personal_ready)
         };
         let personal_actions = !self.route.personal() || self.personal_ready;
-        let write = self.writing;
+        let write = self.writing || self.saving_from_rail();
         let order_pending = self
             .pending
             .as_ref()
@@ -1765,6 +1785,10 @@ impl Browser {
                 Route::Album(id) => id.as_str().into(),
                 _ => Default::default(),
             });
+            ui.set_active_playlist(match &route {
+                Route::Playlist(id) => id.as_str().into(),
+                _ => Default::default(),
+            });
             ui.set_page_kind(kind.clone().into());
             ui.set_page_key(key.into());
             ui.set_page_title(title.into());
@@ -1790,12 +1814,12 @@ impl Browser {
                     .iter()
                     .skip(append_from.unwrap_or(0))
                     .map(|r| {
-                        let status = if matches!(route, Route::Playlists | Route::Offline) {
+                        let status = if route == Route::Offline {
                             pin.row(r)
                         } else {
                             None
                         };
-                        let (subtitle, playlist_list_offline) = pin_row_copy(&route, r, status);
+                        let subtitle = pin_subtitle(r, status);
                         BrowseRow {
                             actions: strings(row_actions(
                                 &p,
@@ -1805,7 +1829,6 @@ impl Browser {
                                 status.is_some(),
                             )),
                             occurrence_key: playlist_occurrence_key(r, &route).as_ref().into(),
-                            playlist_list_offline,
                             playlist_pinned: status.is_some(),
                             can_open: if matches!(route, Route::Picker(_)) {
                                 !offline && personal_actions
@@ -1871,9 +1894,6 @@ impl Browser {
                     if kind == "picker" {
                         actions.push("new-manual");
                     }
-                }
-                if kind == "playlists" {
-                    actions.extend(["new-manual", "new-rules"]);
                 }
                 ui.set_page_actions(strings(actions));
                 ui.set_playlist_actions(playlist_detail_actions(
@@ -1941,8 +1961,7 @@ impl Browser {
             return;
         }
         let structural = old.epoch != self.pin_view.epoch || old.revision != self.pin_view.revision;
-        let refresh_local_list =
-            structural && self.page.local_audio && self.route == Route::Playlists;
+        self.refresh_rail();
         if structural {
             self.cache.saved_changed();
             if saved_route(&self.route)
@@ -1956,8 +1975,7 @@ impl Browser {
                 return;
             }
         }
-        if !matches!(self.route, Route::Playlists | Route::Playlist(_)) && !saved_route(&self.route)
-        {
+        if !matches!(self.route, Route::Playlist(_)) && !saved_route(&self.route) {
             return;
         }
         // Update the status and, only when intent changes, the menu actions in
@@ -1966,7 +1984,7 @@ impl Browser {
         let next = PinDisplay::new(&self.pin_view, self.access.as_ref());
         let offline = self.access.as_ref().is_some_and(Access::local);
         let personal_actions = !self.route.personal() || self.personal_ready;
-        let changes: Vec<_> = if matches!(self.route, Route::Playlists | Route::Offline) {
+        let changes: Vec<_> = if self.route == Route::Offline {
             self.page
                 .rows
                 .iter()
@@ -1980,8 +1998,8 @@ impl Browser {
                             pinned,
                         )
                     });
-                    let copy = pin_row_copy(&self.route, row, new);
-                    (actions.is_some() || pin_row_copy(&self.route, row, old) != copy)
+                    let copy = pin_subtitle(row, new);
+                    (actions.is_some() || pin_subtitle(row, old) != copy)
                         .then_some((i, copy, actions))
                 })
                 .collect()
@@ -2008,10 +2026,9 @@ impl Browser {
                     ui.set_playlist_actions(actions);
                 }
                 let rows = ui.get_browse_rows();
-                for (index, (subtitle, offline), actions) in changes {
+                for (index, subtitle, actions) in changes {
                     if let Some(mut row) = rows.row_data(index) {
                         row.subtitle = subtitle;
-                        row.playlist_list_offline = offline;
                         if let Some((actions, pinned)) = actions {
                             row.actions = strings(actions);
                             row.playlist_pinned = pinned;
@@ -2027,16 +2044,6 @@ impl Browser {
         };
         if detail_state(old) != detail_state(new) {
             self.render(false);
-        }
-        // A pin can change the badge and menu without changing the offline
-        // projection (e.g. local audio from a different source remains). Patch
-        // surviving rows before re-reading membership and playability.
-        if refresh_local_list {
-            if self.writing {
-                self.saved_reload_due = true;
-            } else {
-                self.visit(Navigation::Untracked(self.route.clone()));
-            }
         }
     }
     fn reset(&mut self, access: Option<Access>) {
@@ -2264,7 +2271,7 @@ impl Browser {
     }
 
     fn personal_changed(&mut self, visiting: bool) {
-        if !self.route.personal() {
+        if !self.route.personal() && self.pending.is_none() {
             if self.route.is_search() {
                 self.render(false);
             }
@@ -2350,6 +2357,14 @@ impl Browser {
             }
             if let Some(observed) = confirmed {
                 let ordering = matches!(pending.effect, Effect::Move { .. });
+                let root = matches!(
+                    pending.effect,
+                    Effect::Delete { .. }
+                        | Effect::Create {
+                            has_track: false,
+                            ..
+                        }
+                );
                 self.pending = None;
                 self.writing = false;
                 self.busy = false;
@@ -2358,7 +2373,11 @@ impl Browser {
                     self.scoped_ui(clear_form_owned);
                 }
                 if let Some(next) = observed {
-                    self.trail.landed(&next);
+                    if root {
+                        self.trail.clear();
+                    } else {
+                        self.trail.landed(&next);
+                    }
                     self.visit(Navigation::Untracked(next));
                 }
                 self.error = false;
@@ -2426,11 +2445,11 @@ impl Browser {
             self.message = message.into();
             self.error = error;
         }
-        self.render(render_models);
-        self.finish_row_editor();
-        if unavailable || self.personal_due.is_none() {
+        if (unavailable || self.personal_due.is_none()) && waiting_for_editor {
             self.row_editor = None;
         }
+        self.render(render_models);
+        self.finish_row_editor();
     }
 
     fn personal_timeout(&mut self) {
@@ -2980,12 +2999,14 @@ impl Browser {
             .is_some_and(|editor| editor.ready(&self.page, self.personal_ready))
             && let Some(editor) = self.row_editor.take()
         {
-            if editor.matches(&self.route, &self.page) {
-                self.open_playlist_editor(editor.op);
-            } else {
-                self.message = "This playlist changed. Review it before editing.".into();
+            if !editor.matches(&self.route, &self.page) {
+                self.message = "This playlist changed. Review it before continuing.".into();
                 self.error = true;
                 self.render(false);
+            } else if editor.op == "pin-playlist" {
+                self.save_current_playlist();
+            } else {
+                self.open_playlist_editor(editor.op);
             }
         }
     }
@@ -3094,11 +3115,19 @@ impl Browser {
         else {
             return;
         };
-        if self.writing {
+        if self.writing || self.saving_from_rail() {
             return;
         }
         let offline = a.local();
         let (op, idx, val) = match i.intent {
+            Intent::Rail { id, revision, op } => {
+                self.rail_action(&a, id, &revision, &op);
+                return;
+            }
+            Intent::RailCreate(op, value) => {
+                self.create_from_rail(&a, &op, &value);
+                return;
+            }
             Intent::Navigate(s) => {
                 if let Some(navigation) = Navigation::named(&s) {
                     self.visit(navigation);
@@ -3191,7 +3220,14 @@ impl Browser {
             {
                 (op, Some(idx), String::new())
             }
-            Intent::Page(op, val) if i.generation == self.generation => (op, None, val),
+            // New drafts do not depend on the page behind the dialog. A catalog
+            // refresh must not strand the rules editor without its definition.
+            Intent::Page(op, val)
+                if i.generation == self.generation
+                    || matches!(op.as_str(), "prepare-new-manual" | "prepare-new-rules") =>
+            {
+                (op, None, val)
+            }
             Intent::PlaylistOrderDrop {
                 scope,
                 grabbed,
@@ -3227,24 +3263,6 @@ impl Browser {
         if let Some(mode) = op.strip_prefix("edit-") {
             if !offline && PLAYLIST_EDITS.contains(&mode) {
                 match (&route, row.as_ref()) {
-                    (Route::Playlists, Some(row)) if self.personal_ready => {
-                        if let Some(editor) = RowEditor::select(row, mode) {
-                            self.visit(Navigation::Follow(Route::Playlist(editor.id.clone())));
-                            if editor.op == "rules"
-                                && !editor.ready(&self.page, self.personal_ready)
-                                && self.personal_due.is_none()
-                            {
-                                self.personal_due =
-                                    Some(tokio::time::Instant::now() + PERSONAL_READ_TIMEOUT);
-                            }
-                            if editor.ready(&self.page, self.personal_ready)
-                                || self.personal_due.is_some()
-                            {
-                                self.row_editor = Some(editor);
-                                self.finish_row_editor();
-                            }
-                        }
-                    }
                     (Route::Playlist(_), None)
                         if self.personal_ready || mode == "rules" && page.live_rules =>
                     {
@@ -3289,13 +3307,13 @@ impl Browser {
             self.scoped_ui(|ui| ui.set_form_error(STALE_PLAYLIST_FORM.into()));
             return;
         }
-        let pin = if matches!(op.as_str(), "pin-playlist" | "unpin-playlist") {
+        let pin = if op == "unpin-playlist" {
             let pins = PinDisplay::new(&self.pin_view, Some(&a));
             if matches!(route, Route::SavedCollection(_)) && idx.is_none() {
                 page.saved_pin.clone()
             } else {
                 match (&route, row.as_ref()) {
-                    (Route::Playlists | Route::Offline, Some(row)) => pins.row(row),
+                    (Route::Offline, Some(row)) => pins.row(row),
                     (Route::Playlist(_), None) => pins.page(&route),
                     _ => None,
                 }
@@ -3402,36 +3420,14 @@ impl Browser {
             }
             return;
         }
-        if op == "pin-playlist" || unpin {
-            let wanted = !unpin;
-            let target = if wanted && !offline && pin.is_none() {
-                playlist_browser::target(&route, &page, row.as_ref())
-                    .filter(|target| a.personal.can_download_playlist(a.epoch, &target.id))
-            } else if unpin {
-                pin
-            } else {
-                None
-            };
-            let Some(target) = target else { return };
-            let pins = self.pins.clone();
-            self.cancel();
-            self.writing = true;
-            self.unpinning = unpin;
-            self.error = false;
-            self.message.clear();
-            self.render(false);
-            let (tx, serial) = (self.results.clone(), self.serial);
-            self.task = Some(tokio::spawn(async move {
-                let saved = !wanted || a.personal.save_playlist_details(a.epoch, &target.id).await;
-                let result = Update::PinChanged(if saved {
-                    pins.set(&a, target, wanted).await
-                } else {
-                    Err(unavailable(
-                        "Playlist details could not be saved on this device.",
-                    ))
-                });
-                let _ = tx.send(Delivery { serial, result }).await;
-            }));
+        if op == "pin-playlist" {
+            if !offline && idx.is_none() && matches!(route, Route::Playlist(_)) {
+                self.save_current_playlist();
+            }
+            return;
+        }
+        if let Some(target) = pin {
+            self.change_pin(a, target, false);
             return;
         }
         let remove_saved = op == "remove" && saved_page;
@@ -3535,6 +3531,51 @@ impl Browser {
             let _ = tx.send(Delivery { serial, result }).await;
         }));
     }
+    fn save_current_playlist(&mut self) {
+        let Some(access) = self.access.clone().filter(|a| !a.local()) else {
+            self.personal_write_error("The account library is offline.".into());
+            return;
+        };
+        if PinDisplay::new(&self.pin_view, Some(&access))
+            .page(&self.route)
+            .is_some()
+        {
+            self.render(false);
+            return;
+        }
+        if let Some(target) = playlist_browser::target(&self.route, &self.page, None)
+            && access
+                .personal
+                .can_download_playlist(access.epoch, &target.id)
+        {
+            self.change_pin(access, target, true);
+        } else {
+            self.personal_write_error("Playlist details are unavailable for offline use.".into());
+        }
+    }
+
+    fn change_pin(&mut self, a: Access, target: playlist_pin_store::Target, wanted: bool) {
+        let pins = self.pins.clone();
+        self.cancel();
+        self.writing = true;
+        self.unpinning = !wanted;
+        self.error = false;
+        self.message.clear();
+        self.render(false);
+        let (tx, serial) = (self.results.clone(), self.serial);
+        self.task = Some(tokio::spawn(async move {
+            let saved = !wanted || a.personal.save_playlist_details(a.epoch, &target.id).await;
+            let result = Update::PinChanged(if saved {
+                pins.set(&a, target, wanted).await
+            } else {
+                Err(unavailable(
+                    "Playlist details could not be saved on this device.",
+                ))
+            });
+            let _ = tx.send(Delivery { serial, result }).await;
+        }));
+    }
+
     fn check_availability(&mut self) {
         if self.task.is_some() || self.writing {
             return;
@@ -3847,13 +3888,6 @@ impl Browser {
                         )
                     });
                     return;
-                }
-                if unpinning && self.route == Route::Playlists && result.is_ok() {
-                    self.scoped_ui(|ui| {
-                        ui.set_saved_pin_focus_serial(
-                            ui.get_saved_pin_focus_serial().wrapping_add(1),
-                        );
-                    });
                 }
                 if unpinning && landed_offline && !saved_route(&self.route) {
                     self.visit(Navigation::Untracked(self.route.clone()));
@@ -4225,12 +4259,12 @@ mod tests {
             ..Default::default()
         };
         let status = playlist_pins::Status::fixture(playlist_pins::Phase::Pending, false, None);
-        let (count, mark) = pin_row_copy(&Route::Playlists, &row, Some(&status));
+        let count = pin_subtitle(&row, None);
+        let mark = playlist_list_offline(Some(&status));
         assert_eq!(count.as_str(), "1 song");
         assert_eq!(mark.mark, PlaylistOfflineMark::Pending);
-        let (saved_subtitle, saved_mark) = pin_row_copy(&Route::Offline, &row, Some(&status));
+        let saved_subtitle = pin_subtitle(&row, Some(&status));
         assert_eq!(saved_subtitle.as_str(), "1 song · Waiting to download");
-        assert_eq!(saved_mark, PlaylistListOffline::default());
     }
 
     #[test]
@@ -4652,14 +4686,7 @@ mod tests {
         assert_eq!(route, Route::History);
         assert!(!trail.can_back());
 
-        for (target, expected) in [
-            ("playlists", Route::Playlists),
-            ("offline", Route::Offline),
-            ("history", Route::History),
-            ("playlists", Route::Playlists),
-            ("offline", Route::Offline),
-            ("settings", Route::Appearance),
-        ] {
+        for (target, expected) in [("history", Route::History), ("settings", Route::Appearance)] {
             step(&mut route, &mut trail, Navigation::named(target).unwrap());
             assert_eq!(route, expected);
             assert!(!trail.can_back(), "{target} must not offer Back");
@@ -4672,37 +4699,47 @@ mod tests {
 
     #[test]
     fn selecting_the_active_rail_section_from_detail_discards_prior_routes() {
-        for (target, root, detail) in [
-            (
-                "playlists",
-                Route::Playlists,
-                Route::Playlist("list".into()),
-            ),
-            (
-                "offline",
-                Route::Offline,
-                Route::SavedCollection("saved".into()),
-            ),
+        assert!(Navigation::named("playlists").is_none());
+        for (root, detail) in [
+            (Route::Playlist("list".into()), Route::Album("album".into())),
+            (Route::Appearance, Route::Offline),
         ] {
             let mut route = root.clone();
             let mut trail = Trail::default();
             step(&mut route, &mut trail, Navigation::Follow(detail.clone()));
             assert_eq!(route, detail);
             assert!(trail.can_back());
-            step(&mut route, &mut trail, Navigation::named(target).unwrap());
+            step(&mut route, &mut trail, Navigation::Section(root.clone()));
             assert_eq!(route, root);
             assert!(!trail.can_back());
         }
     }
 
     #[test]
-    fn reselecting_a_root_reached_by_following_a_link_clears_back_even_while_reading() {
+    fn saved_offline_returns_through_settings_and_reselecting_a_root_clears_back() {
         let mut trail = Trail::default();
-        let saved = Navigation::Follow(Route::Offline)
-            .resolve(&Route::Appearance, &mut trail, false, false, false)
-            .unwrap();
+        let mut route = Route::Appearance;
+        step(
+            &mut route,
+            &mut trail,
+            Navigation::named("offline").unwrap(),
+        );
+        assert_eq!(route, Route::Offline);
+        step(
+            &mut route,
+            &mut trail,
+            Navigation::Follow(Route::SavedCollection("saved".into())),
+        );
+        step(&mut route, &mut trail, Navigation::Back);
+        assert_eq!(route, Route::Offline);
+        step(&mut route, &mut trail, Navigation::Back);
+        assert_eq!(route, Route::Appearance);
+        assert!(!trail.can_back());
+
+        let saved = Route::Playlist("list".into());
+        step(&mut route, &mut trail, Navigation::Follow(saved.clone()));
         assert!(trail.can_back());
-        let root = Navigation::named("offline").unwrap();
+        let root = Navigation::Section(saved.clone());
         assert_eq!(
             root.resolve(&saved, &mut trail, true, false, false),
             Some(saved)
@@ -4717,22 +4754,16 @@ mod tests {
         let query = Route::Search("a ranked query".into());
         let artist = Route::Artist("artist".into());
         let album = Route::Album("album".into());
-        let sources = [
-            artist.clone(),
-            query.clone(),
-            playlist.clone(),
-            Route::Playlists,
-        ]
-        .map(|r| (page_key(&r, Some(&keys)), r));
+        let sources = [artist.clone(), query.clone(), playlist.clone()]
+            .map(|r| (page_key(&r, Some(&keys)), r));
         let mut route = INITIAL_ROUTE;
         let mut trail = Trail::default();
         step(
             &mut route,
             &mut trail,
-            Navigation::named("playlists").unwrap(),
+            Navigation::Section(playlist.clone()),
         );
         for next in [
-            playlist.clone(),
             Route::Search("a ranked".into()),
             query.clone(),
             artist.clone(),
@@ -4750,11 +4781,10 @@ mod tests {
 
     #[test]
     fn add_songs_enters_regular_search_and_keeps_the_initiating_manual_route() {
-        let mut route = Route::Playlists;
-        let mut trail = Trail::default();
         let detail = Route::Playlist("list".into());
+        let mut route = detail.clone();
+        let mut trail = Trail::default();
         let search = Route::Search(String::new());
-        step(&mut route, &mut trail, Navigation::Follow(detail.clone()));
         step(&mut route, &mut trail, Navigation::AddSongs);
         assert_eq!(route, search);
         let shortcut = trail.top_id();
@@ -4770,8 +4800,6 @@ mod tests {
         assert_eq!(route, Route::Search("night train".into()));
         step(&mut route, &mut trail, Navigation::Back);
         assert_eq!(route, detail);
-        step(&mut route, &mut trail, Navigation::Back);
-        assert_eq!(route, Route::Playlists);
         assert!(!trail.can_back());
     }
 
@@ -5384,13 +5412,128 @@ mod tests {
         }
     }
 
+    fn sidebar_fixture(
+        route: Route,
+    ) -> (
+        crate::personal_bridge::PersonalHub,
+        playback_fixture::DeskHarness,
+    ) {
+        use crate::personal::{PersonalUpdate, Snapshot};
+        let hub = crate::personal_bridge::PersonalHub::default();
+        hub.begin(7, 17);
+        hub.receive(
+            7,
+            17,
+            PersonalUpdate::Snapshot(Snapshot {
+                playlists: vec![editable_playlist()],
+                recent: vec![],
+            }),
+        )
+        .unwrap();
+        let api =
+            Arc::new(Api::new(crate::api::Origin::parse("http://127.0.0.1:1").unwrap()).unwrap());
+        let access = Access {
+            epoch: 7,
+            session: api.test_session(),
+            api,
+            offline: false,
+            personal: hub.access(),
+        };
+        let (_, access_rx) = watch::channel(None);
+        let (pins, _) = playlist_pins::start(access_rx, Arc::new(7.into()));
+        (
+            hub,
+            playback_fixture::DeskHarness::on_page(access, pins, route, Page::default()),
+        )
+    }
+
+    #[tokio::test]
+    async fn sidebar_save_rejects_stale_scopes_and_holds_the_watch_until_timeout() {
+        let (_hub, mut desk) = sidebar_fixture(Route::Appearance);
+        let browser = &mut desk.browser;
+        let send = |browser: &mut Browser, intent| {
+            browser.input(Input {
+                epoch: 7,
+                generation: browser.generation,
+                intent,
+                catalog_position: None,
+                title_origin: None,
+            })
+        };
+        let save = |revision: &str| Intent::Rail {
+            id: "mix".into(),
+            revision: revision.into(),
+            op: "pin-playlist".into(),
+        };
+        for stale in ["6:1", "7:2"] {
+            send(browser, save(stale));
+            assert_eq!(browser.route, Route::Appearance);
+        }
+        send(browser, save("7:1"));
+        assert!(browser.saving_from_rail());
+        assert!(browser.personal_due.is_some());
+        send(browser, Intent::Navigate("history".into()));
+        assert_eq!(browser.route, Route::Playlist("mix".into()));
+        browser.personal_due = Some(tokio::time::Instant::now());
+        browser.personal_timeout();
+        assert!(browser.error && !browser.saving_from_rail());
+        send(browser, Intent::Navigate("history".into()));
+        assert_eq!(browser.route, Route::History);
+    }
+
+    #[tokio::test]
+    async fn sidebar_creation_from_settings_lands_on_the_confirmed_playlist_as_a_root() {
+        use crate::personal::{Change, PersonalCommand, PersonalUpdate};
+        let (hub, mut desk) = sidebar_fixture(Route::Appearance);
+        let draft = serde_json::json!({"name":"New", "description":"", "definition":""});
+        desk.browser.input(Input {
+            epoch: 7,
+            generation: 0,
+            intent: Intent::RailCreate("new-manual".into(), draft.to_string()),
+            catalog_position: None,
+            title_origin: None,
+        });
+        assert!(matches!(
+            desk.command(),
+            Some(Command::Personal {
+                epoch: 7,
+                generation: 17,
+                command: PersonalCommand::CreatePlaylist {
+                    track_id: None,
+                    definition: None,
+                    ..
+                },
+            })
+        ));
+        let mut created = editable_playlist();
+        created.id = "new".into();
+        created.name = "New".into();
+        created.description.clear();
+        created.kind = crate::api::library::PlaylistKind::Manual;
+        created.evaluation_state = None;
+        created.track_count = Some(0);
+        created.available_count = Some(0);
+        hub.receive(
+            7,
+            17,
+            PersonalUpdate::Change(Change {
+                playlist: Some(created),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        desk.personal_changed();
+        assert_eq!(*desk.route(), Route::Playlist("new".into()));
+        assert!(!desk.browser.trail.can_back() && !desk.browser.writing);
+    }
+
     #[test]
     fn playlist_list_menu_offers_only_actions_for_that_row_and_mode() {
         let list = pages::personal_list(&Route::Playlists, &[editable_playlist()]);
         let row = &list.rows[0];
         assert_eq!(
             row_actions(&list, row, false, true, false),
-            ["queue", "rename", "rules", "delete"]
+            ["queue", "pin-playlist", "rename", "rules", "delete"]
         );
         assert_eq!(
             row_actions(&list, row, false, true, true),
@@ -5605,7 +5748,10 @@ mod tests {
             .browse_view(3, &Route::Playlists, None)
             .page
             .unwrap();
-        assert!(row_actions(&list, &list.rows[0], false, true, false).contains(&"rules"));
+        assert_eq!(
+            row_actions(&list, &list.rows[0], false, true, false),
+            ["rules"]
+        );
         let ticket = RowEditor::select(&list.rows[0], "rules").unwrap();
         let (_, read) = personal.watch_playlist(3, Some(ticket.id.clone())).unwrap();
         let pending = personal.browse_view(3, &route, None).page.unwrap();
@@ -5731,7 +5877,7 @@ pub(crate) mod playback_fixture {
     use super::*;
 
     pub(crate) struct DeskHarness {
-        browser: Browser,
+        pub(super) browser: Browser,
         updates: mpsc::Receiver<Delivery>,
         commands: mpsc::Receiver<Command>,
     }
@@ -6366,6 +6512,7 @@ pub fn start(
             let initial = access.borrow_and_update().clone();
             let mut personal_updates = initial.as_ref().map(|a| a.personal.changes());
             b.access_changed(initial);
+            b.refresh_rail();
             let mut availability = tokio::time::interval(Duration::from_secs(2));
             availability.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut recent = crate::history_recent::Reader::default();
@@ -6405,9 +6552,10 @@ pub fn start(
                             personal_updates = next.as_ref().map(|a| a.personal.changes());
                         }
                         b.access_changed(next);
+                        b.refresh_rail();
                     },
                     _=async {match due{Some(t)=>tokio::time::sleep_until(t).await,None=>std::future::pending().await}}=>b.personal_timeout(),
-                    _=async { match &mut personal_updates { Some(w) => { let _ = w.changed().await; }, None => std::future::pending().await } }=>b.personal_changed(false),
+                    _=async { match &mut personal_updates { Some(w) => { let _ = w.changed().await; }, None => std::future::pending().await } }=>{b.refresh_rail(); b.personal_changed(false);},
                     Ok(())=pin_updates.changed()=>b.pins_changed(pin_updates.borrow_and_update().clone()),
                     Some(u)=updates.recv()=>b.result(u),
                     Ok(())=top_visibility.changed()=>{},
