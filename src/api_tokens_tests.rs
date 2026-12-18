@@ -3,7 +3,7 @@ use tokens::Draft;
 #[test]
 #[ignore = "requires a private headless display and disposable SPOFIFY_TOKEN_CAPTURE output directory"]
 fn synthetic_token_settings_ui() {
-    use crate::{ApiTokens, TokenPage, desk::Access};
+    use crate::{ApiTokens, TokenCopy, TokenPage, desk::Access};
     use slint::{
         ComponentHandle, LogicalPosition, Model, Timer,
         platform::{Key, PointerEventButton, WindowEvent},
@@ -23,6 +23,7 @@ fn synthetic_token_settings_ui() {
         reply(204, &[], ""),
         json(&format!(r#"{{"tokens":[{TOKEN}]}}"#)),
     ]);
+    let endpoint = format!("{}/mcp", wire.origin.as_str());
     let api = Arc::new(wire.api());
     let session = api.test_session();
     let (access, rx) = watch::channel(Some(Access {
@@ -118,18 +119,34 @@ fn synthetic_token_settings_ui() {
                 }
                 8 => {
                     assert_eq!(panel.get_page(), TokenPage::Issued);
-                    key(Key::Return.into()); // Copy is initially focused.
+                    capture("setup"); // Only this fixture's synthetic credential.
+                    key(Key::Return.into()); // Copy configuration is initially focused.
                 }
                 9 => {
                     assert_eq!(panel.get_page(), TokenPage::Issued);
-                    assert!(panel.get_copied() || !panel.get_error().is_empty());
+                    assert_eq!(panel.get_copied(), TokenCopy::Configuration);
+                    let mut clipboard = arboard::Clipboard::new().unwrap();
+                    let config: serde_json::Value =
+                        serde_json::from_str(&clipboard.get_text().unwrap()).unwrap();
+                    let server = &config["mcpServers"]["spofify"];
+                    assert_eq!(server["url"], endpoint);
+                    assert!(server["headers"]["Authorization"] == format!("Bearer {}", panel.get_secret()));
+                    panel.invoke_copy(TokenCopy::Endpoint);
+                    assert_eq!(clipboard.get_text().unwrap(), endpoint);
+                    panel.invoke_copy(TokenCopy::Token);
+                    assert!(clipboard.get_text().unwrap() == panel.get_secret().as_str());
                     key(Key::Escape.into());
                 }
                 10 => {
                     assert!(panel.get_secret().is_empty());
                     assert_eq!(panel.get_rows().row_count(), 1);
                     assert!(panel.get_expanded_id().is_empty());
+                    assert_eq!(panel.get_copied(), TokenCopy::None);
                     capture("list");
+                    panel.invoke_copy(TokenCopy::Template);
+                    let template = arboard::Clipboard::new().unwrap().get_text().unwrap();
+                    assert!(template.contains("Bearer <token>"));
+                    assert!(!template.contains("COPY-PREVIEW-ONLY"));
                     click(345., 445.); // Expand the new row.
                 }
                 11 => {

@@ -2,6 +2,44 @@ use super::*;
 use crate::api::{Api, Origin};
 
 #[test]
+fn configuration_uses_the_canonical_origin_and_the_issued_bearer_only() {
+    let origin = Origin::parse("https://Music.Example:8443/").unwrap();
+    let endpoint = "https://music.example:8443/mcp";
+    let secret = "synthetic-only_42-abc";
+    let copy = |what, page| copy_text(what, page, origin.as_str(), secret).unwrap();
+    let json = |what, page| serde_json::from_str::<serde_json::Value>(&copy(what, page)).unwrap();
+    let expected = |token: &str| {
+        serde_json::json!({"mcpServers": {"spofify": {
+            "url": endpoint,
+            "headers": {"Authorization": format!("Bearer {token}")}
+        }}})
+    };
+    assert_eq!(
+        json(TokenCopy::Configuration, TokenPage::Issued),
+        expected(secret)
+    );
+    assert_eq!(
+        json(TokenCopy::Template, TokenPage::List),
+        expected("<token>")
+    );
+    assert_eq!(copy(TokenCopy::Token, TokenPage::Issued), secret);
+    for page in [TokenPage::Issued, TokenPage::List] {
+        assert_eq!(copy(TokenCopy::Endpoint, page), endpoint);
+    }
+    for target in [TokenCopy::Configuration, TokenCopy::Token] {
+        for page in [
+            TokenPage::Closed,
+            TokenPage::List,
+            TokenPage::Create,
+            TokenPage::Confirm,
+        ] {
+            assert!(copy_text(target, page, origin.as_str(), secret).is_none());
+        }
+        assert!(copy_text(target, TokenPage::Issued, origin.as_str(), "").is_none());
+    }
+}
+
+#[test]
 fn permissions_names_and_calendar_expiry_use_local_time_and_unix_seconds() {
     let zone = chrono_tz::America::New_York;
     let now = zone.with_ymd_and_hms(2024, 2, 29, 11, 12, 13).unwrap();
