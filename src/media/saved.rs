@@ -104,7 +104,9 @@ fn ready_waveform(raw: &RawValue, id: &str) -> Option<Waveform> {
 }
 
 fn saved_lyrics(raw: &RawValue, id: &str) -> Option<LyricsWire> {
-    parse_lyrics_wire(object(raw)?.as_bytes(), id, true).ok()
+    parse_lyrics_wire(object(raw)?.as_bytes(), id)
+        .ok()
+        .filter(|lyrics| lyrics.offline_transfer_allowed)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -212,11 +214,18 @@ pub(crate) mod tests {
     fn omits_denied_or_malformed_fields_independently() {
         let mut value = content("id");
         value["lyrics"]["offlineTransferAllowed"] = json!(false);
-        assert!(super::super::parse_lyrics(&value["lyrics"].to_vec(), "id").is_ok());
         let body = retain_extras(&value.to_vec(), "id").unwrap();
         assert!(!String::from_utf8_lossy(&body).contains("First verse"));
         assert!(decode_extras(&body, "id").lyrics.is_none());
         assert!(decode_extras(&body, "id").artwork.is_some());
+
+        value["lyrics"]["state"] = json!("instrumental");
+        value["lyrics"]["lines"] = json!([]);
+        value["lyrics"]["plainText"] = json!("");
+        assert!(super::super::parse_lyrics(&value["lyrics"].to_vec(), "id").is_ok());
+        assert!(decode_extras(&value.to_vec(), "id").lyrics.is_none());
+        let body = retain_extras(&value.to_vec(), "id").unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("instrumental"));
 
         let mut value = content("id");
         value["lyrics"]["recordingPath"] = json!("/not-retained");
