@@ -38,7 +38,9 @@ If the connection drops, Spofify keeps trying to reconnect in the background. **
 
 ## MCP tokens
 
-Open **Settings → Account → MCP tokens** to create a token. Choose its permissions and lifetime, then copy it before leaving the screen. Expand a token to check when it was created or last used, or to revoke it. Signing out does not revoke tokens.
+Open **Settings → Account → MCP tokens** to create a token. Choose its permissions and lifetime. **Copy configuration** copies an MCP JSON entry with the server’s `/mcp` URL and the actual bearer token. Treat the configuration as a password. For clients with separate fields, use **Copy endpoint** and **Copy token**.
+
+After you leave the creation screen, **Copy template** uses `<token>` instead. Expand a token to check when it was created or last used, or to revoke it. Signing out does not revoke tokens.
 
 ## Build and test
 

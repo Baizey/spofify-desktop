@@ -1,7 +1,7 @@
 //! Settings-only token management. Pin the session on open, including while a
 //! draft, confirmation or one-time secret is displayed and no request is running.
 use crate::{
-    ApiTokens, AppWindow, TokenForm, TokenLifetime, TokenPage, TokenRow,
+    ApiTokens, AppWindow, TokenCopy, TokenForm, TokenLifetime, TokenPage, TokenRow,
     api::{
         ApiError,
         tokens::{Draft, Issued, Token},
@@ -312,16 +312,44 @@ pub(crate) fn install(ui: &AppWindow, access: AccessRx, epoch: Arc<AtomicU64>) -
             panel.set_error("Unavailable offline.".into());
         }
     });
-    let (weak, login) = (ui.as_weak(), scope.clone());
+    let jobs = tx.clone();
+    let login = scope.clone();
+    let owner = move |ui: &AppWindow| {
+        let pending = jobs.borrow();
+        let job = pending.as_ref()?;
+        (ui.get_tokens_allowed() && login.current(&job.owner)).then(|| job.owner.clone())
+    };
+    let (weak, current) = (ui.as_weak(), owner.clone());
+    panel.on_copy(move |target| {
+        let Some(ui) = weak.upgrade() else { return };
+        let panel = ui.global::<ApiTokens>();
+        if panel.get_busy() {
+            return;
+        }
+        let Some(owner) = current(&ui) else {
+            panel.invoke_close();
+            return;
+        };
+        let access = &owner.access;
+        let Ok((origin, _)) = access.api.authenticated_account(&access.session) else {
+            panel.invoke_close();
+            return;
+        };
+        let Some(text) = copy_text(target, panel.get_page(), origin, &panel.get_secret()) else {
+            return;
+        };
+        let copied = copy_sensitive(&text);
+        panel.set_copied(if copied { target } else { TokenCopy::None });
+        panel.set_copy_failed(!copied);
+    });
+    let weak = ui.as_weak();
     let submit = move |page, form| {
         let Some(ui) = weak.upgrade() else { return };
         let panel = ui.global::<ApiTokens>();
         if panel.get_busy() || panel.get_page() != page {
             return;
         }
-        let current = tx.borrow().clone();
-        let Some(job) = current.filter(|j| ui.get_tokens_allowed() && login.current(&j.owner))
-        else {
+        let Some(owner) = owner(&ui) else {
             panel.invoke_close();
             return;
         };
@@ -340,34 +368,42 @@ pub(crate) fn install(ui: &AppWindow, access: AccessRx, epoch: Arc<AtomicU64>) -
                 }
                 Request::Revoke(target.id.into())
             }
-            TokenPage::Issued => {
-                let secret = panel.get_secret();
-                if !secret.is_empty() {
-                    let copied = copy_secret(&secret);
-                    panel.set_copied(copied);
-                    panel.set_error(if copied { "" } else { "Clipboard unavailable." }.into());
-                }
-                return;
-            }
             _ => return,
         };
         panel.set_busy(true);
         panel.set_error("".into());
-        tx.send_replace(Some(Arc::new(Job {
-            owner: job.owner.clone(),
-            request,
-        })));
+        tx.send_replace(Some(Arc::new(Job { owner, request })));
     };
     let create = submit.clone();
     panel.on_create(move |form| create(TokenPage::Create, form));
-    let revoke = submit.clone();
-    panel.on_revoke(move || revoke(TokenPage::Confirm, TokenForm::default()));
-    panel.on_copy(move || submit(TokenPage::Issued, TokenForm::default()));
+    panel.on_revoke(move || submit(TokenPage::Confirm, TokenForm::default()));
     let weak = ui.as_weak();
     Worker::start("desktop-api-tokens", move || run(weak, scope, rx))
 }
 
-fn copy_secret(secret: &str) -> bool {
+// Only build a credential-bearing configuration on an explicit copy from
+// the one-time result. The overview never reuses a token or a clipboard value.
+fn copy_text(target: TokenCopy, page: TokenPage, origin: &str, secret: &str) -> Option<String> {
+    let endpoint = format!("{origin}/mcp");
+    let token = match (page, target) {
+        (TokenPage::List | TokenPage::Issued, TokenCopy::Endpoint) => return Some(endpoint),
+        (TokenPage::List, TokenCopy::Template) => "<token>",
+        (TokenPage::Issued, TokenCopy::Configuration) if !secret.is_empty() => secret,
+        (TokenPage::Issued, TokenCopy::Token) if !secret.is_empty() => return Some(secret.into()),
+        _ => return None,
+    };
+    serde_json::to_string_pretty(&serde_json::json!({
+        "mcpServers": {
+            "spofify": {
+                "url": endpoint,
+                "headers": {"Authorization": format!("Bearer {token}")}
+            }
+        }
+    }))
+    .ok()
+}
+
+fn copy_sensitive(text: &str) -> bool {
     // X11 needs a live clipboard owner. Never inspect the previous clipboard.
     thread_local! { static CLIPBOARD: RefCell<Option<arboard::Clipboard>> = const { RefCell::new(None) }; }
     CLIPBOARD.with_borrow_mut(|clipboard| {
@@ -380,6 +416,6 @@ fn copy_secret(secret: &str) -> bool {
         let set = clipboard.set();
         #[cfg(target_os = "linux")]
         let set = arboard::SetExtLinux::exclude_from_history(set);
-        set.text(secret).is_ok()
+        set.text(text).is_ok()
     })
 }

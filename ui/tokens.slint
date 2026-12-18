@@ -4,6 +4,7 @@ import { TokenEntry, TokenRow } from "token-row.slint";
 export { TokenRow }
 
 export enum TokenPage { closed, list, create, confirm, issued }
+export enum TokenCopy { none, configuration, token, endpoint, template }
 export enum TokenLifetime { month, quarter, year, custom, never }
 export struct TokenForm { name: string, read: bool, write: bool, lifetime: TokenLifetime, date: string }
 
@@ -13,7 +14,7 @@ export global ApiTokens {
     callback close();
     callback create(TokenForm);
     callback revoke();
-    callback copy();
+    callback copy(TokenCopy);
     in-out property <TokenPage> page;
     out property <bool> active: self.page != TokenPage.closed;
     in-out property <[TokenRow]> rows;
@@ -25,14 +26,16 @@ export global ApiTokens {
     in-out property <string> error;
     // Never part of a row, form field, or status message.
     in-out property <string> secret;
-    in-out property <bool> copied;
+    in-out property <TokenCopy> copied;
+    in-out property <bool> copy-failed;
     public function show(page: TokenPage) {
         self.returning = page == TokenPage.list && self.active && self.page != TokenPage.list;
         if page == TokenPage.closed || page == TokenPage.create || (self.returning && self.busy) {
             self.expanded-id = "";
         }
         self.secret = "";
-        self.copied = false;
+        self.copied = TokenCopy.none;
+        self.copy-failed = false;
         self.error = "";
         self.busy = false;
         self.page = page;
@@ -49,6 +52,21 @@ export global ApiTokens {
 component TokenAction inherits Action {
     enabled: !ApiTokens.busy;
     keyboard-focus-changed(focused) => { if focused { ApiTokens.reveal(self.absolute-position.y); } }
+}
+
+component CopyAction inherits TokenAction {
+    in property <TokenCopy> target;
+    in property <string> label;
+    property <bool> copied: ApiTokens.copied == root.target;
+    text: root.copied ? "Copied" : root.label;
+    accessible-live-region: polite;
+    min-width: measure.preferred-width + 24px;
+    measure := Text { visible: false; text: root.label; font-size: 14px; font-weight: 600; }
+    clicked => { ApiTokens.copy(root.target); }
+    Timer {
+        interval: 1800ms; running: root.copied;
+        triggered => { ApiTokens.copied = TokenCopy.none; }
+    }
 }
 
 component Permission inherits CheckChoice {
@@ -144,7 +162,7 @@ component TokenSubpage inherits SettingsPanel {
     }
     if root.page == TokenPage.issued: VerticalLayout {
         spacing: 12px;
-        SettingsValue { text: "Copy this token now. It won’t be shown again."; accessible-live-region: polite; }
+        SettingsValue { text: "The configuration includes your token. Copy it now; the token won’t be shown again."; accessible-live-region: polite; }
         Rectangle {
             background: Theme.bg; border-radius: Theme.control-radius;
             min-height: value.preferred-height + 24px;
@@ -155,15 +173,15 @@ component TokenSubpage inherits SettingsPanel {
                 accessible-role: none;
             }
         }
-        if ApiTokens.error != "": SettingsNotice { text: ApiTokens.error; error: true; }
-        HorizontalLayout {
-            spacing: 8px;
-            TokenAction {
-                text: ApiTokens.copied ? "Copied" : "Copy token"; primary: true;
-                accessible-live-region: polite;
+        if ApiTokens.copy-failed: SettingsNotice { text: "Clipboard unavailable."; error: true; }
+        FlexboxLayout {
+            flex-wrap: wrap; spacing: 8px;
+            CopyAction {
+                label: "Copy configuration"; target: TokenCopy.configuration; primary: true;
                 init => { self.take-focus(); }
-                clicked => { ApiTokens.copy(); }
             }
+            CopyAction { label: "Copy token"; target: TokenCopy.token; }
+            CopyAction { label: "Copy endpoint"; target: TokenCopy.endpoint; }
             Rectangle { horizontal-stretch: 1; }
             TokenAction { text: "Done"; clicked => { ApiTokens.back(); } }
         }
@@ -222,17 +240,28 @@ export component TokenSettings inherits VerticalLayout {
             padding-bottom: root.width < 400px ? 22px : 33px;
             Divider { }
         }
-        HorizontalLayout {
-            spacing: 8px;
-            SettingsHeading { text: "MCP tokens"; min-width: 0px; horizontal-stretch: 1; }
-            SettingsAction {
+        Rectangle {
+            property <bool> setup: ApiTokens.rows.length > 0;
+            property <bool> stacked: self.setup && self.width < 550px;
+            height: self.stacked ? 82px : 36px;
+            SettingsHeading { x: 0px; y: 0px; height: 36px; text: "MCP tokens"; }
+            new-token := SettingsAction {
+                x: parent.width - self.width; y: 0px; width: self.min-width;
                 text: "New token"; height: 36px; label-min-inset: 30px; primary: true;
                 enabled: ApiTokens.active && ApiTokens.loaded && !ApiTokens.busy;
                 focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
                 init => { if ApiTokens.returning && ApiTokens.expanded-id == "" && self.enabled { self.take-focus(); } }
                 clicked => { ApiTokens.show(TokenPage.create); }
             }
+            if self.setup: HorizontalLayout {
+                x: parent.stacked ? 0px : new-token.x - self.width - 12px;
+                y: parent.stacked ? 44px : 0px;
+                width: self.preferred-width; height: 36px; spacing: 4px;
+                CopyAction { label: "Copy endpoint"; target: TokenCopy.endpoint; quiet: true; height: 36px; }
+                CopyAction { label: "Copy template"; target: TokenCopy.template; quiet: true; height: 36px; }
+            }
         }
+        if ApiTokens.copy-failed: SettingsNotice { text: "Clipboard unavailable."; error: true; }
         VerticalLayout {
             padding-top: root.width < 400px ? 14px : 23px;
             spacing: 2px;
