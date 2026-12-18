@@ -1,0 +1,200 @@
+import { Divider, Theme } from "theme.slint";
+import { SettingsAction, SettingsHeading, SettingsLabel, SettingsNotice, SettingsValue } from "settings.slint";
+import { PlaybackSeekStyle, SeekBarForm } from "seekbar-form.slint";
+
+component PlayerGroup inherits Rectangle {
+    in property <string> title;
+    in property <length> heading-gap;
+    accessible-role: groupbox;
+    accessible-label: root.title;
+    min-height: body.preferred-height;
+    vertical-stretch: 0;
+    body := VerticalLayout {
+        width: parent.width;
+        alignment: start;
+        SettingsHeading { text: root.title; height: 28px; accessible-role: none; }
+        Rectangle { height: root.heading-gap; }
+        @children
+    }
+}
+
+component DeviceRow inherits Rectangle {
+    in property <string> title;
+    in property <string> status;
+    in property <color> status-color;
+    in property <string> detail;
+    // Collapse the first two columns together, then move the action below them.
+    property <bool> compact: root.width < 540px;
+    property <bool> stacked: root.width < 396px;
+    property <length> description-height: root.compact ? label.height + 5px + values.height : max(label.height, values.height);
+    min-height: 28px + (root.stacked ? root.description-height + 12px + controls.height : max(root.description-height, controls.height));
+    vertical-stretch: 0;
+    label := SettingsLabel {
+        x: 0px;
+        y: root.compact ? (root.stacked ? 14px : (parent.height - root.description-height) / 2) : (parent.height - self.height) / 2;
+        text: root.title;
+        font-size: 15px; font-weight: 500;
+    }
+    values := VerticalLayout {
+        x: root.compact ? 0px : min(195px, parent.width - 400px);
+        y: root.compact ? label.y + label.height + 5px : (parent.height - self.height) / 2;
+        width: root.stacked ? parent.width : controls.x - self.x - 16px;
+        height: self.preferred-height;
+        spacing: 4px;
+        if root.status != "": HorizontalLayout {
+            alignment: start;
+            spacing: 9px;
+            Rectangle {
+                width: 8px; min-height: 8px;
+                accessible-role: none;
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    height: 8px; border-radius: 4px;
+                    background: root.status-color;
+                }
+            }
+            SettingsValue { text: root.status; accessible-live-region: polite; }
+        }
+        if root.detail != "": SettingsValue { text: root.detail; font-size: 14px; }
+    }
+    controls := HorizontalLayout {
+        x: root.stacked ? 0px : parent.width - self.width;
+        y: root.stacked ? values.y + values.height + 12px : (parent.height - self.height) / 2;
+        width: self.preferred-width; height: self.preferred-height;
+        @children
+    }
+}
+
+export component PlayerSettings inherits Rectangle {
+    in property <bool> offline;
+    in property <bool> manual-offline;
+    in property <bool> reconnecting;
+    in property <string> music-storage;
+    in property <bool> crossfade-enabled;
+    in property <string> crossfade-status;
+    in property <PlaybackSeekStyle> seekbar-style;
+    callback toggle-offline();
+    callback crossfade-changed(bool);
+    callback open-downloads();
+    callback seekbar-style-changed(PlaybackSeekStyle);
+    callback focused(length, length);
+    min-height: content.preferred-height;
+    vertical-stretch: 0;
+    property <length> origin: root.absolute-position.y;
+    // Reserve room for both the longest name and its checkmark.
+    property <length> style-minimum: 192px;
+    property <int> columns: root.width >= 3 * root.style-minimum + 24px ? 3
+        : root.width >= 2 * root.style-minimum + 12px ? 2 : 1;
+
+    content := VerticalLayout {
+        width: parent.width;
+        alignment: start;
+        spacing: 40px;
+        PlayerGroup {
+            title: "Seekbar style";
+            heading-gap: 22px;
+            FlexboxLayout {
+                flex-wrap: wrap; alignment: stretch; spacing: 12px;
+                for choice in [
+                    { name: "Plain", style: PlaybackSeekStyle.plain },
+                    { name: "Capsule bars", style: PlaybackSeekStyle.capsule-bars },
+                    { name: "Ribbon", style: PlaybackSeekStyle.ribbon },
+                    { name: "Threaded ribbon", style: PlaybackSeekStyle.threaded-ribbon },
+                    { name: "Intensity", style: PlaybackSeekStyle.intensity },
+                    { name: "Sparse peaks", style: PlaybackSeekStyle.sparse-peaks },
+                ]: SettingsAction {
+                    text: choice.name;
+                    min-width: floor((root.width + 12px) / root.columns / 1px) * 1px - 12px;
+                    horizontal-stretch: 1;
+                    height: 94px;
+                    leading: true; leading-inset: 17px; label-bottom-inset: 46px;
+                    selected: root.seekbar-style == choice.style;
+                    accessible-checkable: true;
+                    accessible-checked: self.selected;
+                    focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
+                    clicked => { root.seekbar-style-changed(choice.style); }
+                    if self.selected: Path {
+                        x: parent.width - 32px; y: 17px;
+                        width: 14px; height: 14px; viewbox-width: 14; viewbox-height: 14;
+                        commands: "M1,7 L5,11 L13,2"; stroke: Theme.primary; stroke-width: 2px;
+                        accessible-role: none;
+                    }
+                    // Reuse the dock painter with the same sample on every choice.
+                    SeekBarForm {
+                        x: 10px; width: parent.width - 20px;
+                        y: 44px; height: 36px;
+                        waveform-scale: 1.5;
+                        background: transparent;
+                        style: choice.style; ratio: 0.43; position-known: true;
+                        accent: parent.selected ? Theme.primary : Theme.muted;
+                        thumb-color: self.accent;
+                        waveform: [0.2, 0.32, 0.75, 0.5, 0.2, 0.38, 0.92, 0.99, 0.58, 0.5,
+                            0.61, 0.3, 0.16, 0.2, 0.35, 0.49, 0.93, 0.67, 0.56, 0.7,
+                            0.4, 0.18, 0.33, 0.7, 0.62, 0.82, 0.97, 0.94, 0.68, 0.25,
+                            0.17, 0.2, 0.59, 0.48, 0.38, 0.26, 0.12];
+                    }
+                }
+            }
+            Rectangle { height: 28px; }
+            Rectangle {
+                height: 40px;
+                SettingsLabel {
+                    x: 0px; height: parent.height;
+                    text: "Crossfade"; font-size: 15px; font-weight: 500;
+                    accessible-role: none;
+                }
+                SettingsAction {
+                    x: parent.width - self.width;
+                    width: 43px; height: parent.height;
+                    pointer-left-extension: self.x;
+                    quiet: true; selected-icon-only: true;
+                    selected: root.crossfade-enabled;
+                    accessible-label: "Crossfade";
+                    focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
+                    clicked => { root.crossfade-changed(!root.crossfade-enabled); }
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        width: parent.width; height: 24px; border-radius: 12px;
+                        background: root.crossfade-enabled ? Theme.primary : Theme.subtle.with-alpha(0.35);
+                        accessible-role: none;
+                        Rectangle {
+                            x: root.crossfade-enabled ? parent.width - self.width - 3.5px : 3.5px;
+                            y: 3.5px; width: 17px; height: 17px; border-radius: 8.5px;
+                            background: root.crossfade-enabled ? Theme.on-primary : Theme.text;
+                        }
+                    }
+                }
+            }
+            if root.crossfade-status != "": SettingsNotice { text: root.crossfade-status; error: true; }
+        }
+        PlayerGroup {
+            title: "This device";
+            heading-gap: 13px;
+            Divider { }
+            DeviceRow {
+                title: "Connection";
+                status: root.reconnecting ? "Reconnecting…" : root.offline ? "Offline" : "Online";
+                status-color: root.reconnecting ? Theme.tertiary : root.offline ? Theme.subtle : Theme.primary;
+                detail: root.offline ? "Downloaded music only" : "";
+                SettingsAction {
+                    text: root.manual-offline ? "Go online" : "Work offline";
+                    primary: root.manual-offline;
+                    height: 36px; label-min-inset: 30px;
+                    focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
+                    clicked => { root.toggle-offline(); }
+                }
+            }
+            Divider { }
+            DeviceRow {
+                title: "Music storage";
+                detail: root.music-storage;
+                SettingsAction {
+                    text: "Manage downloads";
+                    height: 36px; label-min-inset: 30px;
+                    focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
+                    clicked => { root.open-downloads(); }
+                }
+            }
+        }
+    }
+}

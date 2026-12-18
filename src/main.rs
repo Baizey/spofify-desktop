@@ -70,6 +70,7 @@ fn scope(epoch: &AtomicU64, c: Command) -> Command {
     c.scoped(epoch.load(Ordering::SeqCst))
 }
 fn clear(ui: &AppWindow) {
+    ui.set_settings_account(false);
     ui.global::<ApiTokens>().invoke_close();
     ui.set_query("".into());
     ui.set_browse_rows(Default::default());

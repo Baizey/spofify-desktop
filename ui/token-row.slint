@@ -1,0 +1,112 @@
+import { Caption, Divider, Theme } from "theme.slint";
+import { SettingsAction } from "settings.slint";
+
+export struct TokenRow {
+    id: string, name: string, permissions: string, expiry: string,
+    created: string, last-used: string, identifier: string, duplicate: bool,
+}
+
+component TokenDate inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    height: 44px;
+    spacing: 6px;
+    Caption { text: root.label; color: Theme.subtle; }
+    Caption { text: root.value; color: Theme.text; font-size: 14px; }
+}
+
+export component TokenEntry inherits Rectangle {
+    in property <TokenRow> token;
+    in property <bool> expanded;
+    in property <bool> enabled;
+    in property <bool> restore-focus;
+    in property <length> focus-origin;
+    callback focused(length, length);
+    callback toggle();
+    callback revoke();
+    property <string> identity: root.token.name + (root.token.duplicate ? " · " + root.token.identifier : "");
+    property <bool> stacked: root.width < 640px;
+    property <length> inset: root.width < 400px ? 12px : 19px;
+    property <length> inner: root.width - 2 * root.inset;
+    property <length> column: round(root.inner * 0.33 / 1px) * 1px;
+    property <length> details-height: root.stacked ? 176px : 88px;
+    min-height: summary.height + (root.expanded ? root.details-height : 0px);
+    vertical-stretch: 0;
+    border-radius: Theme.control-radius;
+    background: root.expanded ? Theme.rail : transparent;
+    border-width: root.expanded ? 1px : 0px;
+    border-color: Theme.line;
+
+    summary := SettingsAction {
+        x: 0px; y: 0px; width: parent.width;
+        property <length> content-height: root.stacked
+            ? name.preferred-height + access.preferred-height + expiry.preferred-height + 8px
+            : max(name.preferred-height, access.preferred-height, expiry.preferred-height);
+        height: max(68px, self.content-height + 28px);
+        quiet: true; pointer-focus-visible: false;
+        enabled: root.enabled;
+        click-scope: root.token.id;
+        accessible-label: root.identity;
+        accessible-description: root.token.permissions + " · " + root.token.expiry;
+        accessible-expandable: true;
+        accessible-expanded: root.expanded;
+        init => { if root.restore-focus { self.take-focus(); } }
+        focus-origin: root.focus-origin; focused(y, h) => { root.focused(y, h); }
+        clicked => { root.toggle(); }
+        name := Text {
+            x: root.inset; width: root.stacked ? root.inner - 24px : root.column - 16px;
+            y: (parent.height - (root.stacked ? summary.content-height : self.height)) / 2;
+            height: self.preferred-height;
+            text: root.token.name + (root.token.duplicate ? "\n" + root.token.identifier : "");
+            font-size: 15px; font-weight: 500; color: Theme.text; wrap: word-wrap;
+            accessible-role: none;
+        }
+        access := Text {
+            x: root.stacked ? name.x : root.inset + root.column;
+            y: root.stacked ? name.y + name.height + 4px : (parent.height - self.height) / 2;
+            width: root.stacked ? name.width : expiry.x - self.x - 12px;
+            height: self.preferred-height;
+            text: root.token.permissions; font-size: 14px; color: Theme.muted; wrap: word-wrap;
+            accessible-role: none;
+        }
+        expiry := Text {
+            x: root.stacked ? name.x : root.inset + root.inner * 0.59;
+            y: root.stacked ? access.y + access.height + 4px : (parent.height - self.height) / 2;
+            width: root.stacked ? name.width : root.inner * 0.29;
+            height: self.preferred-height;
+            text: root.token.expiry; font-size: 13px; color: Theme.muted; wrap: word-wrap;
+            horizontal-alignment: root.stacked ? left : center;
+            accessible-role: none;
+        }
+        Path {
+            x: parent.width - root.inset - self.width; y: (parent.height - self.height) / 2;
+            width: 14px; height: self.width; viewbox-width: 14; viewbox-height: 14;
+            commands: root.expanded ? "M2,5 L7,10 L12,5" : "M5,2 L10,7 L5,12";
+            stroke: root.expanded ? Theme.primary : Theme.muted; stroke-width: 1.5px;
+            accessible-role: none;
+        }
+    }
+    if root.expanded: Rectangle {
+        x: root.inset; y: summary.height; width: root.inner; height: root.details-height;
+        Divider { x: 0px; y: 0px; width: parent.width; }
+        TokenDate {
+            x: 0px; y: root.stacked ? 14px : 20px;
+            width: root.stacked ? parent.width : root.column - 8px;
+            label: "Created"; value: root.token.created;
+        }
+        TokenDate {
+            x: root.stacked ? 0px : root.column; y: root.stacked ? 70px : 20px;
+            width: root.stacked ? parent.width : root.column;
+            label: "Last used"; value: root.token.last-used;
+        }
+        SettingsAction {
+            x: parent.width - self.width + 5px; y: root.stacked ? 126px : 24px;
+            height: 38px; width: self.min-width; label-min-inset: 10px;
+            text: "Revoke"; quiet: true; secondary-ink: Theme.error;
+            enabled: root.enabled; click-scope: root.token.id;
+            accessible-label: "Revoke “" + root.identity + "”";
+            focus-origin: root.focus-origin; focused(y, h) => { root.focused(y, h); }
+            clicked => { root.revoke(); }
+        }
+    }
+}

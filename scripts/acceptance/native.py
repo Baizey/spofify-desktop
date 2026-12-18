@@ -767,8 +767,8 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
             window.find(f"Open {PLAYLIST}", roles=("Button",))
             typed_catalog(window, COMPACT[0], capture=True, check_compact_targets=True)
             window.click("Settings")
-            window.find("Work offline", roles=("Button",))
-            window.find("Crossfade", roles=("Button",))
+            window.find("Player & device", roles=("Button",))
+            window.find("Capsule bars", roles=("Button",))
             window.pixels("06-settings-compact", COMPACT[0])
             # Give the duplicate-row gestures room to use the actual hit targets,
             # independent of how the direct actions wrap in the compact checks.

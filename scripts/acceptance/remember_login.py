@@ -113,6 +113,7 @@ def assert_idle(window, receipt, mark):
 def sign_out(window):
     window.click("Settings")
     window.title("Settings")
+    window.click("Account")
 
     def visible_sign_out():
         for item in window.elements():
@@ -121,8 +122,7 @@ def sign_out(window):
             _, top, _, bottom = bounds(item)
             if 0 <= top < bottom <= window.dimensions()[1] - 100:
                 return item
-        # Settings shares the catalog's scroll viewport. The Account card
-        # can start below the fold.
+        # A long account name can wrap above Sign out on narrow windows.
         window.scroll_catalog(-360)
         return None
 

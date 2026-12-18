@@ -134,6 +134,7 @@ def native_wallet(root, env):
 def sign_out(window):
     window.click("Settings")
     window.title("Settings")
+    window.click("Account")
 
     def visible_sign_out():
         elements = window.elements()
@@ -145,8 +146,7 @@ def sign_out(window):
                 x, y, x2, y2 = bounds(item)
                 if left <= x < x2 <= right and top <= y < y2 <= bottom:
                     return item
-        # Settings can place Account below the fold. Use the actual viewport
-        # rather than a fixed bottom margin based on an assumed dock height.
+        # A long account name can wrap above Sign out on narrow windows.
         window.mcp.call("dispatch_pointer_scroll", {"windowHandle": window.handle,
             "position": {"x": (left + right) / 2, "y": (top + bottom) / 2}, "deltaX": 0, "deltaY": -360})
         return None

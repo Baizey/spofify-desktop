@@ -975,7 +975,7 @@ def disabled_back_input(window):
     window.shortcut(ALT, LEFT)
     window.key(ESCAPE)
     window.section("Settings")
-    window.find("Work offline", roles=("Button",))
+    window.find("Player & device", roles=("Button",))
     window.click("Settings")  # Re-anchor focus before counting Tab stops.
     window.key(TAB)
     window.key("Synthetic")

@@ -6,6 +6,7 @@ export enum PlaybackSeekStyle { plain, capsule-bars, ribbon, threaded-ribbon, in
 export component SeekBarForm inherits Rectangle {
     in property <PlaybackSeekStyle> style: PlaybackSeekStyle.capsule-bars;
     in property <[float]> waveform;
+    in property <float> waveform-scale: 1;
     in property <float> ratio;
     in property <bool> position-known;
     in property <color> accent;
@@ -16,7 +17,7 @@ export component SeekBarForm inherits Rectangle {
     property <length> played-width: root.position-known ? root.rail-width * root.ratio : 0px;
     property <length> center: root.height / 2;
     property <length> slot: root.rail-width / max(1, root.waveform.length);
-    property <length> baseline: root.center + 5.5px;
+    property <length> baseline: root.center + 5.5px * root.waveform-scale;
     property <bool> filled-ribbon: root.style == PlaybackSeekStyle.ribbon;
     property <bool> threaded: root.style == PlaybackSeekStyle.threaded-ribbon;
     property <string> curve: root.filled-ribbon
@@ -35,7 +36,7 @@ export component SeekBarForm inherits Rectangle {
     pure function knot-y(knot: int, strand: float) -> float {
         let envelope = (root.level-at(knot - 2) + 2 * root.level-at(knot - 1) + root.level-at(knot)) / 4;
         let amplitude = root.filled-ribbon ? 2 + 6 * envelope : 4.5 + 4.5 * envelope;
-        return root.center / 1px + strand * amplitude;
+        return root.center / 1px + strand * amplitude * root.waveform-scale;
     }
     pure function point(knot: int, strand: float) -> string {
         return root.knot-x(knot) + " " + root.knot-y(knot, strand);
@@ -108,7 +109,7 @@ export component SeekBarForm inherits Rectangle {
             for sample[i] in (root.style == PlaybackSeekStyle.capsule-bars ? root.waveform : []): Rectangle {
                 x: (i + 0.5) * root.slot - self.width / 2;
                 width: min(3.5px, root.slot * 0.70);
-                height: 3px + clamp(sample, 0, 1) * 13px;
+                height: (3px + clamp(sample, 0, 1) * 13px) * root.waveform-scale;
                 y: root.center - self.height / 2;
                 border-radius: self.width / 2;
                 background: ink.with-alpha(ink-alpha);
@@ -120,7 +121,7 @@ export component SeekBarForm inherits Rectangle {
                 property <float> start-alpha: ink-alpha * (0.25 + 0.75 * (root.level-at(i - 1) + self.level) / 2);
                 property <float> end-alpha: ink-alpha * (0.25 + 0.75 * (self.level + root.level-at(i + 1)) / 2);
                 x: i * root.slot; width: root.slot;
-                height: 6px; y: root.center - self.height / 2;
+                height: 6px * root.waveform-scale; y: root.center - self.height / 2;
                 background: @linear-gradient(90deg, ink.with-alpha(self.start-alpha), ink.with-alpha(self.end-alpha));
             }
             if root.style == PlaybackSeekStyle.sparse-peaks: Rectangle {
@@ -131,7 +132,7 @@ export component SeekBarForm inherits Rectangle {
                 property <float> crest: clamp((sample - 0.18) / 0.82, 0, 1);
                 x: (i + 0.5) * root.slot - self.width / 2;
                 width: min(2.5px, root.slot * 0.58);
-                height: 15px * self.crest * self.crest;
+                height: 15px * self.crest * self.crest * root.waveform-scale;
                 y: root.baseline - self.height;
                 background: ink.with-alpha(ink-alpha);
             }

@@ -69,15 +69,43 @@ fn full_unicode_names_and_duplicate_identity_survive_projection() {
             last_used_at: None,
         })
     };
-    let mut rows = vec![make("one"), make("two")];
+    let mut rows = vec![make("one-12345678"), make("two-12345678")];
     mark_duplicates(&mut rows);
     assert!(rows.iter().all(|r| r.name.chars().count() == 80
         && r.duplicate
-        && r.detail.contains("Read, future · Expired")));
+        && r.permissions == "Read, future"
+        && r.expiry.starts_with("Expired ")
+        && r.last_used == "Never"));
     assert_ne!(rows[0].identifier, rows[1].identifier);
     rows.pop();
     mark_duplicates(&mut rows);
     assert!(!rows[0].duplicate);
+}
+
+#[test]
+fn token_dates_use_local_time_and_keep_the_year_for_older_activity() {
+    let created = Local.with_ymd_and_hms(2020, 3, 5, 10, 24, 0).unwrap();
+    let make = |last: DateTime<Local>, expiry| {
+        row(Token {
+            name: "Playlist sync".into(),
+            id: "token-12345678".into(),
+            created_at: created.timestamp(),
+            permissions: vec!["read".into(), "write".into()],
+            expires_at: expiry,
+            last_used_at: Some(last.timestamp()),
+        })
+    };
+    let old = make(created, None);
+    assert_eq!(old.permissions, "Read, Write");
+    assert_eq!(old.created, "Mar 5, 2020 · 10:24");
+    assert_eq!(old.last_used, old.created);
+    assert_eq!(old.expiry, "Never expires");
+    let now = Local::now();
+    let future = Local.with_ymd_and_hms(2100, 3, 18, 12, 0, 0).unwrap();
+    let recent = make(now, Some(future.timestamp()));
+    assert_eq!(recent.last_used, now.format("%b %-d, %H:%M").to_string());
+    assert_eq!(recent.expiry, "Expires Mar 18, 2100");
+    assert_eq!(recent.identifier, "…12345678");
 }
 
 #[test]

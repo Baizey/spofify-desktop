@@ -99,14 +99,8 @@ fn storage_label(count: usize, bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     };
-    format!(
-        "{size} · {count} {}",
-        if count == 1 {
-            "downloaded song"
-        } else {
-            "downloaded songs"
-        }
-    )
+    let noun = if count == 1 { "download" } else { "downloads" };
+    format!("{count} {noun} · {size}")
 }
 
 pub async fn page(access: &Access) -> Result<Page, ApiError> {
@@ -432,12 +426,9 @@ mod tests {
 
     #[test]
     fn storage_label_reports_only_downloads() {
-        assert_eq!(storage_label(0, 0), "0 B · 0 downloaded songs");
-        assert_eq!(storage_label(1, 2048), "2.0 KiB · 1 downloaded song");
-        assert_eq!(
-            storage_label(3, 2 * 1024 * 1024),
-            "2.0 MiB · 3 downloaded songs"
-        );
+        assert_eq!(storage_label(0, 0), "0 downloads · 0 B");
+        assert_eq!(storage_label(1, 2048), "1 download · 2.0 KiB");
+        assert_eq!(storage_label(3, 2 * 1024 * 1024), "3 downloads · 2.0 MiB");
     }
 
     #[test]
