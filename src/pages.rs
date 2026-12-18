@@ -1295,7 +1295,7 @@ pub(crate) fn ui_text(input: &str) -> String {
     sanitized_label(input, 256, usize::MAX)
 }
 
-fn sanitized_label(input: &str, max_bytes: usize, max_chars: usize) -> String {
+pub(crate) fn sanitized_label(input: &str, max_bytes: usize, max_chars: usize) -> String {
     let mut text = String::new();
     let mut chars = 0;
     for ch in input.trim().chars() {

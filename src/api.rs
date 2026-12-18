@@ -32,6 +32,8 @@ pub mod library;
 pub(crate) mod preferences;
 #[path = "reconnect.rs"]
 mod reconnect;
+#[path = "api_tokens.rs"]
+pub(crate) mod tokens;
 
 pub const PAGE_SIZE: u32 = 20;
 const LOGIN_BODY: usize = 8 * 1024;
@@ -1461,6 +1463,8 @@ impl Api {
     ) -> Result<Response, ApiError> {
         let (client, request) = request.build_split();
         let mut request = request.map_err(transport_error)?;
+        let token_list =
+            request.method() == reqwest::Method::GET && request.url().path() == tokens::PATH;
         // The preview POST is a read. Never replay any other POST, including saves.
         let read = request.method() == reqwest::Method::GET
             || request.method() == reqwest::Method::POST
@@ -1493,7 +1497,7 @@ impl Api {
             {
                 return Ok(response);
             }
-            if status.as_u16() == 429
+            if (status.as_u16() == 429 || token_list && status.as_u16() == 503)
                 && let (Some(next), Some(fence)) = (next, fence.as_mut())
                 && let Some(delay) =
                     crate::api_transport::busy_retry_delay(response.headers(), attempt, remaining)
@@ -1823,6 +1827,11 @@ pub(crate) mod tests {
 
     mod auth {
         include!("api_auth_tests.rs");
+    }
+
+    mod tokens_api {
+        use super::*;
+        include!("api_tokens_tests.rs");
     }
 
     mod calendar {

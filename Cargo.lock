@@ -4722,6 +4722,7 @@ dependencies = [
 name = "spofify-desktop"
 version = "3.0.0"
 dependencies = [
+ "arboard",
  "base64 0.22.1",
  "chrono",
  "chrono-tz",

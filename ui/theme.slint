@@ -192,6 +192,7 @@ export component CheckChoice inherits Rectangle {
     in property <string> text;
     in property <bool> enabled: true;
     in-out property <bool> checked;
+    out property <bool> has-focus: key.has-focus;
     height: max(24px, label.preferred-height + 6px);
     border-radius: 4px;
     border-width: key.has-focus && enabled ? 2px : 0px;
