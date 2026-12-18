@@ -52,6 +52,9 @@ const DOWNLOAD_DISK_STALL: Duration = Duration::from_secs(10);
 // The default download store is shared by all callers in this process. Even
 // an admission worker stuck before it acquires the file lock keeps this slot.
 static DOWNLOAD_SLOT: Semaphore = Semaphore::const_new(1);
+// Independent test stores still contend for the process-wide admission permit.
+#[cfg(test)]
+pub(crate) static DOWNLOAD_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static DOWNLOAD_OPEN_SLOTS: Semaphore = Semaphore::const_new(2);
 const PROJECTION_DISK_STALL: Duration = Duration::from_secs(10);
 static PROJECTION_SLOTS: Semaphore = Semaphore::const_new(2);
@@ -1521,6 +1524,15 @@ impl Manifest {
             return Err(Error::InvalidMedia);
         }
         let value: Self = serde_json::from_slice(body).map_err(|_| Error::InvalidMedia)?;
+        // A collection may skip unsupported audio, but never an invalid identity.
+        if value.version != 1
+            || value.track_id != track_id
+            || !hex_digest(&value.sha256)
+            || value.media_version.strip_prefix("sha256:") != Some(value.sha256.as_str())
+            || value.byte_length == 0
+        {
+            return Err(Error::InvalidMedia);
+        }
         let expected_mime = match value.format.as_str() {
             "mp3" => "audio/mpeg",
             "flac" => "audio/flac",
@@ -1532,13 +1544,7 @@ impl Manifest {
             "webm" => "audio/webm",
             _ => return Err(Error::UnsupportedAudio),
         };
-        if value.version != 1
-            || value.track_id != track_id
-            || value.content_type != expected_mime
-            || !hex_digest(&value.sha256)
-            || value.media_version.strip_prefix("sha256:") != Some(value.sha256.as_str())
-            || value.byte_length == 0
-        {
+        if value.content_type != expected_mime {
             return Err(Error::InvalidMedia);
         }
         Ok(value)
@@ -1852,7 +1858,7 @@ fn valid_key(name: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::api::Origin;
     use std::{
@@ -2626,7 +2632,7 @@ mod tests {
     }
 
     // Mono 16-bit PCM at 8 kHz. Generate only the header; transfer samples in chunks.
-    fn wav_header(data_len: u32) -> [u8; 44] {
+    pub(crate) fn wav_header(data_len: u32) -> [u8; 44] {
         let mut bytes = *b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\0\0\0\0";
         bytes[4..8].copy_from_slice(&(36 + data_len).to_le_bytes());
         bytes[40..44].copy_from_slice(&data_len.to_le_bytes());
@@ -2778,6 +2784,7 @@ mod tests {
     #[tokio::test]
     async fn fresh_download_with_display_only_waveform_requires_a_stable_matching_recording() {
         use crate::api::tests::{Wire, json};
+        let _slot = DOWNLOAD_TEST.lock().await;
         let fixture = Fixture::new();
         let store = fixture.store();
         let id = "track";
@@ -3217,6 +3224,7 @@ mod tests {
     async fn stalled_admission_keeps_worker_slot_until_it_physically_returns() {
         use tokio::{sync::Notify, time::timeout};
 
+        let _slot = DOWNLOAD_TEST.lock().await;
         const WAIT: Duration = Duration::from_secs(10);
         let fixture = Fixture::new();
         let store = fixture.store();
@@ -3342,7 +3350,11 @@ mod tests {
         body["mediaVersion"] = format!("sha256:{hash}").into();
         body["trackId"] = "another".into();
         assert!(matches!(parse(&body), Err(Error::InvalidMedia)));
+        body["format"] = "unknown".into();
+        assert!(matches!(parse(&body), Err(Error::InvalidMedia)));
         body["trackId"] = "track".into();
+        assert!(matches!(parse(&body), Err(Error::UnsupportedAudio)));
+        body["format"] = "wav".into();
         body["contentType"] = "image/png".into();
         assert!(matches!(parse(&body), Err(Error::InvalidMedia)));
         body["contentType"] = "audio/wav".into();
