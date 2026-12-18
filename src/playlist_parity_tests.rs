@@ -272,8 +272,15 @@ async fn real_go_offline_track_content() {
             bundle["media"],
             serde_json::from_slice::<Value>(&media).unwrap()
         );
-        assert_eq!(bundle["content"]["lyrics"]["state"], state);
-        assert_eq!(bundle["content"]["lyrics"]["offlineTransferAllowed"], true);
+        let lyrics = crate::media::lyrics(&access.api, &access.session, id)
+            .await
+            .expect("Go lyrics GET");
+        let bundled = &bundle["content"]["lyrics"];
+        assert_eq!(bundled["state"], state);
+        assert_eq!(bundled["offlineTransferAllowed"], true);
+        assert_eq!(bundled["state"], serde_json::json!(lyrics.state));
+        assert_eq!(bundled["plainText"].as_str(), lyrics.plain_text.as_deref());
+        assert_eq!(bundled["lines"], serde_json::json!(lyrics.lines));
         let waveform = &bundle["content"]["waveform"];
         assert_eq!(waveform["algorithmVersion"], "energy-u8-v1");
         assert!(waveform["integratedLoudnessLufs"].is_number());
@@ -380,6 +387,10 @@ async fn real_go_offline_track_content() {
     );
 
     access.session.set_offline(false);
+    let replacement_lyrics = crate::media::lyrics(&access.api, &access.session, &content.track_id)
+        .await
+        .expect("Go lyrics GET for the replacement recording");
+    assert_eq!(replacement_lyrics.state, LyricsState::NotFound);
     saved::save(&access, &cold_page.rows[0]).await.unwrap();
     let store = OfflineStore::open_default().unwrap();
     assert_eq!(store.list(&access.api, &access.session).unwrap().len(), 2);

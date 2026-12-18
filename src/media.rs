@@ -256,10 +256,10 @@ struct LyricsWire {
 }
 
 fn parse_lyrics(body: &[u8], id: &str) -> Result<Lyrics, ApiError> {
-    parse_lyrics_wire(body, id, false).map(Lyrics::from)
+    parse_lyrics_wire(body, id).map(Lyrics::from)
 }
 
-fn parse_lyrics_wire(body: &[u8], id: &str, offline: bool) -> Result<LyricsWire, ApiError> {
+fn parse_lyrics_wire(body: &[u8], id: &str) -> Result<LyricsWire, ApiError> {
     if body.len() > TrackResource::Lyrics.max_bytes() {
         return Err(INVALID);
     }
@@ -268,8 +268,8 @@ fn parse_lyrics_wire(body: &[u8], id: &str, offline: bool) -> Result<LyricsWire,
         || wire.track_id != id
         || !identity(&wire.recording_version)
         || !valid_lyric_generation(&wire.source_generation)
-        || wire.offline_transfer_allowed != offline
-        || (offline && !matches!(wire.state, LyricsState::Plain | LyricsState::Timed))
+        || wire.offline_transfer_allowed
+            != matches!(wire.state, LyricsState::Plain | LyricsState::Timed)
         || wire.lines.len() > 2048
     {
         return Err(INVALID);
@@ -629,7 +629,7 @@ mod tests {
     fn timed() -> Value {
         json!({"version":1,"trackId":"track","recordingVersion":"recording","sourceGeneration":"local-v1",
             "state":"timed","plainText":"first\nsecond", "lines":[{"startMs":250,"text":"first"},{"startMs":250,"text":"second"},
-            {"startMs":900,"text":""}],"offlineTransferAllowed":false,"provenance":"local_lrc",
+            {"startMs":900,"text":""}],"offlineTransferAllowed":true,"provenance":"local_lrc",
             "attribution":{"name":"Fixture","ownership":"library","url":"https://credit.invalid/"}})
     }
 
@@ -682,7 +682,7 @@ mod tests {
             ("sourceGeneration", json!("x".repeat(513))),
             ("version", json!(2)),
             ("trackId", json!("different")),
-            ("offlineTransferAllowed", json!(true)),
+            ("offlineTransferAllowed", json!(false)),
             ("plainText", json!("x".repeat(64 * 1024 + 1))),
             ("plainText", json!("control\u{0000}")),
             ("lines", json!([])),
@@ -724,8 +724,30 @@ mod tests {
             None
         );
         assert_eq!(model.attribution.unwrap().url, None);
-        data["offlineTransferAllowed"] = true.into();
+        data["offlineTransferAllowed"] = false.into();
         assert!(parse(&data).is_err());
+    }
+
+    #[test]
+    fn lyrics_without_text_require_transfer_denial() {
+        let mut data = timed();
+        data.as_object_mut().unwrap().remove("plainText");
+        data["lines"] = json!([]);
+        for state in [
+            "pending",
+            "instrumental",
+            "not_found",
+            "unavailable",
+            "error",
+        ] {
+            data["state"] = state.into();
+            data["offlineTransferAllowed"] = false.into();
+            let body = serde_json::to_vec(&data).unwrap();
+            assert!(parse_lyrics(&body, "track").is_ok(), "rejected {state}");
+            data["offlineTransferAllowed"] = true.into();
+            let body = serde_json::to_vec(&data).unwrap();
+            assert!(parse_lyrics(&body, "track").is_err(), "allowed {state}");
+        }
     }
 
     #[test]
