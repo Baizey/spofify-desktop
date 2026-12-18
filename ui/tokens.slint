@@ -1,0 +1,199 @@
+import { Action, CheckChoice, Divider, Field, Theme } from "theme.slint";
+import { SettingsChoice, SettingsLabel, SettingsNotice, SettingsPanel, SettingsRow, SettingsValue } from "settings.slint";
+
+export enum TokenPage { closed, list, create, confirm, issued }
+export enum TokenLifetime { month, quarter, year, custom, never }
+export struct TokenRow { id: string, name: string, detail: string, identifier: string, duplicate: bool }
+export struct TokenForm { name: string, read: bool, write: bool, lifetime: TokenLifetime, date: string }
+
+export global ApiTokens {
+    callback open();
+    callback close();
+    callback create(TokenForm);
+    callback revoke();
+    callback copy();
+    in-out property <TokenPage> page;
+    out property <bool> active: self.page != TokenPage.closed;
+    in-out property <[TokenRow]> rows;
+    in-out property <TokenRow> target;
+    in-out property <bool> busy;
+    in-out property <bool> loaded;
+    in-out property <string> error;
+    // Never part of a row, form field, or status message.
+    in-out property <string> secret;
+    in-out property <bool> copied;
+    public function show(page: TokenPage) {
+        self.secret = "";
+        self.copied = false;
+        self.error = "";
+        self.busy = false;
+        self.page = page;
+    }
+    public function back() {
+        if self.page == TokenPage.list { self.close(); }
+        else if !self.busy { self.show(TokenPage.list); }
+    }
+    in-out property <length> focus-y;
+    in-out property <int> focus-serial;
+    public function reveal(y: length) { self.focus-y = y; self.focus-serial += 1; }
+}
+
+component TokenAction inherits Action {
+    enabled: !ApiTokens.busy;
+    keyboard-focus-changed(focused) => { if focused { ApiTokens.reveal(self.absolute-position.y); } }
+}
+
+component Permission inherits CheckChoice {
+    width: 100px;
+    enabled: !ApiTokens.busy;
+    changed has-focus => { if self.has-focus { ApiTokens.reveal(self.absolute-position.y); } }
+}
+
+component CreateToken inherits VerticalLayout {
+    spacing: 12px;
+    property <TokenLifetime> lifetime: TokenLifetime.month;
+    property <string> date;
+    VerticalLayout {
+        spacing: 6px;
+        SettingsLabel { text: "Name"; }
+        name := Field {
+            field-label: "Token name"; enabled: !ApiTokens.busy;
+            init => { self.take-focus(); }
+            changed show-focus => { if self.show-focus { ApiTokens.reveal(self.absolute-position.y); } }
+        }
+    }
+    SettingsLabel { text: "Permissions"; }
+    HorizontalLayout {
+        alignment: start; spacing: 8px;
+        read := Permission { text: "Read"; checked: true; }
+        write := Permission { text: "Write"; }
+    }
+    SettingsLabel { text: "Lifetime"; }
+    FlexboxLayout {
+        flex-wrap: wrap; spacing: 8px;
+        for choice in [
+            { name: "30 days", value: TokenLifetime.month },
+            { name: "90 days", value: TokenLifetime.quarter },
+            { name: "1 year", value: TokenLifetime.year },
+            { name: "Custom date", value: TokenLifetime.custom },
+            { name: "Never", value: TokenLifetime.never },
+        ]: SettingsChoice {
+            text: choice.name; selected: root.lifetime == choice.value;
+            enabled: !ApiTokens.busy;
+            keyboard-focus-changed(focused) => { if focused { ApiTokens.reveal(self.absolute-position.y); } }
+            clicked => { root.lifetime = choice.value; }
+        }
+    }
+    if root.lifetime == TokenLifetime.custom: VerticalLayout {
+        spacing: 6px;
+        SettingsLabel { text: "Expiry date · 00:00 local time"; }
+        Field {
+            field-label: "Expiry date at local midnight"; placeholder-text: "YYYY-MM-DD";
+            text <=> root.date; enabled: !ApiTokens.busy;
+            init => { self.take-focus(); }
+            changed show-focus => { if self.show-focus { ApiTokens.reveal(self.absolute-position.y); } }
+        }
+    }
+    if ApiTokens.error != "": SettingsNotice { text: ApiTokens.error; error: true; }
+    Divider { }
+    HorizontalLayout {
+        spacing: 8px;
+        TokenAction { text: "Cancel"; clicked => { ApiTokens.back(); } }
+        Rectangle { horizontal-stretch: 1; }
+        TokenAction {
+            text: ApiTokens.busy ? "Creating…" : "Create token"; primary: true;
+            enabled: !ApiTokens.busy && name.text != "" && (read.checked || write.checked);
+            clicked => { ApiTokens.create({ name: name.text, read: read.checked, write: write.checked,
+                lifetime: root.lifetime, date: root.date }); }
+        }
+    }
+}
+
+export component TokenSettings inherits SettingsPanel {
+    callback focused(length, length);
+    callback top();
+    property <TokenPage> page: ApiTokens.page;
+    property <int> focus-serial: ApiTokens.focus-serial;
+    changed focus-serial => { root.focused(ApiTokens.focus-y - self.absolute-position.y - 5px, 50px); }
+    init => { root.top(); }
+    changed page => { root.top(); }
+    inset: root.width < 400px ? 12px : 18px;
+    title: root.page == TokenPage.create ? "New API token" : root.page == TokenPage.confirm ? "Revoke API token?"
+        : root.page == TokenPage.issued ? "API token created" : "API tokens";
+
+    if root.page == TokenPage.list: VerticalLayout {
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 8px;
+            TokenAction { text: "Done"; enabled: true; init => { self.take-focus(); } clicked => { ApiTokens.close(); } }
+            Rectangle { horizontal-stretch: 1; }
+            TokenAction {
+                text: "New token"; primary: true; enabled: ApiTokens.loaded && !ApiTokens.busy;
+                clicked => { ApiTokens.show(TokenPage.create); }
+            }
+        }
+        if ApiTokens.error != "": SettingsNotice { text: ApiTokens.error; error: true; }
+        if ApiTokens.busy || (ApiTokens.rows.length == 0 && ApiTokens.error == ""): SettingsValue {
+            text: ApiTokens.busy ? "Loading…" : "No API tokens";
+            accessible-live-region: polite;
+        }
+        for token in ApiTokens.rows: VerticalLayout {
+            spacing: 12px;
+            Divider { }
+            SettingsRow {
+                title: token.name;
+                detail: token.detail + (token.duplicate ? "\n" + token.identifier : "");
+                TokenAction {
+                    text: "Revoke"; secondary-ink: Theme.error;
+                    accessible-label: "Revoke “" + token.name + "”" + (token.duplicate ? " · " + token.identifier : "");
+                    click-scope: token.id;
+                    clicked => { ApiTokens.target = token; ApiTokens.show(TokenPage.confirm); }
+                }
+            }
+        }
+    }
+    if root.page == TokenPage.create: CreateToken { }
+    if root.page == TokenPage.confirm: VerticalLayout {
+        spacing: 12px;
+        SettingsLabel { text: ApiTokens.target.name; wrap: char-wrap; }
+        SettingsValue { text: ApiTokens.target.detail; }
+        if ApiTokens.target.duplicate: SettingsValue { text: ApiTokens.target.identifier; }
+        SettingsValue { text: "Apps using this token will lose access immediately."; }
+        Divider { }
+        HorizontalLayout {
+            spacing: 8px;
+            TokenAction { text: "Cancel"; init => { self.take-focus(); } clicked => { ApiTokens.back(); } }
+            Rectangle { horizontal-stretch: 1; }
+            TokenAction {
+                text: ApiTokens.busy ? "Revoking…" : "Revoke token"; secondary-ink: Theme.error;
+                clicked => { ApiTokens.revoke(); }
+            }
+        }
+    }
+    if root.page == TokenPage.issued: VerticalLayout {
+        spacing: 12px;
+        SettingsValue { text: "Copy this token now. It won’t be shown again."; accessible-live-region: polite; }
+        Rectangle {
+            background: Theme.bg; border-radius: Theme.control-radius;
+            min-height: value.preferred-height + 24px;
+            value := Text {
+                x: 12px; y: 12px; width: parent.width - 24px;
+                text: ApiTokens.secret; wrap: char-wrap; color: Theme.text;
+                font-family: "JetBrains Mono"; font-size: 14px * Theme.density;
+                accessible-role: none;
+            }
+        }
+        if ApiTokens.error != "": SettingsNotice { text: ApiTokens.error; error: true; }
+        HorizontalLayout {
+            spacing: 8px;
+            TokenAction {
+                text: ApiTokens.copied ? "Copied" : "Copy token"; primary: true;
+                accessible-live-region: polite;
+                init => { self.take-focus(); }
+                clicked => { ApiTokens.copy(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            TokenAction { text: "Done"; clicked => { ApiTokens.back(); } }
+        }
+    }
+}

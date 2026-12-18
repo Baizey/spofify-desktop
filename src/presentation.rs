@@ -199,7 +199,7 @@ impl Drop for Worker {
     }
 }
 
-async fn session_ended(session: &Session) {
+pub(crate) async fn session_ended(session: &Session) {
     while !session.is_expired() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

@@ -15,6 +15,8 @@ import { DeviceRow } from "output-picker.slint";
 import { NowPlaying, TimedLyricLine, LyricPosition, LyricSeekScale } from "now-playing.slint";
 export { LyricSeekScale }
 import { Settings } from "settings.slint";
+import { ApiTokens, TokenSettings, TokenPage, TokenRow, TokenForm, TokenLifetime } from "tokens.slint";
+export { ApiTokens, TokenPage, TokenRow, TokenForm, TokenLifetime }
 import { WorkspaceRail } from "workspace-parts.slint";
 import { HistoryCalendar, HistoryTopControls } from "history-calendar.slint";
 export { HistoryTopControls }
@@ -370,6 +372,9 @@ export component AppWindow inherits Window {
     property <bool> is-now: page-kind == "now";
     property <bool> saved-view: page-kind == "offline" || page-kind == "saved-collection";
     out property <bool> local-mode: manual-offline || reconnecting || connection-unavailable;
+    in property <bool> rest-available;
+    out property <bool> tokens-allowed: signed-in && is-settings && rest-available && !manual-offline;
+    changed tokens-allowed => { if !self.tokens-allowed { ApiTokens.close(); } }
     property <bool> show-reconnecting: reconnecting && !initial-connection && !manual-offline;
     property <bool> show-offline-status: manual-offline || connection-unavailable || show-reconnecting;
     out property <bool> can-seek-lyrics: signed-in && can-seek && !local-mode
@@ -702,8 +707,14 @@ export component AppWindow inherits Window {
             else { root.compact-queue-open = false; }
             player.focus-queue(by-pointer);
         }
+        property <bool> return-to-tokens;
         function route(target: string) {
             if root.editor-open { return; }
+            if ApiTokens.active {
+                if target == "back" || target == "settings" { ApiTokens.back(); return; }
+                ApiTokens.close();
+            }
+            self.return-to-tokens = false;
             self.leave-orders();
             self.returning = target == "back";
             if !self.returning { self.remember-scroll(-1, ""); }
@@ -747,7 +758,7 @@ export component AppWindow inherits Window {
                     if !event.repeat { self.hide-queue(false); }
                     return accept;
                 }
-                if root.can-back {
+                if root.can-back || ApiTokens.active {
                     if !event.repeat { self.route("back"); }
                     return accept;
                 }
@@ -794,7 +805,7 @@ export component AppWindow inherits Window {
                         secondary-ink: self.enabled ? Theme.text : Theme.subtle.with-alpha(0.72);
                         pointer-focus-visible: false;
                         accessible-label: "Back";
-                        enabled: root.can-back && !root.editor-open && !root.compact-queue-open;
+                        enabled: (root.can-back || ApiTokens.active) && !root.editor-open && !root.compact-queue-open;
                         // Route Back moves focus before navigation; this only handles history disappearing independently.
                         changed enabled => {
                             if !self.enabled && self.has-focus && !root.editor-open && !root.compact-queue-open { search.take-focus(); }
@@ -1100,7 +1111,14 @@ export component AppWindow inherits Window {
                             if !root.history-show-top && !root.playlist-detail && root.page-status != "": Notice { text: root.page-status; error: root.page-error; }
                             if !root.history-show-top && !root.playlist-detail && root.page-busy && root.page-status == "" && root.browse-rows.length == 0:
                                 Caption { text: "Loading…"; accessible-live-region: polite; }
-                            if root.is-settings: Settings {
+                            if root.tokens-allowed && ApiTokens.active: TokenSettings {
+                                focused(y, h) => { catalog-scroll.reveal(catalog.y + self.y + y, h); }
+                                top => { catalog-scroll.set-scroll(0px); }
+                            }
+                            if root.is-settings && !ApiTokens.active: Settings {
+                                tokens-allowed: root.tokens-allowed;
+                                return-to-tokens: shell.return-to-tokens;
+                                open-tokens => { shell.return-to-tokens = true; ApiTokens.open(); }
                                 account: root.account-label;
                                 version: root.build-version;
                                 offline: root.show-offline-status; manual-offline: root.manual-offline;

@@ -1907,6 +1907,7 @@ impl Engine {
         };
         let mut p = PlayerView {
             offline: self.offline,
+            rest_available: self.network_allowed(),
             initial_connection: self.recovery.initial_connection,
             local_playback: self.local_transport(),
             connection_unavailable: self.recovery.stopped,
@@ -2141,6 +2142,7 @@ struct PlayerView {
     local_playback: bool,
     reconnecting: bool,
     connection_unavailable: bool,
+    rest_available: bool,
     saved_queue_enabled: bool,
     shuffle: bool,
     repeat: &'static str,
@@ -2215,6 +2217,7 @@ impl PlayerView {
             ui.set_manual_offline(self.offline);
             ui.set_initial_connection(self.initial_connection);
             ui.set_local_playback(self.local_playback);
+            ui.set_rest_available(self.rest_available);
             ui.set_reconnecting(self.reconnecting);
             ui.set_connection_unavailable(self.connection_unavailable);
             ui.set_saved_queue_enabled(self.saved_queue_enabled);

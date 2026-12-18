@@ -43,6 +43,7 @@ mod saved;
 mod search_bulk;
 mod socket;
 mod storage;
+mod tokens;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod update;
 slint::include_modules!();
@@ -69,6 +70,7 @@ fn scope(epoch: &AtomicU64, c: Command) -> Command {
     c.scoped(epoch.load(Ordering::SeqCst))
 }
 fn clear(ui: &AppWindow) {
+    ui.global::<ApiTokens>().invoke_close();
     ui.set_query("".into());
     ui.set_browse_rows(Default::default());
     ui.set_queue_order_token("".into());
@@ -167,6 +169,7 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     });
     let _covers = artwork::install(&ui, access.clone(), pages);
+    let _tokens = tokens::install(&ui, access.clone(), epoch.clone());
     let (desk, browser) = desk::start(&ui, epoch.clone(), access.clone(), tx.clone(), art);
     rule_editor::install(
         &ui,

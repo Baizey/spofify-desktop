@@ -28,7 +28,8 @@ PANELS = ("Listening", "Density", "Seekbar style", "Account")
 LISTENING = ("Work offline", "Crossfade", "Manage downloads")
 DENSITIES = ("Compact", "Standard", "Large")
 STYLES = ("Plain", "Capsule bars", "Ribbon", "Threaded ribbon", "Intensity", "Sparse peaks")
-ACTIONS = (*LISTENING, *DENSITIES, *STYLES, "Sign out")
+ACCOUNT = ("API tokens", "Sign out")
+ACTIONS = (*LISTENING, *DENSITIES, *STYLES, *ACCOUNT)
 RETIRED_COPY = (r"Appearance on this device|Theme|Dark|Light|Reset display defaults|"
                 r".*\b(?:palette|colors)\b.*|Up to 5 seconds · This device")
 FOCUS_GOLD = bytes.fromhex("dfbd78")
@@ -159,7 +160,7 @@ class View:
               style[1] >= max(listening[3], density[3]), "Seekbar style must span both panels and follow them")
         check(abs(style[0] - account[0]) <= 1 and abs(style[2] - account[2]) <= 1 and
               account[1] >= style[3], "Account must follow Seekbar style")
-        for panel, names in zip(PANELS, (LISTENING, DENSITIES, STYLES, ("Sign out",))):
+        for panel, names in zip(PANELS, (LISTENING, DENSITIES, STYLES, ACCOUNT)):
             for name in names:
                 check(contained(boxes[panel], boxes[name]), f"{name} is outside the {panel} panel")
         left, _, right, _ = self.viewport()
@@ -278,11 +279,11 @@ def keyboard(view):
     window.pixels("04-minimum-large-focus", MINIMUM[0])
     before = bounds(view.root())[1]
     check(not view.fully_visible("Sign out"), "expected Sign out below the fold before Tab")
-    for name in (*STYLES, "Sign out"):
+    for name in (*STYLES, *ACCOUNT):
         view.tab(name)
     check(bounds(view.root())[1] < before, "Tab to Sign out did not scroll Settings")
     window.pixels("05-minimum-sign-out-focus", MINIMUM[0])
-    for name in (*reversed(STYLES), "Large"):
+    for name in ("API tokens", *reversed(STYLES), "Large"):
         view.tab(name, backwards=True)
     # Inspect every control at Large only after keyboard evidence: wheel
     # scanning before the next Tab could scroll focus completely out of view.
@@ -299,7 +300,7 @@ def wheel(view):
     top = bounds(view.root())[1]
     view.click("Large")
     check(view.focused("Large"), "could not establish visible Large focus before wheel test")
-    for name in (*STYLES, "Sign out"):
+    for name in (*STYLES, *ACCOUNT):
         view.tab(name)
     before = bounds(view.root())[1]
     view.scroll(1600)
@@ -338,6 +339,7 @@ def controls(view):
     view.version()
     view.click("Work offline")
     view.locate("Offline", "Text")
+    check(not view.locate("API tokens").get("accessibleEnabled"), "API tokens available offline")
     view.scroll(1600)
     window.pixels("07-typical-offline", TYPICAL[0])
     view.click("Go online")

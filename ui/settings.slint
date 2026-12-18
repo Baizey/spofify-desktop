@@ -1,7 +1,7 @@
 import { Action, Caption, Divider, Theme } from "theme.slint";
 import { PlaybackSeekStyle, SeekBarForm } from "seekbar-form.slint";
 
-component SettingsLabel inherits Text {
+export component SettingsLabel inherits Text {
     color: Theme.text;
     font-size: 14px * Theme.density;
     font-weight: 600;
@@ -9,7 +9,7 @@ component SettingsLabel inherits Text {
     wrap: word-wrap;
 }
 
-component SettingsValue inherits Caption {
+export component SettingsValue inherits Caption {
     min-width: 0px;
     font-size: 13px * Theme.density;
     wrap: word-wrap;
@@ -33,7 +33,7 @@ component SettingsAction inherits Action {
     changed height => { root.reveal-focus(); }
 }
 
-component SettingsChoice inherits SettingsAction {
+export component SettingsChoice inherits SettingsAction {
     accessible-checkable: true;
     accessible-checked: self.selected;
     // The mark makes the checked state recognizable without relying on tint.
@@ -46,7 +46,7 @@ component SettingsChoice inherits SettingsAction {
 }
 
 // A section surface. The body stays top-aligned if its neighbor is taller.
-component SettingsPanel inherits Rectangle {
+export component SettingsPanel inherits Rectangle {
     in property <string> title;
     in property <length> inset;
     background: Theme.panel;
@@ -75,7 +75,7 @@ component SettingsPanel inherits Rectangle {
 
 // Common title/value/action row. The label takes surplus width; actions wrap
 // below it before the label or control would be squeezed.
-component SettingsRow inherits Rectangle {
+export component SettingsRow inherits Rectangle {
     in property <string> title;
     in property <string> detail;
     in property <string> status;
@@ -123,7 +123,7 @@ component SettingsRow inherits Rectangle {
     }
 }
 
-component SettingsNotice inherits Rectangle {
+export component SettingsNotice inherits Rectangle {
     in property <string> text;
     in property <bool> error;
     border-radius: Theme.container-radius;
@@ -151,6 +151,9 @@ export component Settings inherits Rectangle {
     in property <string> crossfade-status;
     in property <float> scale;
     in property <PlaybackSeekStyle> seekbar-style;
+    in property <bool> tokens-allowed;
+    in property <bool> return-to-tokens;
+    callback open-tokens();
     callback sign-out();
     callback toggle-offline();
     callback crossfade-changed(bool);
@@ -293,10 +296,20 @@ export component Settings inherits Rectangle {
             title: "Account";
             SettingsRow {
                 detail: root.account;
-                SettingsAction {
-                    text: "Sign out";
-                    focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
-                    clicked => { root.sign-out(); }
+                HorizontalLayout {
+                    spacing: 8px;
+                    SettingsAction {
+                        text: "API tokens";
+                        enabled: root.tokens-allowed;
+                        init => { if root.return-to-tokens && self.enabled { self.take-focus(); } }
+                        focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
+                        clicked => { root.open-tokens(); }
+                    }
+                    SettingsAction {
+                        text: "Sign out";
+                        focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
+                        clicked => { root.sign-out(); }
+                    }
                 }
             }
         }

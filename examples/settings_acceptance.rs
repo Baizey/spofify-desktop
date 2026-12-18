@@ -7,6 +7,7 @@ slint::include_modules!();
 fn main() -> Result<(), slint::PlatformError> {
     let ui = build_version::new_window()?;
     ui.set_signed_in(true);
+    ui.set_rest_available(true);
     ui.set_reconnecting(std::env::var_os("SETTINGS_FIXTURE_RECONNECTING").is_some());
     ui.set_connection_unavailable(std::env::var_os("SETTINGS_FIXTURE_UNAVAILABLE").is_some());
     ui.set_page_kind("settings".into());
