@@ -162,10 +162,14 @@ component TokenSubpage inherits SettingsPanel {
     }
     if root.page == TokenPage.issued: VerticalLayout {
         spacing: 12px;
-        SettingsValue { text: "The configuration includes your token. Copy it now; the token won’t be shown again."; accessible-live-region: polite; }
+        SettingsValue {
+            height: self.preferred-height;
+            text: "The configuration includes your token. It won’t be shown again.";
+            accessible-live-region: polite;
+        }
         Rectangle {
             background: Theme.bg; border-radius: Theme.control-radius;
-            min-height: value.preferred-height + 24px;
+            height: value.preferred-height + 24px;
             value := Text {
                 x: 12px; y: 12px; width: parent.width - 24px;
                 text: ApiTokens.secret; wrap: char-wrap; color: Theme.text;
@@ -174,16 +178,30 @@ component TokenSubpage inherits SettingsPanel {
             }
         }
         if ApiTokens.copy-failed: SettingsNotice { text: "Clipboard unavailable."; error: true; }
-        FlexboxLayout {
-            flex-wrap: wrap; spacing: 8px;
-            CopyAction {
+        Rectangle {
+            // The scroll viewport needs the full height of every wrapped row.
+            property <bool> stacked: self.width < config.min-width + token.min-width + endpoint.min-width + done.min-width + 24px;
+            height: done.y + done.height;
+            config := CopyAction {
+                x: 0px; y: 0px; width: parent.stacked ? parent.width : self.min-width;
                 label: "Copy configuration"; target: TokenCopy.configuration; primary: true;
                 init => { self.take-focus(); }
             }
-            CopyAction { label: "Copy token"; target: TokenCopy.token; }
-            CopyAction { label: "Copy endpoint"; target: TokenCopy.endpoint; }
-            Rectangle { horizontal-stretch: 1; }
-            TokenAction { text: "Done"; clicked => { ApiTokens.back(); } }
+            token := CopyAction {
+                x: parent.stacked ? 0px : config.width + 8px;
+                y: parent.stacked ? config.height + 8px : 0px;
+                width: parent.stacked ? (parent.width - 8px) / 2 : self.min-width;
+                label: "Copy token"; target: TokenCopy.token;
+            }
+            endpoint := CopyAction {
+                x: token.x + token.width + 8px; y: token.y;
+                width: parent.stacked ? parent.width - self.x : self.min-width;
+                label: "Copy endpoint"; target: TokenCopy.endpoint;
+            }
+            done := TokenAction {
+                x: parent.width - self.width; y: parent.stacked ? token.y + token.height + 8px : 0px;
+                width: self.min-width; text: "Done"; clicked => { ApiTokens.back(); }
+            }
         }
     }
 }
@@ -241,7 +259,7 @@ export component TokenSettings inherits VerticalLayout {
             Divider { }
         }
         Rectangle {
-            property <bool> setup: ApiTokens.rows.length > 0;
+            property <bool> setup: ApiTokens.active && ApiTokens.loaded;
             property <bool> stacked: self.setup && self.width < 550px;
             height: self.stacked ? 82px : 36px;
             SettingsHeading { x: 0px; y: 0px; height: 36px; text: "MCP tokens"; }
