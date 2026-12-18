@@ -14,7 +14,7 @@
 //! `--check` exercises native input, implies overflow mode, and saves the
 //! opening frame and suffixed interaction frames next to the supplied path.
 //! `--check-lyrics` exercises the lyric reader only. Add `--narrow` for the
-//! 480×440 minimum viewport at the largest text size (set the Cage mode to match).
+//! 480×440 minimum viewport (set the Cage mode to match).
 
 #[path = "../src/lyric_seek.rs"]
 mod lyric_seek;
