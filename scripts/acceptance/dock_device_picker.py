@@ -109,38 +109,25 @@ def assert_popup_guides(window, panel):
     close = named(window, elements, CLOSE)
     header = element_id(elements, "header")
     guide = bounds(title)[0]
-    check(abs(guide - bounds(panel)[0] - 32) <= 1, f"popup text guide drifted: {guide:g}px")
+    check(abs(guide - bounds(panel)[0] - 16) <= 1, f"popup text guide drifted: {guide:g}px")
     check(abs(center_y(title) - center_y(header)) <= 1 and abs(center_y(close) - center_y(header)) <= 1,
           "popup heading and Close are not centered in the header")
 
-    captions = [e for e in elements if any(t.get("typeName") == "Caption" for t in e.get("typeNamesAndIds", []))]
+    # Device labels follow their glyphs; the editor uses the heading inset.
+    selected = element_id(elements, "current-visuals")
     choices = [e for e in elements if (e.get("accessibleLabel") or "").startswith("Select output: ")]
-    labels = [(e.get("accessibleLabel"), e) for e in captions]
-    for choice in choices:
-        words = element_id(window.subtree(choice), "words")
-        check(words and contains(choice, words), f"device name escapes its list row: {choice['accessibleLabel']}")
-        labels.append((choice["accessibleLabel"], words))
-    selected = element_id(elements, "selected-name")
-    if selected:
-        labels.append((selected["accessibleLabel"], selected))
-    field = named(window, elements, "Device name", "TextInput")
-    if field:
-        labels.append(("rename input text", field))
-    for label, element in labels:
-        check(abs(bounds(element)[0] - guide) <= 1, f"{label!r} is not on the popup text guide: {bounds(element)}")
-
+    for row in choices + ([selected] if selected else []):
+        labels = element_id(window.subtree(row), "labels")
+        check(labels and contains(row, labels) and abs(bounds(labels)[0] - bounds(row)[0] - 36) <= 1,
+              f"device labels miss the row guide: {row['accessibleLabel']}")
     pencil = element_id(elements, "pencil")
-    mark = element_id(elements, "checkmark")
     if pencil:
-        check(mark and selected and contains(panel, mark), "current output lacks a separate check gutter")
-        check(bounds(mark)[2] + 3 <= guide and abs(center_y(mark) - center_y(selected)) <= 1,
-              "checkmark is not in the selected-name gutter")
-        check(abs(center_y(pencil) - center_y(selected)) <= 1 and abs(bounds(pencil)[0] - bounds(close)[0]) <= 1
-              and abs(bounds(pencil)[2] - bounds(close)[2]) <= 1, "Rename is off the right action/selected row guides")
-        check(bounds(selected)[2] + 4 <= bounds(pencil)[0], "selected name touches or runs beneath Rename")
-    else:
-        check(not mark, "unexpected checkmark without a current row")
-    if field:
+        check(selected and abs(center_y(pencil) - center_y(selected)) <= 1
+              and abs(bounds(pencil)[0] - bounds(close)[0]) <= 1 and abs(bounds(pencil)[2] - bounds(close)[2]) <= 1,
+              "Rename is off the right action/selected row guides")
+        labels = element_id(window.subtree(selected), "labels")
+        check(bounds(labels)[2] + 32 <= bounds(pencil)[0], "selected name leaves no room for the checkmark")
+    if named(window, elements, "Device name", "TextInput"):
         lane = element_id(elements, "selected-row")
         field_box = element_id(elements, "name-field")
         save, cancel = (named(window, elements, name) for name in ("Save device name", "Cancel device rename"))
@@ -148,9 +135,10 @@ def assert_popup_guides(window, panel):
         for label, control in controls:
             check(control and contains(lane, control), f"{label} does not fit the pinned rename editor")
         check(abs(center_y(save) - center_y(cancel)) <= 1, "rename actions do not share a centerline")
-        check(abs(bounds(cancel)[2] - bounds(close)[2]) <= 1, "rename editor misses the right action guide")
-        check(all(abs(center_y(control) - center_y(lane)) <= 1 for _, control in controls),
-              "rename editor controls are not on the selected row centerline")
+        check(bounds(field_box)[3] < bounds(save)[1], "rename actions are not below the field")
+        check(abs(bounds(save)[2] - bounds(panel)[2] + 16) <= 1, "Save misses the editor inset")
+        check(abs(bounds(field_box)[0] - guide - 10) <= 1 and abs(bounds(field_box)[2] + 10 - bounds(save)[2]) <= 1,
+              "rename input misses the field insets")
         assert_disjoint(controls)
 
 
@@ -557,8 +545,7 @@ def long_name_guides(window, update, expect):
         window.key(DESKTOP_OUTPUT[1])
         window.pixels(f"devices-edit-long-name-{width}", width)
         if width == MINIMUM[0]:
-            # Cancel by keyboard without activating a write.
-            window.key(TAB)
+            # Cancel is the first action after the field.
             window.key(TAB)
             window.key(RETURN)
             selected_row(window, long_current)
@@ -573,8 +560,8 @@ def long_name_guides(window, update, expect):
         panel = open_panel(window)
         assert_popup_guides(window, panel)
         window.absent(rename(DESKTOP_OUTPUT[1]), roles=BUTTON)
-        reason = element_id(window.subtree(panel), "reason-text")
-        check(reason and reason.get("accessibleLabel") == "Not available", "missing selected-row reason")
+        current = window.find(DESKTOP_OUTPUT[1], roles=TEXT, within=panel)
+        check(current.get("accessibleDescription") == "Not available", "missing selected-row reason")
         window.key(ESCAPE)
     expect()
     print("PASS popup guides: long names, editor and unavailable selected row", flush=True)
