@@ -12,7 +12,36 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_connection_unavailable(std::env::var_os("SETTINGS_FIXTURE_UNAVAILABLE").is_some());
     ui.set_page_kind("settings".into());
     ui.set_account_label("SyntheticSettingsUserWithLongUnbrokenName".into());
-    ui.set_music_storage("12 downloads · 164.7 MB on this device".into());
+    ui.set_music_storage("12 downloads · 164.7 MiB".into());
+    ui.global::<ApiTokens>().on_account_initial(|_| "S".into());
+    let weak = ui.as_weak();
+    ui.global::<ApiTokens>().on_open(move || {
+        let ui = weak.unwrap();
+        let panel = ui.global::<ApiTokens>();
+        panel.invoke_show(TokenPage::List);
+        panel.set_loaded(true);
+        let rows = ["Home dashboard", "Playlist sync"]
+            .into_iter()
+            .map(|name| TokenRow {
+                id: name.into(),
+                name: name.into(),
+                permissions: "Read".into(),
+                expiry: "Never expires".into(),
+                created: "Dec 17, 2026 · 10:24".into(),
+                last_used: "Never".into(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        panel.set_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    });
+    let weak = ui.as_weak();
+    ui.global::<ApiTokens>().on_close(move || {
+        let ui = weak.unwrap();
+        let panel = ui.global::<ApiTokens>();
+        panel.invoke_show(TokenPage::Closed);
+        panel.set_loaded(false);
+        panel.set_rows(Default::default());
+    });
     let errors = std::env::var_os("SETTINGS_FIXTURE_ERRORS").is_some();
 
     let weak = ui.as_weak();

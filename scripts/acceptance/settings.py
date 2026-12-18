@@ -20,15 +20,16 @@ from tempfile import TemporaryDirectory
 
 sys.dont_write_bytecode = True
 from fixture import Failure, check, private_env
-from native import RETURN, bounds, desktop, element_id, element_type, verify, wait
+from native import ESCAPE, RETURN, bounds, desktop, element_id, element_type, verify, wait
 
 
 TYPICAL, WIDE, MINIMUM = (1280, 800), (1740, 920), (480, 440)
-PANELS = ("Listening", "Seekbar style", "Account")
-LISTENING = ("Work offline", "Crossfade", "Manage downloads")
+PLAYER = "Player & device"
+TABS = (PLAYER, "Account")
+PANELS = ("Seekbar style", "This device")
+DEVICE = ("Work offline", "Manage downloads")
 STYLES = ("Plain", "Capsule bars", "Ribbon", "Threaded ribbon", "Intensity", "Sparse peaks")
-ACCOUNT = ("API tokens", "Sign out")
-ACTIONS = (*LISTENING, *STYLES, *ACCOUNT)
+ACTIONS = (*TABS, *STYLES, "Crossfade", *DEVICE)
 RETIRED_COPY = (r"Density|Compact|Standard|Large|Appearance on this device|Theme|Dark|Light|Reset display defaults|"
                 r".*\b(?:palette|colors)\b.*|Up to 5 seconds · This device")
 FOCUS_GOLD = bytes.fromhex("dfbd78")
@@ -149,13 +150,15 @@ class View:
         self.scroll(1600)
         check(not unexpected, f"unexpected Settings controls or copy: {sorted(unexpected)}")
         check(len(boxes) == len(roles), f"missing Settings groups or controls: {sorted(roles.keys() - boxes.keys())}")
-        for above, below in zip(PANELS, PANELS[1:]):
-            a, b = boxes[above], boxes[below]
-            check(abs(a[0] - b[0]) <= 1 and abs(a[2] - b[2]) <= 1 and abs(b[1] - a[3] - 12) <= 1,
-                  f"{below} must align with and follow {above} with the shared gap")
-        for panel, names in zip(PANELS, (LISTENING, STYLES, ACCOUNT)):
+        gallery, device = (boxes[panel] for panel in PANELS)
+        check(abs(gallery[0] - device[0]) <= 1 and abs(gallery[2] - device[2]) <= 1 and
+              gallery[3] < device[1], "This device must align with and follow the gallery")
+        for panel, names in zip(PANELS, ((*STYLES, "Crossfade"), DEVICE)):
             for name in names:
                 check(contained(boxes[panel], boxes[name]), f"{name} is outside the {panel} panel")
+        columns = len({round(boxes[name][0]) for name in STYLES})
+        check(columns == (3 if gallery[2] - gallery[0] >= 600 else 2 if gallery[2] - gallery[0] >= 396 else 1),
+              f"unexpected number of style columns: {columns}")
         left, _, right, _ = self.viewport()
         previous = []
         for name in ACTIONS:
@@ -164,24 +167,16 @@ class View:
             for other, (a, c, d, e) in previous:
                 check(r <= a + 1 or d <= x + 1 or b <= c + 1 or e <= y + 1, f"controls overlap: {other} and {name}")
             previous.append((name, boxes[name]))
-        return boxes["Listening"][2] - boxes["Listening"][0]
+        return gallery[2] - gallery[0]
 
     def version(self):
-        self.scroll(-1600)
-        account = self.find("Account", "Groupbox")
-        check(account, "missing Account above Version")
-        account = bounds(account)
-        account_value = bounds(self.visible("SyntheticSettingsUserWithLongUnbrokenName", "Text"))
-        label = self.visible("Version", "Text")
-        value = self.visible(re.escape(self.expected_version), "Text")
-        check(value["accessibleLabel"] == self.expected_version, "Version differs from the CLI build version")
-        x, y, r, b = bounds(label)
-        a, c, d, e = bounds(value)
-        check(abs(x - account_value[0]) <= 1 and abs(y - account[3] - 12) <= 1,
-              "Version does not follow the Account panel with the shared inset and gap")
-        check(abs(a - r - 8) <= 1 and abs(y + b - c - e) <= 2,
-              "Version label and value do not align on one line")
-        print(f"PASS read-only Version {self.expected_version}: label {(x, y, r, b)}, value {(a, c, d, e)}", flush=True)
+        self.scroll(1600)
+        label = f"Version {self.expected_version}"
+        value = self.visible(re.escape(label), "Text")
+        check(value["accessibleLabel"] == label, "Version differs from the CLI build version")
+        x, y, _, _ = bounds(value)
+        _, _, right, bottom = bounds(self.visible("Account"))
+        check(x >= right or y >= bottom, "Version overlaps the Settings tabs")
 
     def crop_rgb(self, x, y, width, height):
         parts = self.window.mcp.call("take_screenshot", {"windowHandle": self.window.handle})["content"]
@@ -224,8 +219,9 @@ class View:
 
 def layouts(view):
     resize(view.window, TYPICAL)
-    view.locate(r"12 downloads · 164\.7 MB on this device", "Text")
-    view.locate("SyntheticSettingsUserWithLongUnbrokenName", "Text")
+    view.locate(r"12 downloads · 164\.7 MiB", "Text")
+    view.state(PLAYER, checked=True)
+    view.state("Account")
     view.state("Capsule bars", checked=True)
     view.state("Crossfade")
     typical_width = None
@@ -234,16 +230,27 @@ def layouts(view):
         view.scroll(1600)
         view.window.pixels(name, size[0])
         if size == MINIMUM:
-            check(not view.fully_visible("Sign out"), "expected Sign out below the fold")
-            check(not view.fully_visible("Version", "Text"), "expected Version below the fold")
+            check(not view.fully_visible("Manage downloads"), "expected downloads below the fold")
         measured = view.geometry()
         if size == TYPICAL:
             typical_width = measured
         elif size == WIDE:
             check(measured > typical_width + 30, "wider window did not give Settings more room")
         view.version()
-        if size == MINIMUM:
-            view.window.pixels("11-minimum-version", size[0])
+        view.click("Account")
+        view.state("Account", checked=True)
+        view.locate("SyntheticSettingsUserWithLongUnbrokenName", "Text")
+        view.click("Playlist sync")
+        view.locate("Revoke “Playlist sync”")
+        view.click("Home dashboard")
+        view.locate("Revoke “Home dashboard”")
+        check(not any(view.find("Revoke “Playlist sync”", elements=elements) for elements, _ in view.scan()),
+              "two tokens expanded together")
+        view.scroll(1600)
+        view.window.pixels(name + "-account", size[0])
+        view.click(PLAYER)
+        view.state(PLAYER, checked=True)
+        view.state("Capsule bars", checked=True)
     print("PASS Settings hierarchy and adaptive geometry at all widths", flush=True)
 
 
@@ -253,16 +260,11 @@ def keyboard(view):
     view.scroll(1600)
     for _ in range(16):
         window.key("\t")
-        if view.focused("Work offline"):
+        if view.focused(PLAYER):
             break
     else:
-        raise Failure("Tab never visibly focused Work offline from the Settings rail")
-    view.tab("Crossfade")
-    window.key(" ")
-    view.state("Crossfade", checked=True)
-    window.key(" ")
-    view.state("Crossfade")
-    view.tab("Manage downloads")
+        raise Failure("Tab never visibly focused Player & device from the Settings rail")
+    view.tab("Account")
     view.tab("Plain")
     window.key(RETURN)
     view.state("Plain", checked=True)
@@ -270,13 +272,34 @@ def keyboard(view):
     view.selected_mint("Plain")
     window.pixels("04-minimum-style-focus", MINIMUM[0])
     before = bounds(view.root())[1]
-    check(not view.fully_visible("Sign out"), "expected Sign out below the fold before Tab")
-    for name in (*STYLES[1:], *ACCOUNT):
+    for name in (*STYLES[1:], "Crossfade"):
         view.tab(name)
-    check(bounds(view.root())[1] < before, "Tab to Sign out did not scroll Settings")
-    window.pixels("05-minimum-sign-out-focus", MINIMUM[0])
-    for name in ("API tokens", *reversed(STYLES), "Manage downloads"):
+    window.key(" ")
+    view.state("Crossfade", checked=True)
+    window.key(" ")
+    view.state("Crossfade")
+    for name in DEVICE:
+        view.tab(name)
+    check(bounds(view.root())[1] < before, "Tab to downloads did not scroll Settings")
+    window.pixels("05-minimum-downloads-focus", MINIMUM[0])
+    for name in ("Work offline", "Crossfade", *reversed(STYLES), "Account"):
         view.tab(name, backwards=True)
+    window.key(RETURN)
+    view.state("Account", checked=True)
+    view.tab("Sign out")
+    view.tab("New token")
+    window.key(RETURN)
+    view.locate("Token name", "TextInput")
+    window.click("Play queue")
+    window.find("Close play queue", roles=("Button",))
+    window.click("Settings")
+    window.absent("Close play queue", roles=("Button",))
+    view.locate("Token name", "TextInput")
+    window.key(ESCAPE)
+    view.state("Account", checked=True)
+    view.click(PLAYER)
+    window.reveal_connection()
+    view.visible("Work offline")
     print("PASS forward/backward Tab, offscreen reveal, visible focus and seekbar selection", flush=True)
 
 
@@ -285,16 +308,16 @@ def wheel(view):
     top = bounds(view.root())[1]
     view.click("Plain")
     check(view.focused("Plain"), "could not establish visible Plain focus before wheel test")
-    for name in (*STYLES[1:], *ACCOUNT):
+    for name in (*STYLES[1:], "Crossfade", *DEVICE):
         view.tab(name)
     before = bounds(view.root())[1]
     view.scroll(1600)
     after = bounds(view.root())[1]
     view.window.pixels("06-minimum-wheel-top", MINIMUM[0])
-    check(before < after and abs(after - top) <= 1 and view.find("Listening", "Groupbox") and
-          not view.fully_visible("Sign out"),
-          f"large wheel did not reach Listening from focused Sign out (Settings y: {before:g} → {after:g}, top {top:g})")
-    print(f"PASS compact wheel +1600 from focused Sign out (Settings y: {before:g} → {after:g})", flush=True)
+    check(before < after and abs(after - top) <= 1 and view.find(PLAYER) and
+          not view.fully_visible("Manage downloads"),
+          f"large wheel did not reach the tabs from focused downloads (Settings y: {before:g} → {after:g}, top {top:g})")
+    print(f"PASS compact wheel +1600 from focused downloads (Settings y: {before:g} → {after:g})", flush=True)
 
 
 def controls(view):
@@ -316,13 +339,17 @@ def controls(view):
     view.version()
     view.click("Work offline")
     view.locate("Offline", "Text")
-    check(not view.locate("API tokens").get("accessibleEnabled"), "API tokens available offline")
+    view.click("Account")
+    check(not view.locate("New token").get("accessibleEnabled"), "MCP token creation available offline")
+    check(not view.find("Home dashboard"), "offline tab retained an account token")
+    view.click(PLAYER)
     view.scroll(1600)
     window.pixels("07-typical-offline", TYPICAL[0])
     view.click("Go online")
     view.locate("Online", "Text")
     view.state("Crossfade", checked=True)
     view.state("Sparse peaks", checked=True)
+    view.click("Account")
     view.click("Sign out")
     window.find("Sign in", roles=("Button",))
     check(not view.root(), "Settings remained after sign-out")

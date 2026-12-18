@@ -10,7 +10,7 @@ use crate::{
     pages::{sanitized_label, ui_text},
     presentation::{AccessRx, Worker, session_ended},
 };
-use chrono::{DateTime, Days, Local, Months, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Days, Local, Months, NaiveDate, TimeZone};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{
     cell::RefCell,
@@ -49,12 +49,10 @@ fn draft<T: TimeZone>(form: TokenForm, now: DateTime<T>) -> Result<Draft, &'stat
     Draft::new(&form.name, permissions, Some(expiry.timestamp()), seconds)
 }
 
-fn timestamp(seconds: i64) -> String {
+fn local_time(seconds: i64) -> DateTime<Local> {
     DateTime::from_timestamp(seconds, 0)
         .unwrap()
         .with_timezone(&Local)
-        .format("%Y-%m-%d %H:%M")
-        .to_string()
 }
 
 fn row(token: Token) -> TokenRow {
@@ -68,22 +66,28 @@ fn row(token: Token) -> TokenRow {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let expiry = match token.expires_at {
-        Some(t) if t <= Utc::now().timestamp() => format!("Expired {}", timestamp(t)),
-        Some(t) => format!("Expires {}", timestamp(t)),
+    let now = Local::now();
+    let expiry = match token.expires_at.map(local_time) {
+        Some(t) if t <= now => format!("Expired {}", t.format("%b %-d, %Y")),
+        Some(t) => format!("Expires {}", t.format("%b %-d, %Y")),
         None => "Never expires".into(),
     };
-    let last = token
-        .last_used_at
-        .map(timestamp)
-        .unwrap_or_else(|| "Never".into());
+    let last_used = match token.last_used_at.map(local_time) {
+        Some(t) if t.year() == now.year() => t.format("%b %-d, %H:%M").to_string(),
+        Some(t) => t.format("%b %-d, %Y · %H:%M").to_string(),
+        None => "Never".into(),
+    };
+    let created = local_time(token.created_at).format("%b %-d, %Y · %H:%M");
     let suffix = &token.id[token.id.len().saturating_sub(8)..];
     TokenRow {
-        identifier: format!("Created {} · …{suffix}", timestamp(token.created_at)).into(),
+        identifier: format!("…{suffix}").into(),
         duplicate: false,
         id: token.id.into(),
         name: sanitized_label(&token.name, 320, 80).into(),
-        detail: format!("{permissions} · {expiry}\nLast used: {last}").into(),
+        permissions: permissions.into(),
+        expiry: expiry.into(),
+        created: created.to_string().into(),
+        last_used: last_used.into(),
     }
 }
 
@@ -172,7 +176,7 @@ fn apply(panel: &ApiTokens, update: Update) {
             match result {
                 Ok(tokens) => tokens.into_iter().map(row).collect(),
                 Err(_) => {
-                    panel.set_error(format!("{warning} Couldn’t load API tokens.").trim().into());
+                    panel.set_error(format!("{warning} Couldn’t load MCP tokens.").trim().into());
                     vec![]
                 }
             }
@@ -192,11 +196,16 @@ fn apply(panel: &ApiTokens, update: Update) {
 
 fn mark_duplicates(rows: &mut [TokenRow]) {
     let mut names = std::collections::HashMap::new();
+    let mut identifiers = std::collections::HashMap::new();
     for row in rows.iter() {
         *names.entry(row.name.clone()).or_insert(0) += 1;
+        *identifiers.entry(row.identifier.clone()).or_insert(0) += 1;
     }
     for row in rows {
         row.duplicate = names[&row.name] > 1;
+        if row.duplicate && identifiers[&row.identifier] > 1 {
+            row.identifier = row.id.clone();
+        }
     }
 }
 
@@ -265,6 +274,15 @@ pub(crate) fn install(ui: &AppWindow, access: AccessRx, epoch: Arc<AtomicU64>) -
     let (tx, rx) = watch::channel(None::<Arc<Job>>);
     let scope = Scope { access, epoch };
     let panel = ui.global::<ApiTokens>();
+    panel.on_account_initial(|name| {
+        name.trim()
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_uppercase()
+            .to_string()
+            .into()
+    });
     let (weak, jobs) = (ui.as_weak(), tx.clone());
     panel.on_close(move || {
         jobs.send_replace(None);
@@ -291,7 +309,7 @@ pub(crate) fn install(ui: &AppWindow, access: AccessRx, epoch: Arc<AtomicU64>) -
                 request: Request::List,
             })));
         } else {
-            panel.set_error("API tokens are unavailable offline.".into());
+            panel.set_error("Unavailable offline.".into());
         }
     });
     let (weak, login) = (ui.as_weak(), scope.clone());

@@ -130,6 +130,12 @@ class Window:
                          and (e.get("accessibleDescription") or "").split(",")[0] == "Current section"), None)
         return wait(f"current section {label}", current)
 
+    def reveal_connection(self):
+        # Connection follows the seekbar gallery, which wraps on narrow displays.
+        self.section("Settings")
+        viewport = wait("Settings viewport", lambda: element_id(self.elements(), "catalog-scroll"))
+        self.scroll_catalog(-1600, within=viewport)
+
     def dimensions(self):
         props = self.window_properties()
         return tuple(props["size"][key] / props["scaleFactor"] for key in ("width", "height"))
@@ -767,8 +773,8 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
             window.find(f"Open {PLAYLIST}", roles=("Button",))
             typed_catalog(window, COMPACT[0], capture=True, check_compact_targets=True)
             window.click("Settings")
-            window.find("Work offline", roles=("Button",))
-            window.find("Crossfade", roles=("Button",))
+            window.find("Player & device", roles=("Button",))
+            window.find("Capsule bars", roles=("Button",))
             window.pixels("06-settings-compact", COMPACT[0])
             # Give the duplicate-row gestures room to use the actual hit targets,
             # independent of how the direct actions wrap in the compact checks.
@@ -894,7 +900,7 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
 
         save_fixture_track(window)
         window.click("Settings")
-        window.section("Settings")
+        window.reveal_connection()
         window.click("Work offline")
         window.find("Go online", roles=("Button",))
         window.section("Settings")
@@ -923,6 +929,7 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
         window.section(SAVED)
         check(dock_identity(window) == before_saved_play, "Back to Saved offline moved or replaced the dock")
         window.click("Settings")
+        window.reveal_connection()
         window.click("Go online")
         window.find("Work offline", roles=("Button",))
         window.section("Settings")

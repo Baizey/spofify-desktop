@@ -33,13 +33,13 @@ fn synthetic_token_settings_ui() {
         personal: Default::default(),
     }));
     let ui = crate::build_version::new_window().unwrap();
-    ui.set_inspection_width(1280.);
-    ui.set_inspection_height(685.);
+    ui.set_inspection_width(1440.);
+    ui.set_inspection_height(900.);
     ui.set_rest_available(true);
     ui.set_signed_in(true);
     ui.set_page_kind("settings".into());
     ui.set_account_label("SyntheticSettingsUserWithLongUnbrokenName".into());
-    ui.set_music_storage("12 downloads · 164.7 MB on this device".into());
+    ui.set_music_storage("12 downloads · 164.7 MiB".into());
     let _worker = crate::tokens::install(&ui, rx, Arc::new(AtomicU64::new(5)));
     let weak = ui.as_weak();
     let timer = Timer::default();
@@ -82,63 +82,60 @@ fn synthetic_token_settings_ui() {
             }
             match step.get() {
                 0 => {
-                    ui.window().dispatch_event(WindowEvent::PointerScrolled {
-                        position: LogicalPosition::new(500.0, 290.0),
-                        delta_x: 0.0,
-                        delta_y: -1600.0,
-                    });
+                    assert!(!ui.get_tokens_allowed());
+                    assert_eq!(panel.get_page(), TokenPage::Closed);
+                    capture("player");
+                    click(435., 172.); // Account
                 }
                 1 => {
-                    capture("account");
-                    click(770., 480.);
-                }
-                2 => {
                     assert_eq!(panel.get_page(), TokenPage::List);
                     capture("empty");
-                    click(880., 240.);
+                    click(1020., 370.); // New token
                 }
-                3 => {
+                2 => {
                     assert_eq!(panel.get_page(), TokenPage::Create);
                     capture("create");
                     key("Synthetic 🧪".into());
                 }
-                4 => {
+                3 => {
                     capture("typed");
-                    click(560., 413.);
+                    click(565., 480.); // Custom date
                 }
+                4 => key("2029-01-02".into()),
                 5 => {
-                    key("2029-01-02".into());
+                    capture("custom");
+                    click(665., 480.); // Never
                 }
                 6 => {
-                    capture("custom");
-                    click(660., 413.);
+                    click(365., 408.); // Write
+                    click(260., 408.); // Clear Read
                 }
                 7 => {
-                    click(360., 340.);
-                    click(255., 340.);
-                }
-                8 => {
                     capture("write");
-                    click(865., 473.);
+                    click(990., 542.); // Create
                     access.send_modify(|a| a.as_mut().unwrap().offline = true);
                     ui.set_reconnecting(true);
                 }
+                8 => {
+                    assert_eq!(panel.get_page(), TokenPage::Issued);
+                    key(Key::Return.into()); // Copy is initially focused.
+                }
                 9 => {
                     assert_eq!(panel.get_page(), TokenPage::Issued);
-                    capture("copy");
-                    click(280., 326.);
+                    assert!(panel.get_copied() || !panel.get_error().is_empty());
+                    key(Key::Escape.into());
                 }
                 10 => {
-                    assert_eq!(panel.get_page(), TokenPage::Issued);
-                    assert!(panel.get_copied() || !panel.get_error().is_empty());
-                    capture("copied");
-                    panel.invoke_back();
-                }
-                11 => {
                     assert!(panel.get_secret().is_empty());
                     assert_eq!(panel.get_rows().row_count(), 1);
+                    assert!(panel.get_expanded_id().is_empty());
                     capture("list");
-                    click(888., 315.);
+                    click(345., 445.); // Expand the new row.
+                }
+                11 => {
+                    assert_eq!(panel.get_expanded_id(), "t_A-a.1~");
+                    capture("expanded");
+                    click(1030., 522.);
                 }
                 12 => {
                     assert_eq!(panel.get_page(), TokenPage::Confirm);
@@ -147,20 +144,26 @@ fn synthetic_token_settings_ui() {
                 }
                 13 => {
                     assert_eq!(panel.get_page(), TokenPage::List);
-                    click(888., 315.);
+                    assert_eq!(panel.get_expanded_id(), "t_A-a.1~");
+                    click(1030., 522.);
                 }
                 14 => {
-                    click(857., 360.);
+                    assert_eq!(panel.get_page(), TokenPage::Confirm);
+                    click(990., 458.);
                 }
                 15 => {
                     assert_eq!(panel.get_rows().row_count(), 0);
-                    panel.invoke_close();
+                    assert!(panel.get_expanded_id().is_empty());
+                    click(310., 172.); // Player & device
                 }
                 16 => {
+                    assert_eq!(panel.get_page(), TokenPage::Closed);
+                    assert!(!ui.get_tokens_allowed());
                     capture("return");
-                    panel.invoke_open();
+                    click(435., 172.);
                 }
                 17 => {
+                    assert_eq!(panel.get_rows().row_count(), 1);
                     session.set_offline(true);
                 }
                 _ => {

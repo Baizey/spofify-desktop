@@ -1,12 +1,14 @@
 import { Action, CheckChoice, Divider, Field, Theme } from "theme.slint";
-import { SettingsChoice, SettingsLabel, SettingsNotice, SettingsPanel, SettingsRow, SettingsValue } from "settings.slint";
+import { SettingsAction, SettingsChoice, SettingsHeading, SettingsLabel, SettingsNotice, SettingsPanel, SettingsValue } from "settings.slint";
+import { TokenEntry, TokenRow } from "token-row.slint";
+export { TokenRow }
 
 export enum TokenPage { closed, list, create, confirm, issued }
 export enum TokenLifetime { month, quarter, year, custom, never }
-export struct TokenRow { id: string, name: string, detail: string, identifier: string, duplicate: bool }
 export struct TokenForm { name: string, read: bool, write: bool, lifetime: TokenLifetime, date: string }
 
 export global ApiTokens {
+    pure callback account-initial(string) -> string;
     callback open();
     callback close();
     callback create(TokenForm);
@@ -15,6 +17,8 @@ export global ApiTokens {
     in-out property <TokenPage> page;
     out property <bool> active: self.page != TokenPage.closed;
     in-out property <[TokenRow]> rows;
+    in-out property <string> expanded-id;
+    out property <bool> returning;
     in-out property <TokenRow> target;
     in-out property <bool> busy;
     in-out property <bool> loaded;
@@ -23,6 +27,10 @@ export global ApiTokens {
     in-out property <string> secret;
     in-out property <bool> copied;
     public function show(page: TokenPage) {
+        self.returning = page == TokenPage.list && self.active && self.page != TokenPage.list;
+        if page == TokenPage.closed || page == TokenPage.create || (self.returning && self.busy) {
+            self.expanded-id = "";
+        }
         self.secret = "";
         self.copied = false;
         self.error = "";
@@ -109,55 +117,19 @@ component CreateToken inherits VerticalLayout {
     }
 }
 
-export component TokenSettings inherits SettingsPanel {
-    callback focused(length, length);
-    callback top();
+component TokenSubpage inherits SettingsPanel {
     property <TokenPage> page: ApiTokens.page;
-    property <int> focus-serial: ApiTokens.focus-serial;
-    changed focus-serial => { root.focused(ApiTokens.focus-y - self.absolute-position.y - 5px, 50px); }
-    init => { root.top(); }
-    changed page => { root.top(); }
     inset: root.width < 400px ? 12px : 18px;
-    title: root.page == TokenPage.create ? "New API token" : root.page == TokenPage.confirm ? "Revoke API token?"
-        : root.page == TokenPage.issued ? "API token created" : "API tokens";
+    title: root.page == TokenPage.create ? "New MCP token" : root.page == TokenPage.confirm ? "Revoke MCP token?"
+        : "MCP token created";
 
-    if root.page == TokenPage.list: VerticalLayout {
-        spacing: 12px;
-        HorizontalLayout {
-            spacing: 8px;
-            TokenAction { text: "Done"; enabled: true; init => { self.take-focus(); } clicked => { ApiTokens.close(); } }
-            Rectangle { horizontal-stretch: 1; }
-            TokenAction {
-                text: "New token"; primary: true; enabled: ApiTokens.loaded && !ApiTokens.busy;
-                clicked => { ApiTokens.show(TokenPage.create); }
-            }
-        }
-        if ApiTokens.error != "": SettingsNotice { text: ApiTokens.error; error: true; }
-        if ApiTokens.busy || (ApiTokens.rows.length == 0 && ApiTokens.error == ""): SettingsValue {
-            text: ApiTokens.busy ? "Loading…" : "No API tokens";
-            accessible-live-region: polite;
-        }
-        for token in ApiTokens.rows: VerticalLayout {
-            spacing: 12px;
-            Divider { }
-            SettingsRow {
-                title: token.name;
-                detail: token.detail + (token.duplicate ? "\n" + token.identifier : "");
-                TokenAction {
-                    text: "Revoke"; secondary-ink: Theme.error;
-                    accessible-label: "Revoke “" + token.name + "”" + (token.duplicate ? " · " + token.identifier : "");
-                    click-scope: token.id;
-                    clicked => { ApiTokens.target = token; ApiTokens.show(TokenPage.confirm); }
-                }
-            }
-        }
-    }
     if root.page == TokenPage.create: CreateToken { }
     if root.page == TokenPage.confirm: VerticalLayout {
         spacing: 12px;
         SettingsLabel { text: ApiTokens.target.name; wrap: char-wrap; }
-        SettingsValue { text: ApiTokens.target.detail; }
-        if ApiTokens.target.duplicate: SettingsValue { text: ApiTokens.target.identifier; }
+        if ApiTokens.target.duplicate: SettingsValue { text: ApiTokens.target.identifier; wrap: char-wrap; }
+        SettingsValue { text: ApiTokens.target.permissions + " · " + ApiTokens.target.expiry; }
+        SettingsValue { text: "Created: " + ApiTokens.target.created + "\nLast used: " + ApiTokens.target.last-used; }
         SettingsValue { text: "Apps using this token will lose access immediately."; }
         Divider { }
         HorizontalLayout {
@@ -196,4 +168,88 @@ export component TokenSettings inherits SettingsPanel {
             TokenAction { text: "Done"; clicked => { ApiTokens.back(); } }
         }
     }
+}
+
+export component TokenSettings inherits VerticalLayout {
+    in property <string> account;
+    callback sign-out();
+    callback focused(length, length);
+    callback top();
+    property <TokenPage> page: ApiTokens.page;
+    property <bool> overview: root.page == TokenPage.list || root.page == TokenPage.closed;
+    property <length> origin: root.absolute-position.y;
+    property <int> focus-serial: ApiTokens.focus-serial;
+    changed focus-serial => { root.focused(ApiTokens.focus-y - root.origin - 5px, 50px); }
+    init => { root.top(); }
+    changed page => { root.top(); }
+    vertical-stretch: 0;
+    alignment: start;
+
+    if root.overview: VerticalLayout {
+        alignment: start;
+        profile := Rectangle {
+            property <bool> stacked: self.width < 340px;
+            property <length> line-height: max(52px, username.preferred-height);
+            min-height: self.line-height + (self.stacked ? signout.height + 12px : 0px);
+            vertical-stretch: 0;
+            Rectangle {
+                x: 0px; y: (profile.line-height - self.height) / 2;
+                width: 46px; height: self.width; border-radius: self.width / 2;
+                background: Theme.primary.with-alpha(0.18);
+                Text {
+                    text: ApiTokens.account-initial(root.account);
+                    color: Theme.primary; font-size: 20px; font-weight: 600;
+                    horizontal-alignment: center; vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+            username := SettingsHeading {
+                x: 65px; y: 0px; height: profile.line-height;
+                width: parent.width - self.x - (profile.stacked ? 0px : signout.width + 16px);
+                text: root.account; wrap: char-wrap;
+                accessible-role: text; accessible-label: self.text;
+            }
+            signout := SettingsAction {
+                x: profile.stacked ? 0px : parent.width - self.width;
+                y: profile.stacked ? profile.line-height + 12px : (profile.line-height - self.height) / 2;
+                text: "Sign out"; height: 36px; width: self.min-width; label-min-inset: 30px;
+                focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
+                clicked => { root.sign-out(); }
+            }
+        }
+        VerticalLayout {
+            padding-top: root.width < 400px ? 22px : 34px;
+            padding-bottom: root.width < 400px ? 22px : 33px;
+            Divider { }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            SettingsHeading { text: "MCP tokens"; min-width: 0px; horizontal-stretch: 1; }
+            SettingsAction {
+                text: "New token"; height: 36px; label-min-inset: 30px; primary: true;
+                enabled: ApiTokens.active && ApiTokens.loaded && !ApiTokens.busy;
+                focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
+                init => { if ApiTokens.returning && ApiTokens.expanded-id == "" && self.enabled { self.take-focus(); } }
+                clicked => { ApiTokens.show(TokenPage.create); }
+            }
+        }
+        VerticalLayout {
+            padding-top: root.width < 400px ? 14px : 23px;
+            spacing: 2px;
+            if ApiTokens.error != "": SettingsNotice { text: ApiTokens.error; error: true; }
+            if ApiTokens.busy || (ApiTokens.rows.length == 0 && ApiTokens.error == ""): SettingsValue {
+                text: !ApiTokens.active ? "Unavailable offline." : ApiTokens.busy ? "Loading…" : "No MCP tokens";
+                accessible-live-region: polite;
+            }
+            for item in ApiTokens.rows: TokenEntry {
+                token: item; enabled: !ApiTokens.busy;
+                expanded: ApiTokens.expanded-id == item.id;
+                restore-focus: ApiTokens.returning && self.expanded;
+                focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
+                toggle => { ApiTokens.expanded-id = self.expanded ? "" : item.id; }
+                revoke => { ApiTokens.target = item; ApiTokens.show(TokenPage.confirm); }
+            }
+        }
+    }
+    if !root.overview: TokenSubpage { }
 }
