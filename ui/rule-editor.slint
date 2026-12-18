@@ -53,7 +53,7 @@ export global Filters {
 }
 
 component Heading inherits Text {
-    font-weight: 700; font-size: 15px * Theme.density; color: Theme.text;
+    font-weight: 700; font-size: 15px; color: Theme.text;
     vertical-alignment: center; overflow: elide; min-width: 0px;
 }
 component Card inherits Rectangle {
@@ -128,7 +128,7 @@ component Chip inherits Tag {
         spacing: 7px; padding-left: 11px; padding-right: 11px;
         label := Caption { text: root.chip.label; horizontal-stretch: 0; accessible-role: none; }
         value := Heading {
-            text: root.chip.value; font-size: 14px * Theme.density; font-weight: 550;
+            text: root.chip.value; font-size: 14px; font-weight: 550;
             horizontal-stretch: 1; accessible-role: none;
         }
     }
@@ -307,7 +307,7 @@ component OptionList inherits Rectangle {
             clicked => { Filters.command("pick", i, ""); }
             VerticalLayout {
                 padding-left: 10px; padding-right: 17px; padding-top: 6px; padding-bottom: 6px;
-                Heading { text: choice.title; font-size: 14px * Theme.density; accessible-role: none; }
+                Heading { text: choice.title; font-size: 14px; accessible-role: none; }
                 if choice.detail != "": Caption { text: choice.detail; accessible-role: none; }
             }
         }
@@ -344,13 +344,13 @@ component Picker inherits Rectangle {
         panel := Card {
             x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
             width: min(568px, parent.width - 22px);
-            height: min(parent.height - 16px, root.order ? 124px + Filters.order.length * 52px * Theme.density : root.limit ? (Filters.side == "all" ? 198px : 260px) : root.filter ? 470px : 461px);
+            height: min(parent.height - 16px, root.order ? 124px + Filters.order.length * 52px : root.limit ? (Filters.side == "all" ? 198px : 260px) : root.filter ? 470px : 461px);
             TouchArea {}
             VerticalLayout {
                 padding: root.compact ? 9px : 17px; spacing: root.compact ? 4px : 10px;
                 HorizontalLayout {
                     height: 36px; spacing: 6px;
-                    Heading { text: Filters.heading; font-size: 18px * Theme.density; horizontal-stretch: 1; }
+                    Heading { text: Filters.heading; font-size: 18px; horizontal-stretch: 1; }
                     if root.filter: Tag {
                         text: "Not"; height: 36px; selected: Filters.negative; accessible-checkable: true;
                         accessible-label: "Invert filter"; clicked => { Filters.negative = !Filters.negative; }
@@ -482,11 +482,11 @@ export component RuleEditor inherits Rectangle {
                         if !root.creating: Caption { text: root.heading; }
                         Heading {
                             text: root.creating ? root.heading : root.name;
-                            font-size: 21px * Theme.density;
+                            font-size: 21px;
                         }
                     }
                     if root.width < 670px: Heading {
-                        text: root.heading; font-size: 13px * Theme.density; horizontal-stretch: 1;
+                        text: root.heading; font-size: 13px; horizontal-stretch: 1;
                     }
                     HorizontalLayout {
                         spacing: 7px; padding-top: root.width < 670px ? 8px : 18px; horizontal-stretch: 0;

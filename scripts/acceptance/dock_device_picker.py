@@ -47,7 +47,7 @@ def resize(window, size):
     check(window.dimensions() == size, f"expected exact picker client {size}, got {window.dimensions()}")
 
 
-def minimum_rail_settings(window, update, expect, density):
+def minimum_rail_settings(window, update, expect):
     check(window.dimensions() == MINIMUM, "rail Settings check requires the minimum client size")
     elements = window.elements()
     dock = dock_identity(window, elements)
@@ -55,13 +55,13 @@ def minimum_rail_settings(window, update, expect, density):
     check(rail, "missing the navigation rail")
     settings = window.find("Settings", roles=BUTTON, within=rail, timeout=3)
     check(contains(rail, settings, slack=0) and bounds(settings)[3] <= dock[1][1],
-          f"{density}%: Settings {bounds(settings)} is clipped by rail {bounds(rail)} or dock {dock[1]}")
+          f"Settings {bounds(settings)} is clipped by rail {bounds(rail)} or dock {dock[1]}")
     window.click_element(settings)
     window.section("Settings")
     expect(("navigate", "settings"))
     check(dock_identity(window) == dock, "opening Settings at minimum size moved or replaced the dock")
     update("history")
-    print(f"PASS 480×440 at {density}%: Settings fits above the dock and opens by pointer", flush=True)
+    print("PASS 480×440: Settings fits above the dock and opens by pointer", flush=True)
 
 
 def open_panel(window):
@@ -103,7 +103,7 @@ def center_y(element):
     return (top + bottom) / 2
 
 
-def assert_popup_guides(window, panel, *, stacked_editor=False):
+def assert_popup_guides(window, panel):
     elements = window.subtree(panel)
     title = named(window, elements, TRIGGER, "Text")
     close = named(window, elements, CLOSE)
@@ -149,12 +149,8 @@ def assert_popup_guides(window, panel, *, stacked_editor=False):
             check(control and contains(lane, control), f"{label} does not fit the pinned rename editor")
         check(abs(center_y(save) - center_y(cancel)) <= 1, "rename actions do not share a centerline")
         check(abs(bounds(cancel)[2] - bounds(close)[2]) <= 1, "rename editor misses the right action guide")
-        if stacked_editor:
-            check(bounds(field_box)[3] < bounds(save)[1], "enlarged rename controls are not below the field")
-            check(abs(bounds(field_box)[2] - bounds(cancel)[2]) <= 1, "enlarged rename field is not full width")
-        else:
-            check(all(abs(center_y(control) - center_y(lane)) <= 1 for _, control in controls),
-                  "rename editor controls are not on the selected row centerline")
+        check(all(abs(center_y(control) - center_y(lane)) <= 1 for _, control in controls),
+              "rename editor controls are not on the selected row centerline")
         assert_disjoint(controls)
 
 
@@ -542,12 +538,9 @@ def roster_states(window, update, expect):
     print("PASS empty/one stay small; offline, reconnect and disconnect never show a false selection or write action", flush=True)
 
 
-def dense_guides(window, update, expect):
-    update("density-max")
+def long_name_guides(window, update, expect):
     for width, height in (MINIMUM, WIDE):
         resize(window, (width, height))
-        if (width, height) == MINIMUM:
-            minimum_rail_settings(window, update, expect, 125)
         update("long-names")
         long_current = DESKTOP_OUTPUT[1] + " — " + "extended label " * 12
         long_alternative = STUDIO_OUTPUT[1] + " — " + "extended label " * 12
@@ -555,16 +548,16 @@ def dense_guides(window, update, expect):
         assert_popup_guides(window, open_panel(window))
         selected_row(window, long_current)
         window.find(option(long_alternative), roles=BUTTON)
-        window.pixels(f"devices-long-names-density-125-{width}", width)
+        window.pixels(f"devices-long-names-{width}", width)
         window.click(rename(long_current))
         field = window.find("Device name", roles=("TextInput",))
         check(field.get("accessibleValue") == long_current, "rename did not preserve the full long name")
-        assert_popup_guides(window, open_panel(window), stacked_editor=True)
+        assert_popup_guides(window, open_panel(window))
         window.shortcut(CONTROL, "a")
         window.key(DESKTOP_OUTPUT[1])
-        window.pixels(f"devices-edit-density-125-{width}", width)
+        window.pixels(f"devices-edit-long-name-{width}", width)
         if width == MINIMUM[0]:
-            # The visual rows must not change keyboard order, or activate a write on Cancel.
+            # Cancel by keyboard without activating a write.
             window.key(TAB)
             window.key(TAB)
             window.key(RETURN)
@@ -584,7 +577,7 @@ def dense_guides(window, update, expect):
         check(reason and reason.get("accessibleLabel") == "Not available", "missing selected-row reason")
         window.key(ESCAPE)
     expect()
-    print("PASS popup guides at 125% text density: long names, editor and unavailable selected row", flush=True)
+    print("PASS popup guides: long names, editor and unavailable selected row", flush=True)
 
 
 def main():
@@ -620,7 +613,7 @@ def main():
                 update("history")
                 update("clear-track" if entry == "empty" else "play-track")
                 if entry == "empty":
-                    minimum_rail_settings(window, update, expect, 100)
+                    minimum_rail_settings(window, update, expect)
                 if entry == "now":
                     update("now")
                 update("mixed")
@@ -635,7 +628,7 @@ def main():
             lifecycle(window, update, expect)
             resize(window, MINIMUM)
             roster_states(window, update, expect)
-            dense_guides(window, update, expect)
+            long_name_guides(window, update, expect)
 
 
 if __name__ == "__main__":

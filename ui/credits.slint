@@ -103,7 +103,7 @@ export component CreditLine inherits Rectangle {
     in property <bool> centered;
     in property <bool> interactive: true;
     in property <string> restore-control;
-    in property <length> font-size: 13px * Theme.density;
+    in property <length> font-size: 13px;
     in property <string> focus-credit;
     in property <int> focus-serial;
     in property <bool> background-clickable;
@@ -271,7 +271,7 @@ export component WrappingCredits inherits FlexboxLayout {
     in property <string> fallback;
     in property <bool> centered;
     in property <bool> interactive: true;
-    in property <length> font-size: 13px * Theme.density;
+    in property <length> font-size: 13px;
     in property <string> click-scope;
     callback activated(string /* action */, string /* value */);
     callback focused(length, length);

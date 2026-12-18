@@ -7,12 +7,10 @@ use serde::{
 };
 use slint::ComponentHandle;
 use std::{
-    cell::Cell,
     env,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    rc::Rc,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -23,8 +21,6 @@ use std::{
 
 const VERSION: u8 = 1;
 const MAX_BYTES: usize = 4096;
-const MIN_SCALE: u8 = 85;
-const MAX_SCALE: u8 = 125;
 
 #[derive(Deserialize, Serialize)]
 #[serde(remote = "PlaybackSeekStyle", rename_all = "kebab-case")]
@@ -48,7 +44,6 @@ fn is_default_seekbar_style(style: &PlaybackSeekStyle) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 struct Appearance {
     version: u8,
-    scale_percent: u8,
     #[serde(
         with = "StoredSeekbarStyle",
         skip_serializing_if = "is_default_seekbar_style"
@@ -60,23 +55,8 @@ impl Default for Appearance {
     fn default() -> Self {
         Self {
             version: VERSION,
-            scale_percent: 100,
             seekbar_style: default_seekbar_style(),
         }
-    }
-}
-
-impl Appearance {
-    fn with_scale(mut self, scale: f32) -> Self {
-        if (f32::from(MIN_SCALE) / 100.0..=f32::from(MAX_SCALE) / 100.0).contains(&scale) {
-            self.scale_percent = (scale * 100.0).round() as u8;
-        }
-        self
-    }
-
-    fn apply(self, ui: &AppWindow) {
-        ui.set_density_scale(f32::from(self.scale_percent) / 100.0);
-        ui.set_seekbar_style(self.seekbar_style);
     }
 }
 
@@ -164,22 +144,21 @@ fn parse_appearance(bytes: &[u8]) -> Option<Appearance> {
     #[serde(deny_unknown_fields)]
     struct StoredAppearance {
         version: u8,
-        scale_percent: u8,
         #[serde(default = "default_seekbar_style", with = "StoredSeekbarStyle")]
         seekbar_style: PlaybackSeekStyle,
-        // Read v1 appearance files without applying or writing their obsolete theme.
+        // Keep the seekbar style from older v1 files without restoring obsolete settings.
         #[serde(default, rename = "theme")]
         _legacy_theme: Option<IgnoredAny>,
+        #[serde(default, rename = "scale_percent")]
+        _legacy_scale: Option<IgnoredAny>,
     }
     let StoredAppearance {
         version,
-        scale_percent,
         seekbar_style,
         ..
     } = parse_config(bytes)?;
-    (version == VERSION && (MIN_SCALE..=MAX_SCALE).contains(&scale_percent)).then_some(Appearance {
+    (version == VERSION).then_some(Appearance {
         version,
-        scale_percent,
         seekbar_style,
     })
 }
@@ -433,29 +412,21 @@ pub(crate) fn install_appearance(ui: &AppWindow) {
         .as_deref()
         .and_then(|p| load(p, parse_appearance))
         .unwrap_or_default();
-    initial.apply(ui);
-    let current = Rc::new(Cell::new(initial));
+    ui.set_seekbar_style(initial.seekbar_style);
     let weak = ui.as_weak();
-    let apply = move |change: &dyn Fn(Appearance) -> Appearance| {
-        if let Some(ui) = weak.upgrade() {
-            let previous = current.get();
-            let next = change(previous);
-            if next != previous {
-                current.set(next);
-                next.apply(&ui);
-                if let Some(path) = path.as_deref() {
-                    let _ = save(path, &next);
-                }
-            }
-        }
-    };
-    let set_density = apply.clone();
-    ui.on_density_changed(move |scale| set_density(&|appearance| appearance.with_scale(scale)));
     ui.on_seekbar_style_changed(move |seekbar_style| {
-        apply(&|appearance| Appearance {
-            seekbar_style,
-            ..appearance
-        })
+        let Some(ui) = weak.upgrade() else { return };
+        if ui.get_seekbar_style() == seekbar_style {
+            return;
+        }
+        ui.set_seekbar_style(seekbar_style);
+        if let Some(path) = path.as_deref() {
+            let next = Appearance {
+                version: VERSION,
+                seekbar_style,
+            };
+            let _ = save(path, &next);
+        }
     });
 }
 
@@ -464,20 +435,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn density_is_bounded_and_versioned() {
-        for pct in [85, 100, 125] {
-            let appearance = Appearance {
-                scale_percent: pct,
-                ..Appearance::default()
-            };
-            let json = serde_json::to_vec(&appearance).unwrap();
-            assert_eq!(parse_appearance(&json), Some(appearance));
-        }
+    fn appearance_is_bounded_and_versioned() {
         for invalid in [
-            br#"{"version":2,"theme":"dark","scale_percent":100}"#.as_slice(),
-            br#"{"version":1,"scale_percent":84}"#,
-            br#"{"version":1,"scale_percent":126}"#,
-            br#"{"version":1,"scale_percent":"100"}"#,
+            br#"{"version":2}"#.as_slice(),
+            br#"{"version":1,"seekbar_style":"unknown"}"#,
+            br#"{"version":1,"crossfade":true}"#,
         ] {
             assert!(parse_appearance(invalid).is_none());
         }
@@ -485,16 +447,15 @@ mod tests {
     }
 
     #[test]
-    fn legacy_theme_is_ignored_without_losing_density_or_writing_theme() {
-        for theme in ["dark", "light", "unsupported"] {
-            let bytes = format!(r#"{{"version":1,"theme":"{theme}","scale_percent":115}}"#);
-            assert_eq!(
-                parse_appearance(bytes.as_bytes()),
-                Some(Appearance::default().with_scale(1.15))
-            );
-        }
-        let stored = serde_json::to_value(Appearance::default().with_scale(1.15)).unwrap();
-        assert_eq!(stored, serde_json::json!({"version":1,"scale_percent":115}));
+    fn legacy_appearance_keeps_only_the_seekbar_style() {
+        let bytes =
+            br#"{"version":1,"theme":"light","scale_percent":120,"seekbar_style":"ribbon"}"#;
+        let loaded = parse_appearance(bytes).unwrap();
+        assert_eq!(loaded.seekbar_style, PlaybackSeekStyle::Ribbon);
+        assert_eq!(
+            serde_json::to_value(loaded).unwrap(),
+            serde_json::json!({"version":1,"seekbar_style":"ribbon"})
+        );
     }
 
     struct TestConfig(PathBuf);
@@ -515,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    fn seekbar_style_round_trips_without_changing_density() {
+    fn seekbar_styles_round_trip() {
         let config = TestConfig::new();
         let path = config.0.join("appearance.json");
         for (seekbar_style, token) in [
@@ -528,13 +489,12 @@ mod tests {
         ] {
             let appearance = Appearance {
                 seekbar_style,
-                ..Appearance::default().with_scale(0.85)
+                version: VERSION,
             };
             save(&path, &appearance).unwrap();
             let loaded = load(&path, parse_appearance).unwrap();
             assert_eq!(loaded, appearance);
-            let stored = serde_json::to_value(loaded.with_scale(1.2)).unwrap();
-            assert_eq!(stored["scale_percent"], 120);
+            let stored = serde_json::to_value(loaded).unwrap();
             assert_eq!(stored["seekbar_style"].as_str(), token);
         }
     }
@@ -548,7 +508,7 @@ mod tests {
         fs::write(&appearance, old_json).unwrap();
         assert_eq!(
             load(&appearance, parse_appearance),
-            Some(Appearance::default().with_scale(1.15))
+            Some(Appearance::default())
         );
         assert!(!load_crossfade(Some(&playback)));
         assert!(!load_crossfade(None));
@@ -565,11 +525,14 @@ mod tests {
     }
 
     #[test]
-    fn crossfade_persists_independently_of_density() {
+    fn crossfade_persists_independently_of_seekbar_style() {
         let config = TestConfig::new();
         let appearance = config.0.join("appearance.json");
         let playback = config.0.join("playback.json");
-        let custom = Appearance::default().with_scale(1.15);
+        let custom = Appearance {
+            version: VERSION,
+            seekbar_style: PlaybackSeekStyle::Plain,
+        };
         save(&appearance, &custom).unwrap();
         let live = AtomicBool::new(load_crossfade(Some(&playback)));
         save_crossfade(Some(&playback), &live, true).unwrap();

@@ -44,18 +44,18 @@ component ReorderCard inherits Rectangle {
     Text {
         x: root.queue-style ? 4px : 11px; y: root.entry.subtitle == "" ? 0px : parent.height / 2 - self.height;
         width: max(0px, parent.width - self.x - (root.entry.reorderable && (!root.lifted || root.queue-style) ? 31px : 9px));
-        height: root.entry.subtitle == "" ? parent.height : 20px * Theme.density;
+        height: root.entry.subtitle == "" ? parent.height : 20px;
         text: root.entry.title; color: TrackPlayback.matches(root.entry.track-id) ? Theme.primary : Theme.text;
-        font-size: 14px * Theme.density; font-weight: 650;
+        font-size: 14px; font-weight: 650;
         vertical-alignment: center; overflow: elide;
         accessible-role: none;
     }
     if root.entry.subtitle != "": Text {
         x: root.queue-style ? 4px : 11px; y: parent.height / 2 + 1px;
         width: max(0px, parent.width - self.x - (root.entry.reorderable && (!root.lifted || root.queue-style) ? 31px : 9px));
-        height: 18px * Theme.density;
+        height: 18px;
         text: root.entry.subtitle; color: Theme.muted;
-        font-size: 12px * Theme.density;
+        font-size: 12px;
         vertical-alignment: center; overflow: elide;
         accessible-role: none;
     }
@@ -133,7 +133,7 @@ export component ReorderList inherits Rectangle {
     private property <bool> can-write: root.writable && root.scope-key != "";
     private property <bool> lifted: root.grab == Grab.pointer || root.grab == Grab.keyboard;
     private property <bool> preview: (root.lifted || root.grab == Grab.settling) && root.source-is-current();
-    private property <length> pitch: round(52px * Theme.density / 1px) * 1px;
+    private property <length> pitch: 52px;
     private property <length> heading-height: 27px;
     // Queue rows arrive grouped: at most one current row, one contiguous movable
     // block, then played rows. Derive the bands without scanning a deep queue.

@@ -40,9 +40,7 @@ export global Copy {
     // Shared by the live row and its virtual layout slot. Fixed-pitch
     // playlists reserve room for credits even when one song has none.
     public pure function row-height(credits: bool, album: bool) -> length {
-        return max(max(48px, 56px * Theme.density), 12px + max(20px, 15px * Theme.density + 7px)
-            + (credits ? max(20px, 13px * Theme.density + 6px) : 0px)
-            + (album ? max(20px, 12px * Theme.density + 7px) : 0px));
+        return credits && album ? 74px : 56px;
     }
     public pure function show-browse-album(page: string, kind: string, album: string) -> bool {
         return kind == "track" && page != "album" && page != "picker" && page != "search" && album != "";
@@ -89,7 +87,7 @@ export component Hero inherits Rectangle {
             spacing: 4px;
             if root.section != "": Eyebrow { text: root.section; }
             Text {
-                text: root.title; color: Theme.text; font-size: (root.compact ? 28px : 37px) * Theme.density;
+                text: root.title; color: Theme.text; font-size: root.compact ? 28px : 37px;
                 font-weight: 700; letter-spacing: -1px; overflow: elide; wrap: word-wrap; max-height: root.compact ? 61px : 86px;
             }
             if root.subtitle != "": Caption { text: root.subtitle; wrap: word-wrap; max-height: 40px; }

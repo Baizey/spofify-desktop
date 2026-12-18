@@ -14,7 +14,7 @@ def check_frame(path, playing, dock, *, if_clipped=None):
         im = img.convert('RGB')
     w, h = im.size
     # Find the round 42px control from its *painted fill*, not widget coordinates.
-    # The default-density captures include the dock even in Now Playing.
+    # The captures include the dock even in Now Playing.
     # Split the two surfaces at the dock edge, not at a transport x coordinate.
     dock_top = h - (149 if w < 820 else 100)
     top, bottom = (dock_top, h) if dock else (0, dock_top)

@@ -1,6 +1,5 @@
 import { Glyph } from "icon.slint";
 export global Theme {
-    in-out property <float> density: 1.0;
     in-out property <bool> reduce-motion;
     out property <length> control-radius: 8px;
     out property <length> container-radius: 12px;
@@ -24,14 +23,14 @@ export global Theme {
 
 export component Caption inherits Text {
     color: Theme.muted;
-    font-size: 12px * Theme.density;
+    font-size: 12px;
     vertical-alignment: center;
     overflow: elide;
 }
 
 export component Eyebrow inherits Caption {
     color: Theme.subtle;
-    font-size: 11px * Theme.density;
+    font-size: 11px;
     font-weight: 700;
     letter-spacing: 1.2px;
 }
@@ -117,7 +116,7 @@ export component Action inherits Rectangle {
         x: root.inset + root.glyph-size + root.gap; y: 0px; height: root.height - root.label-bottom-inset;
         width: min(self.preferred-width, max(0px, root.width - self.x - 4px)); text: root.text;
         color: root.selected-icon-only ? root.secondary-ink : root.ink;
-        font-size: 14px * Theme.density; font-weight: 600; overflow: elide; vertical-alignment: center; accessible-role: none;
+        font-size: 14px; font-weight: 600; overflow: elide; vertical-alignment: center; accessible-role: none;
     }
     pointer := TouchArea {
         x: -root.pointer-left-extension; y: -root.pointer-vertical-extension;
@@ -253,7 +252,7 @@ export component TextTarget inherits Rectangle {
     in property <string> click-scope;
     in property <bool> restore-focus;
     in property <color> ink: Theme.text;
-    in property <length> font-size: 15px * Theme.density;
+    in property <length> font-size: 15px;
     in property <int> font-weight: 600;
     in property <int> focus-serial;
     callback activated();
@@ -360,7 +359,7 @@ export component AlbumLink inherits TextTarget {
     link: true;
     fit-link: true;
     ink: Theme.muted;
-    font-size: 12px * Theme.density;
+    font-size: 12px;
     font-weight: 500;
     measure := Text {
         visible: false;
@@ -414,7 +413,7 @@ export component Field inherits Rectangle {
         input-type: root.input-type;
         single-line: !root.multiline;
         color: Theme.text;
-        font-size: 14px * Theme.density;
+        font-size: 14px;
         wrap: root.multiline ? word-wrap : no-wrap;
         vertical-alignment: root.multiline ? top : center;
         selection-background-color: Theme.primary.with-alpha(0.3);
@@ -457,7 +456,7 @@ export component Notice inherits Rectangle {
     message := Text {
         x: 12px; y: 9px; width: parent.width - 24px;
         text: root.text; color: root.error ? Theme.error : Theme.muted;
-        font-size: 12px * Theme.density; wrap: word-wrap; vertical-alignment: center;
+        font-size: 12px; wrap: word-wrap; vertical-alignment: center;
         accessible-role: AccessibleRole.text; accessible-label: self.text;
         accessible-live-region: root.error ? assertive : polite;
     }

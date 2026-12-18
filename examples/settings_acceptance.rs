@@ -14,10 +14,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_account_label("SyntheticSettingsUserWithLongUnbrokenName".into());
     ui.set_music_storage("12 downloads · 164.7 MB on this device".into());
     let errors = std::env::var_os("SETTINGS_FIXTURE_ERRORS").is_some();
-    ui.set_density_scale(if errors { 1.25 } else { 1.0 });
 
-    let weak = ui.as_weak();
-    ui.on_density_changed(move |scale| weak.unwrap().set_density_scale(scale));
     let weak = ui.as_weak();
     ui.on_seekbar_style_changed(move |style| weak.unwrap().set_seekbar_style(style));
     let weak = ui.as_weak();

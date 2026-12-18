@@ -24,13 +24,12 @@ from native import RETURN, bounds, desktop, element_id, element_type, verify, wa
 
 
 TYPICAL, WIDE, MINIMUM = (1280, 800), (1740, 920), (480, 440)
-PANELS = ("Listening", "Density", "Seekbar style", "Account")
+PANELS = ("Listening", "Seekbar style", "Account")
 LISTENING = ("Work offline", "Crossfade", "Manage downloads")
-DENSITIES = ("Compact", "Standard", "Large")
 STYLES = ("Plain", "Capsule bars", "Ribbon", "Threaded ribbon", "Intensity", "Sparse peaks")
 ACCOUNT = ("API tokens", "Sign out")
-ACTIONS = (*LISTENING, *DENSITIES, *STYLES, *ACCOUNT)
-RETIRED_COPY = (r"Appearance on this device|Theme|Dark|Light|Reset display defaults|"
+ACTIONS = (*LISTENING, *STYLES, *ACCOUNT)
+RETIRED_COPY = (r"Density|Compact|Standard|Large|Appearance on this device|Theme|Dark|Light|Reset display defaults|"
                 r".*\b(?:palette|colors)\b.*|Up to 5 seconds · This device")
 FOCUS_GOLD = bytes.fromhex("dfbd78")
 PRIMARY_MINT = bytes.fromhex("66e3b4")
@@ -134,7 +133,7 @@ class View:
         actual = tuple(bool(element.get(key)) for key in ("accessibleEnabled", "accessibleCheckable", "accessibleChecked"))
         check(actual == (True, True, checked), f"wrong enabled/checkable/checked state for {name}: {actual}")
 
-    def geometry(self, *, compact):
+    def geometry(self):
         roles = {name: "Groupbox" for name in PANELS} | {name: "Button" for name in ACTIONS}
         boxes, unexpected = {}, set()
         for elements, page_y in self.scan():
@@ -150,17 +149,11 @@ class View:
         self.scroll(1600)
         check(not unexpected, f"unexpected Settings controls or copy: {sorted(unexpected)}")
         check(len(boxes) == len(roles), f"missing Settings groups or controls: {sorted(roles.keys() - boxes.keys())}")
-        listening, density, style, account = (boxes[name] for name in PANELS)
-        if compact:
-            check(abs(listening[0] - density[0]) <= 1 and abs(listening[2] - density[2]) <= 1 and
-                  listening[3] <= density[1], "panels did not stack")
-        else:
-            check(listening[2] <= density[0] and abs(listening[1] - density[1]) <= 1, "panels did not sit side by side")
-        check(abs(listening[0] - style[0]) <= 1 and abs(density[2] - style[2]) <= 1 and
-              style[1] >= max(listening[3], density[3]), "Seekbar style must span both panels and follow them")
-        check(abs(style[0] - account[0]) <= 1 and abs(style[2] - account[2]) <= 1 and
-              account[1] >= style[3], "Account must follow Seekbar style")
-        for panel, names in zip(PANELS, (LISTENING, DENSITIES, STYLES, ACCOUNT)):
+        for above, below in zip(PANELS, PANELS[1:]):
+            a, b = boxes[above], boxes[below]
+            check(abs(a[0] - b[0]) <= 1 and abs(a[2] - b[2]) <= 1 and abs(b[1] - a[3] - 12) <= 1,
+                  f"{below} must align with and follow {above} with the shared gap")
+        for panel, names in zip(PANELS, (LISTENING, STYLES, ACCOUNT)):
             for name in names:
                 check(contained(boxes[panel], boxes[name]), f"{name} is outside the {panel} panel")
         left, _, right, _ = self.viewport()
@@ -171,7 +164,7 @@ class View:
             for other, (a, c, d, e) in previous:
                 check(r <= a + 1 or d <= x + 1 or b <= c + 1 or e <= y + 1, f"controls overlap: {other} and {name}")
             previous.append((name, boxes[name]))
-        return density[0] - listening[0]
+        return boxes["Listening"][2] - boxes["Listening"][0]
 
     def version(self):
         self.scroll(-1600)
@@ -233,10 +226,9 @@ def layouts(view):
     resize(view.window, TYPICAL)
     view.locate(r"12 downloads · 164\.7 MB on this device", "Text")
     view.locate("SyntheticSettingsUserWithLongUnbrokenName", "Text")
-    view.state("Standard", checked=True)
-    for name in ("Large", "Compact", "Crossfade"):
-        view.state(name)
-    gap = None
+    view.state("Capsule bars", checked=True)
+    view.state("Crossfade")
+    typical_width = None
     for name, size in (("01-typical", TYPICAL), ("02-wide", WIDE), ("03-minimum", MINIMUM)):
         resize(view.window, size)
         view.scroll(1600)
@@ -244,11 +236,11 @@ def layouts(view):
         if size == MINIMUM:
             check(not view.fully_visible("Sign out"), "expected Sign out below the fold")
             check(not view.fully_visible("Version", "Text"), "expected Version below the fold")
-        measured = view.geometry(compact=size == MINIMUM)
+        measured = view.geometry()
         if size == TYPICAL:
-            gap = measured
+            typical_width = measured
         elif size == WIDE:
-            check(measured > gap + 30, "wider window did not give Settings more room")
+            check(measured > typical_width + 30, "wider window did not give Settings more room")
         view.version()
         if size == MINIMUM:
             view.window.pixels("11-minimum-version", size[0])
@@ -270,37 +262,30 @@ def keyboard(view):
     view.state("Crossfade", checked=True)
     window.key(" ")
     view.state("Crossfade")
-    for name in ("Manage downloads", *DENSITIES):
-        view.tab(name)
+    view.tab("Manage downloads")
+    view.tab("Plain")
     window.key(RETURN)
-    view.state("Large", checked=True)
-    check(view.focused("Large"), "density reflow lost visible keyboard focus")
-    view.selected_mint("Large")
-    window.pixels("04-minimum-large-focus", MINIMUM[0])
+    view.state("Plain", checked=True)
+    check(view.focused("Plain"), "seekbar selection lost visible keyboard focus")
+    view.selected_mint("Plain")
+    window.pixels("04-minimum-style-focus", MINIMUM[0])
     before = bounds(view.root())[1]
     check(not view.fully_visible("Sign out"), "expected Sign out below the fold before Tab")
-    for name in (*STYLES, *ACCOUNT):
+    for name in (*STYLES[1:], *ACCOUNT):
         view.tab(name)
     check(bounds(view.root())[1] < before, "Tab to Sign out did not scroll Settings")
     window.pixels("05-minimum-sign-out-focus", MINIMUM[0])
-    for name in ("API tokens", *reversed(STYLES), "Large"):
+    for name in ("API tokens", *reversed(STYLES), "Manage downloads"):
         view.tab(name, backwards=True)
-    # Inspect every control at Large only after keyboard evidence: wheel
-    # scanning before the next Tab could scroll focus completely out of view.
-    view.geometry(compact=True)
-    view.version()
-    window.pixels("12-minimum-large-version", MINIMUM[0])
-    print("PASS forward/backward Tab, offscreen reveal, visible focus, and density reflow", flush=True)
+    print("PASS forward/backward Tab, offscreen reveal, visible focus and seekbar selection", flush=True)
 
 
 def wheel(view):
-    # Begin at the top and re-establish focus on the already-selected
-    # density before tabbing to Sign out.
     view.scroll(1600)
     top = bounds(view.root())[1]
-    view.click("Large")
-    check(view.focused("Large"), "could not establish visible Large focus before wheel test")
-    for name in (*STYLES, *ACCOUNT):
+    view.click("Plain")
+    check(view.focused("Plain"), "could not establish visible Plain focus before wheel test")
+    for name in (*STYLES[1:], *ACCOUNT):
         view.tab(name)
     before = bounds(view.root())[1]
     view.scroll(1600)
@@ -309,7 +294,7 @@ def wheel(view):
     check(before < after and abs(after - top) <= 1 and view.find("Listening", "Groupbox") and
           not view.fully_visible("Sign out"),
           f"large wheel did not reach Listening from focused Sign out (Settings y: {before:g} → {after:g}, top {top:g})")
-    print(f"PASS compact Large wheel +1600 from focused Sign out (Settings y: {before:g} → {after:g})", flush=True)
+    print(f"PASS compact wheel +1600 from focused Sign out (Settings y: {before:g} → {after:g})", flush=True)
 
 
 def controls(view):
@@ -320,14 +305,6 @@ def controls(view):
     view.scroll(1600)
     view.click("Crossfade")
     view.state("Crossfade", checked=True)
-    view.click("Compact")
-    view.state("Compact", checked=True)
-    view.state("Large")
-    view.click("Standard")
-    view.state("Standard", checked=True)
-    view.state("Compact")
-    view.state("Crossfade", checked=True)
-    view.state("Capsule bars", checked=True)
     for style in STYLES:
         view.click(style)
         for name in STYLES:
@@ -344,13 +321,12 @@ def controls(view):
     window.pixels("07-typical-offline", TYPICAL[0])
     view.click("Go online")
     view.locate("Online", "Text")
-    view.state("Standard", checked=True)
     view.state("Crossfade", checked=True)
     view.state("Sparse peaks", checked=True)
     view.click("Sign out")
     window.find("Sign in", roles=("Button",))
     check(not view.root(), "Settings remained after sign-out")
-    print("PASS synthetic Settings callbacks for density, Crossfade, downloads, offline and sign-out", flush=True)
+    print("PASS synthetic Settings callbacks for seekbar styles, Crossfade, downloads, offline and sign-out", flush=True)
 
 
 def recovery(view, *, unavailable=False):
@@ -359,7 +335,7 @@ def recovery(view, *, unavailable=False):
     view.locate(status, "Text")
     view.locate("Downloaded music only", "Text")
     check(not view.find("Go online"), "automatic offline shows a manual-only action")
-    view.geometry(compact=False)
+    view.geometry()
     name = "10-typical-offline-unavailable" if unavailable else "09-typical-reconnecting"
     view.window.pixels(name, TYPICAL[0])
     if not unavailable:
@@ -373,7 +349,6 @@ def recovery(view, *, unavailable=False):
 
 def errors(view):
     resize(view.window, MINIMUM)
-    view.state("Large", checked=True)
     view.state("Crossfade")
     view.click("Crossfade")
     view.reveal(CROSSFADE_ERROR, "Text")
