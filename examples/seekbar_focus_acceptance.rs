@@ -92,10 +92,13 @@ fn focus(
             painted == expected,
             "{label}: Tab must recolor the exact active pixels"
         );
+        // A partially played capsule can extend two pixels beyond the last
+        // fully opaque pixel. Solid accent pixels must still match exactly.
+        let clipped_bar = crop == DOCK && ui.get_seekbar_style() == PlaybackSeekStyle::CapsuleBars;
+        let right_edge = right + if clipped_bar { 2 } else { 1 };
         assert!(
             points(crop).all(|(x, y)| {
-                // Allow one extra pixel of antialiasing at the accent's edges.
-                (x >= left - 1 && x <= right + 1 && y >= top - 1 && y <= bottom + 1)
+                (x >= left - 1 && x <= right_edge && y >= top - 1 && y <= bottom + 1)
                     || before.get_pixel(x, y) == after.get_pixel(x, y)
             }),
             "{label}: Tab painted outside the accent (outline or layout shift)"
