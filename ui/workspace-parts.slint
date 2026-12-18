@@ -43,42 +43,36 @@ component RailScroll inherits ScrollView {
     }
 }
 
-// Keep the full name lane until the row is hovered or reached by keyboard.
-// A context click, Menu, Shift+F10 and the trailing button share one popup.
-component PlaylistLeaf inherits TouchArea {
+component PlaylistLeaf inherits RailAction {
     in property <RailPlaylist> entry;
-    in property <bool> selected;
     in property <length> window-height;
     callback activated(string);
     callback focused();
-    property <bool> show-actions: menu.visible && (self.has-hover || face.has-focus || menu.engaged);
-    mouse-cursor: MouseCursor.pointer;
-    face := RailAction {
-        x: 0px; y: 0px; width: parent.width - (root.show-actions ? menu.width : 0px); height: parent.height;
-        leading: true; leading-inset: 31px; min-width: 0px; quiet: true;
-        enabled: root.enabled; text: root.entry.title; selected: root.selected;
-        accessible-description: root.entry.offline.description;
-        click-scope: root.entry.id + "|" + root.entry.revision;
-        changed has-focus => { if self.has-focus { root.focused(); } }
-        clicked => { root.activated("open"); }
-        context-requested => { return menu.open-menu(); }
-        if root.entry.offline.mark == PlaylistOfflineMark.None: Divider {
-            x: 14px; y: 0px; width: root.selected ? 2px : 1px; height: parent.height;
-            background: root.selected ? Theme.primary : Theme.line;
-        }
-        if root.entry.offline.mark != PlaylistOfflineMark.None: PlaylistListIndicator {
-            x: 0px; y: 0px; width: 30px; height: parent.height;
-            status: root.entry.offline; badge: root.entry.offline.retained;
-        }
+    leading: true; leading-inset: 31px; min-width: 0px; quiet: true;
+    text: root.entry.title;
+    accessible-description: root.entry.offline.description;
+    click-scope: root.entry.id + "|" + root.entry.revision;
+    changed has-focus => { if self.has-focus { root.focused(); } }
+    clicked => { root.activated("open"); }
+    context-requested => {
+        if root.entry.actions.length == 0 { return false; }
+        root.take-focus();
+        return menu.open-menu();
+    }
+    if root.entry.offline.mark == PlaylistOfflineMark.None: Divider {
+        x: 14px; y: 0px; width: root.selected ? 2px : 1px; height: parent.height;
+        background: root.selected ? Theme.primary : Theme.line;
+    }
+    if root.entry.offline.mark != PlaylistOfflineMark.None: PlaylistListIndicator {
+        x: 0px; y: 0px; width: 30px; height: parent.height;
+        status: root.entry.offline;
     }
     menu := OverflowMenu {
-        x: parent.width - self.width; y: 0px; width: 28px; height: parent.height;
-        visible: root.enabled && root.entry.actions.length > 0;
-        opacity: root.show-actions ? 1 : 0;
-        label: "Show actions for " + root.entry.title; open-label: "Hide actions for " + root.entry.title;
-        item-context: root.entry.title; context-key: face.click-scope;
+        x: parent.width; y: 0px; width: 0px; height: parent.height;
+        context-only: true;
+        label: "Actions for " + root.entry.title;
+        item-context: root.entry.title; context-key: root.click-scope;
         actions: root.entry.actions; window-height: root.window-height; align-menu-left: true;
-        focused => { root.focused(); }
         action(op) => { if root.enabled { root.activated(op); } }
     }
 }
@@ -168,7 +162,7 @@ export component WorkspaceRail inherits Rectangle {
         width: parent.width - self.x - root.right-inset; height: 32px;
         playlist-heading := RailHeading {
             x: 0px; width: parent.width - (root.can-create ? create.width : 0px);
-            text: "Playlists"; icon: "playlists"; compact: root.compact; expanded: root.playlists-open;
+            text: "Playlists"; icon: "♫"; compact: root.compact; expanded: root.playlists-open;
             selected: !root.playlists-open && root.active-playlist != "";
             enabled: !root.locked; clicked => { root.playlists-open = !root.playlists-open; }
         }
