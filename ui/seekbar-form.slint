@@ -84,9 +84,8 @@ export component SeekBarForm inherits Rectangle {
         }
     }
 
-    // Both halves paint the same geometry behind adjacent clips. The waveform
-    // meets the thumb precisely, even if it is between two sample centers.
-    // The thumb can show position immediately. Draw the contour only from this recording's levels.
+    // Both clips use the same waveform geometry. Their color boundary marks
+    // the playback position, even between sample centers.
     for played in (root.style == PlaybackSeekStyle.plain || root.waveform.length == 0 ? [] : [false, true]): Rectangle {
         property <color> ink: played ? root.accent : Theme.subtle;
         property <float> ink-alpha: played ? 1 : 0.54;
@@ -139,8 +138,7 @@ export component SeekBarForm inherits Rectangle {
         }
     }
 
-    if root.position-known: Rectangle {
-        // Keep the 11px thumb legible against even a full-height ribbon.
+    if root.position-known && root.style == PlaybackSeekStyle.plain: Rectangle {
         x: root.inset + root.played-width - self.width / 2;
         y: root.center - self.height / 2;
         width: 13px; height: 13px; border-radius: 7px;

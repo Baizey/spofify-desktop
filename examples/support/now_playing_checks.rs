@@ -204,7 +204,7 @@ fn dock_timeline(ui: &AppWindow, base: &Path) {
             ink_points(TIMELINE).all(|(x, y)| {
                 (*focused.get_pixel(x, y) == FOCUS) == (*resting.get_pixel(x, y) == ACCENT)
             }),
-            "focus must recolor only the active waveform and thumb, without an outline or geometry shift"
+            "focus must recolor only the active waveform, without an outline or geometry shift"
         );
         shot(base, "dock-waveform-focus", &focused);
         press(ui, Key::RightArrow);
