@@ -290,9 +290,16 @@ def keyboard(view):
     view.tab("New token")
     window.key(RETURN)
     view.locate("Token name", "TextInput")
+    window.click("Play queue")
+    window.find("Close play queue", roles=("Button",))
+    window.click("Settings")
+    window.absent("Close play queue", roles=("Button",))
+    view.locate("Token name", "TextInput")
     window.key(ESCAPE)
     view.state("Account", checked=True)
     view.click(PLAYER)
+    window.reveal_connection()
+    view.visible("Work offline")
     print("PASS forward/backward Tab, offscreen reveal, visible focus and seekbar selection", flush=True)
 
 

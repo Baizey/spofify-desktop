@@ -551,7 +551,7 @@ def capture_cases(view, wire, mode):
     print("PASS pointer click outside the album menu dismisses it without navigation or playback", flush=True)
 
     w.click("Settings")
-    w.section("Settings")
+    w.reveal_connection()
     w.click("Work offline")
     w.find("Go online", roles=("Button",))
     wait("owned account socket to retire", lambda: wire.matches("socket-closed"), 8)

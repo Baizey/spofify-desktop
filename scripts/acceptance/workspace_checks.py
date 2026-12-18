@@ -324,7 +324,7 @@ def real_playlist_offline_actions(window, ready, *, offline_mode):
 
     def work_offline():
         window.click("Settings")
-        window.section("Settings")
+        window.reveal_connection()
         window.click("Work offline")
         window.find("Go online", roles=("Button",))
         window.section("Settings")
@@ -410,7 +410,7 @@ def real_playlist_offline_actions(window, ready, *, offline_mode):
     wait("offline listing drops playlist but keeps the independently saved track", only_independent_save_remains)
     print("PASS offline detail unpin removed the playlist and retained the independent track", flush=True)
     window.click("Settings")
-    window.section("Settings")
+    window.reveal_connection()
     window.click("Go online")
     window.find("Work offline", roles=("Button",))
     window.section("Settings")

@@ -713,6 +713,12 @@ export component AppWindow inherits Window {
         }
         function route(target: string) {
             if root.editor-open { return; }
+            // Return to the visible Settings task, not Back through a hidden
+            // form (which could discard a newly issued one-time secret).
+            if target == "settings" && root.is-settings && root.compact-queue-open {
+                self.hide-queue(true);
+                return;
+            }
             if root.settings-account {
                 if target == "back" || target == "settings" {
                     if ApiTokens.active && ApiTokens.page != TokenPage.list { ApiTokens.back(); }

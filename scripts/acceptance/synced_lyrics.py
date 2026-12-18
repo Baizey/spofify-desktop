@@ -838,7 +838,7 @@ def run(win, button, ready, admitted, requests, lyrics_gets, release_media, rele
     # Settings closes the reader before the mode change, so this verifies the
     # visible transition, not cancellation of an in-flight retry.
     win.click("Settings")
-    win.section("Settings")
+    win.reveal_connection()
     win.click("Work offline")
     win.find("Go online", roles=("Button",))
     win.section("Settings")

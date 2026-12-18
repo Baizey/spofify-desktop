@@ -384,6 +384,7 @@ def scenarios(binary, root, env, ready, receipt, keyring, pixels, mcp_port=0):
 
     def work_offline(window, remember):
         window.click("Settings")
+        window.reveal_connection()
         window.click("Work offline")
         window.section("Settings")
         window.find("Go online", roles=("Button",))
@@ -393,7 +394,10 @@ def scenarios(binary, root, env, ready, receipt, keyring, pixels, mcp_port=0):
     def offline_settings(window):
         window.click("Settings")
         window.title("Settings")
+        window.click("Account")
         window.title(ready["username"])
+        window.click("Player & device")
+        window.reveal_connection()
         window.find("Go online", roles=("Button",))
         window.absent("Work offline", roles=("Button",))
 
@@ -558,7 +562,10 @@ def seeded_offline(binary, root, env, origin, receipt, keyring, pixels, mcp_port
     with closeable_desktop(binary, root, env, pixels, mcp_port) as window:
         window.click("Settings")
         window.title("Settings")
+        window.click("Account")
         window.title(SEEDED_USER)
+        window.click("Player & device")
+        window.reveal_connection()
         window.find("Go online", roles=("Button",))
         window.absent("Sign in", roles=("Button",))
         window.absent("Work offline", roles=("Button",))
@@ -705,6 +712,7 @@ def opt_out_offline(binary, root, env, origin, receipt, keyring, pixels, mcp_por
         window.click("Sign in")
         window.section("History")
         window.click("Settings")
+        window.reveal_connection()
         window.click("Work offline")
         window.find("Go online", roles=("Button",))
         wait("durable device Offline Mode", lambda: preference.exists() and json.loads(preference.read_text())["manual_offline"])

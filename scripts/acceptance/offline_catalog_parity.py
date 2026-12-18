@@ -466,6 +466,7 @@ class Review(View):
 
     def go_offline(self, tag):
         self.nav("Settings")
+        self.window.reveal_connection()
         self.frame(tag + "-settings-before")
         self.window.click("Work offline")
         self.wire.change("offline")
@@ -477,6 +478,7 @@ class Review(View):
 
     def reconnect(self, tag, *, success):
         self.nav("Settings")
+        self.window.reveal_connection()
         self.find("Go online")
         count = len(self.wire.matches("probe-held"))
         self.wire.begin_probe()
