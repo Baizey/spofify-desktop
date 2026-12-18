@@ -381,6 +381,14 @@ pub async fn save(access: &Access, route: &Route, page: &Page) -> Result<SaveSum
     }
 }
 
+/// The snapshot keeps every occurrence, even when the decoder rejects a recording.
+/// Only the verified subset needs to be locked through publication. Availability
+/// is read from the audio store, never inferred from this membership.
+pub(crate) struct PlaylistSave {
+    pub(crate) membership: Membership,
+    pub(crate) verified_ids: Vec<String>,
+}
+
 /// Transfer a complete fenced snapshot. Only the caller can publish the
 /// membership; verified audio survives a failed or cancelled pin.
 pub(crate) async fn complete_playlist(
@@ -388,7 +396,7 @@ pub(crate) async fn complete_playlist(
     target: &PinTarget,
     progress: impl FnMut(usize, usize) + Send,
     live: impl Fn() -> Result<(), ApiError> + Send + Sync,
-) -> Result<Membership, ApiError> {
+) -> Result<PlaylistSave, ApiError> {
     if access.offline {
         return Err(OFFLINE);
     }
@@ -422,18 +430,18 @@ pub(crate) async fn complete_playlist(
 /// commit and do not take an exclusive audio lock while holding it.
 pub(crate) fn lock_playlist_members(
     access: &Access,
-    membership: &Membership,
+    save: &PlaylistSave,
 ) -> Result<Option<OwnedFd>, ApiError> {
-    lock_playlist_members_with(access, membership, OfflineStore::open_existing)
+    lock_playlist_members_with(access, save, OfflineStore::open_existing)
 }
 
 fn lock_playlist_members_with(
     access: &Access,
-    membership: &Membership,
+    save: &PlaylistSave,
     open: impl FnOnce() -> Result<Option<OfflineStore>, offline::Error>,
 ) -> Result<Option<OwnedFd>, ApiError> {
     check_live(access)?;
-    let guard = if membership.tracks.is_empty() {
+    let guard = if save.verified_ids.is_empty() {
         None
     } else {
         let store = open()
@@ -441,7 +449,7 @@ fn lock_playlist_members_with(
             .ok_or_else(|| audio_error(offline::Error::NotDownloaded))?;
         Some(
             store
-                .lock_members(&access.api, &access.session, &membership.tracks)
+                .lock_members(&access.api, &access.session, &save.verified_ids)
                 .map_err(audio_error)?,
         )
     };
@@ -1364,7 +1372,7 @@ impl ManifestState<PlaylistTracks> {
         mut progress: impl FnMut(usize, usize),
         live: impl Fn() -> Result<(), ApiError>,
         open: impl FnOnce() -> Result<OfflineStore, offline::Error> + Send + 'static,
-    ) -> Result<Membership, ApiError> {
+    ) -> Result<PlaylistSave, ApiError> {
         let all_recorded = self.progress.position == self.progress.recorded;
         let (
             header,
@@ -1384,6 +1392,7 @@ impl ManifestState<PlaylistTracks> {
         if !all_recorded {
             return Err(UNRECORDED);
         }
+        let mut verified_ids = Vec::with_capacity(unique.len());
         if total != 0 {
             let store = OfflineStore::open_for_download(open)
                 .await
@@ -1402,6 +1411,9 @@ impl ManifestState<PlaylistTracks> {
                         live()?;
                         match download {
                             Ok(_) => (), // Download already verified, probed and committed.
+                            // A complete, checksum-matching file can still have no decodable
+                            // samples. Do not retry it for duplicates or waive integrity errors.
+                            Err(offline::Error::UnsupportedAudio) => continue,
                             Err(offline::Error::AlreadyDownloaded) => {
                                 verify_track(&store, access, &item.id)
                                     .await
@@ -1413,8 +1425,12 @@ impl ManifestState<PlaylistTracks> {
                     Err(err) => return Err(audio_error(err)),
                 }
                 live()?;
+                verified_ids.push(item.id.clone());
                 verified += *count;
                 progress(verified, total);
+            }
+            if verified_ids.is_empty() {
+                return Err(EMPTY);
             }
         }
         let (tracks, occurrence_ids) = order
@@ -1422,13 +1438,16 @@ impl ManifestState<PlaylistTracks> {
             .map(|(index, occurrence_id)| (unique[index].0.id.clone(), occurrence_id))
             .unzip();
         live()?;
-        Ok(Membership {
-            title: header.name,
-            tracks,
-            provenance: Some(Provenance {
-                revision,
-                occurrence_ids,
-            }),
+        Ok(PlaylistSave {
+            membership: Membership {
+                title: header.name,
+                tracks,
+                provenance: Some(Provenance {
+                    revision,
+                    occurrence_ids,
+                }),
+            },
+            verified_ids,
         })
     }
 }
@@ -2237,7 +2256,7 @@ mod tests {
         )
         .unwrap();
         let mut milestones = Vec::new();
-        let membership = state
+        let save = state
             .complete(
                 &access,
                 |n, total| milestones.push((n, total)),
@@ -2246,9 +2265,9 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(membership.tracks.is_empty());
+        assert!(save.membership.tracks.is_empty());
         assert_eq!(
-            membership.provenance,
+            save.membership.provenance,
             Some(Provenance {
                 revision: 7,
                 occurrence_ids: Vec::new()
@@ -2256,7 +2275,7 @@ mod tests {
         );
         assert_eq!(milestones, [(0, 0)]);
         assert!(
-            lock_playlist_members_with(&access, &membership, || {
+            lock_playlist_members_with(&access, &save, || {
                 panic!("empty playlist must not open the audio store at commit")
             })
             .unwrap()
@@ -2264,9 +2283,9 @@ mod tests {
         );
         let page = saved_playlist_page(
             &access,
-            membership.title,
+            save.membership.title,
             PlaylistKind::Manual,
-            membership.tracks,
+            save.membership.tracks,
         )
         .await
         .unwrap();
@@ -2357,7 +2376,7 @@ mod tests {
         assert_eq!(state.memory.tracks.unique.len(), 2);
         let mut milestones = Vec::new();
         let test_store = store.clone();
-        let membership = state
+        let save = state
             .complete(
                 &access,
                 |n, total| milestones.push((n, total)),
@@ -2366,6 +2385,7 @@ mod tests {
             )
             .await
             .unwrap();
+        let membership = &save.membership;
         assert_eq!(membership.title, "Fixture playlist");
         assert_eq!(membership.tracks.len(), TOTAL);
         let provenance = membership.provenance.as_ref().unwrap();
@@ -2403,8 +2423,7 @@ mod tests {
         assert_eq!(row.route, Some(Route::SavedCollection(key)));
         assert_eq!(row.subtitle, "Rule playlist");
         assert_eq!(row.detail, "Saved");
-        let guard =
-            lock_playlist_members_with(&access, &membership, || Ok(Some(store.clone()))).unwrap();
+        let guard = lock_playlist_members_with(&access, &save, || Ok(Some(store.clone()))).unwrap();
         assert_eq!(
             store.remove(&access.api, &access.session, "track"),
             Err(offline::Error::Busy)
@@ -2412,9 +2431,106 @@ mod tests {
         drop(guard);
         assert!(store.remove(&access.api, &access.session, "track").unwrap());
         assert_eq!(
-            lock_playlist_members_with(&access, &membership, || Ok(Some(store.clone()))).err(),
+            lock_playlist_members_with(&access, &save, || Ok(Some(store.clone()))).err(),
             Some(audio_error(offline::Error::NotDownloaded))
         );
+    }
+
+    #[tokio::test]
+    async fn undecodable_recording_does_not_block_later_downloads_or_lose_occurrences() {
+        use crate::api::tests::{Wire, json as response};
+        let _slot = offline::DOWNLOAD_TEST.lock().await;
+        let recording = |id: &str, audio: &[u8]| {
+            let hash = hex(ring::digest::digest(&SHA256, audio).as_ref());
+            let bundle = json!({"media": {
+                "version": 1, "trackId": id, "mediaVersion": format!("sha256:{hash}"),
+                "sha256": hash, "byteLength": audio.len(), "format": "wav", "contentType": "audio/wav"
+            }, "content": {}});
+            let mut payload = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nETag: \"sha256:{hash}\"\r\nConnection: close\r\n\r\n",
+                audio.len()
+            ).into_bytes();
+            payload.extend_from_slice(audio);
+            [response(&bundle.to_string()), payload]
+        };
+        let wav: Vec<_> = offline::tests::wav_header(16_000)
+            .into_iter()
+            .chain([0; 16_000])
+            .collect();
+        let wire = Wire::new(
+            [
+                recording("broken", b"not audio"),
+                recording("after", &wav),
+                recording("broken", b"not audio"),
+            ]
+            .concat(),
+        );
+        let api = Arc::new(wire.api());
+        let access = Access {
+            epoch: 0,
+            session: api.test_session(),
+            api,
+            offline: false,
+            personal: Default::default(),
+        };
+        let scratch = Scratch::new();
+        let root = scratch.0.join("audio");
+        let store = OfflineStore::open(&root).unwrap();
+        install_audio(&root, &access, "before", &wav);
+        let manifest = |ids: &[&str]| {
+            let mut body = wire_page("derived", ids.len(), 0..ids.len(), None);
+            for (i, id) in ids.iter().enumerate() {
+                body["items"][i]["track"] = track(id);
+            }
+            let mut state = ManifestState::default();
+            append_pin(&mut state, PlaylistKind::Derived, body).unwrap();
+            state
+        };
+        let ids = ["before", "broken", "after", "broken", "after"];
+        let mut milestones = Vec::new();
+        let test_store = store.clone();
+        let save = manifest(&ids)
+            .complete(
+                &access,
+                |n, total| milestones.push((n, total)),
+                || Ok(()),
+                move || Ok(test_store),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wire.request_count(), 4);
+        assert_eq!(milestones, [(0, 5), (1, 5), (3, 5)]);
+        assert_eq!(save.membership.tracks, ids);
+        assert_eq!(save.verified_ids, ["before", "after"]);
+        let guard = lock_playlist_members_with(&access, &save, || Ok(Some(store.clone()))).unwrap();
+        assert!(guard.is_some());
+        drop(guard);
+        let available = available_tracks(&access, &store).unwrap();
+        assert!(!available.contains_key("broken"));
+        let page = detail_page(
+            "Fixture".into(),
+            Kind::Derived,
+            &save.membership.tracks,
+            &available,
+        );
+        assert_eq!(page.total, Some(5));
+        assert_eq!(
+            page.rows
+                .iter()
+                .map(|row| row.position.unwrap())
+                .collect::<Vec<_>>(),
+            [0, 2, 4]
+        );
+        assert_eq!(
+            save.membership.provenance.unwrap().occurrence_ids[4],
+            "entry_4"
+        );
+
+        let empty = manifest(&["broken", "broken"])
+            .complete(&access, |_, _| {}, || Ok(()), move || Ok(store))
+            .await;
+        assert_eq!(empty.err(), Some(EMPTY));
+        assert_eq!(wire.request_count(), 6);
     }
 
     #[tokio::test]

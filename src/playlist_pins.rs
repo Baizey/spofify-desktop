@@ -23,7 +23,7 @@ use crate::{
     collections,
     desk::Access,
     personal_bridge::Link,
-    playlist_pin_store::{Membership, Record, Store, Target, fingerprint},
+    playlist_pin_store::{Record, Store, Target, fingerprint},
 };
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
@@ -209,7 +209,7 @@ type Transfer = Arc<
             Target,
             watch::Sender<Progress>,
             Live,
-        ) -> BoxFuture<'static, Result<Membership, ApiError>>
+        ) -> BoxFuture<'static, Result<collections::PlaylistSave, ApiError>>
         + Send
         + Sync,
 >;
@@ -219,7 +219,7 @@ fn transfer(
     target: Target,
     report: watch::Sender<Progress>,
     live: Live,
-) -> BoxFuture<'static, Result<Membership, ApiError>> {
+) -> BoxFuture<'static, Result<collections::PlaylistSave, ApiError>> {
     Box::pin(async move {
         collections::complete_playlist(
             &access,
@@ -625,9 +625,9 @@ impl Attempt {
                     reload: false,
                 };
             }
-            let membership =
+            let save =
                 match transfer(online.clone(), work.target.clone(), report, live.clone()).await {
-                    Ok(membership) => membership,
+                    Ok(save) => save,
                     Err(error) => {
                         return AttemptResult::Retry {
                             error,
@@ -639,11 +639,13 @@ impl Attempt {
                 .run(move |open| {
                     live()?;
                     let store = open(&online)?;
-                    let committed = fingerprint(&membership);
-                    let _audio_guard = collections::lock_playlist_members(&online, &membership)?;
+                    let committed = fingerprint(&save.membership);
+                    let _audio_guard = collections::lock_playlist_members(&online, &save)?;
                     live()?;
                     Ok(store
-                        .publish(&online, &work, expected_committed, membership, || live())?
+                        .publish(&online, &work, expected_committed, save.membership, || {
+                            live()
+                        })?
                         .map(|token| (committed, token)))
                 })
                 .await
@@ -1033,7 +1035,7 @@ mod tests {
     use super::*;
     use crate::{
         api::{Api, Origin, library::PlaylistKind},
-        playlist_pin_store::Provenance,
+        playlist_pin_store::{Membership, Provenance},
     };
     use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
     use tokio::time::timeout;
@@ -1275,8 +1277,14 @@ mod tests {
 
         let epoch = Arc::new(AtomicU64::new(online.epoch));
         let (_access, rx) = watch::channel(Some(online.clone()));
-        let fake: Transfer =
-            Arc::new(move |_, _, _, _| Box::pin(async move { Ok(snapshot("Stale candidate")) }));
+        let fake: Transfer = Arc::new(move |_, _, _, _| {
+            Box::pin(async move {
+                Ok(collections::PlaylistSave {
+                    membership: snapshot("Stale candidate"),
+                    verified_ids: vec![],
+                })
+            })
+        });
         let mut attempt = Attempt::start(
             Scope::capture(&online, &epoch).unwrap(),
             rx,

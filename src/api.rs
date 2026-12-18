@@ -2901,6 +2901,7 @@ pub(crate) mod tests {
             track_number: 1,
             disc_number: 1,
         };
+        let _slot = crate::offline::DOWNLOAD_TEST.lock().await;
         let typed = Wire::new(vec![reply(
             404,
             &[("Content-Type", "application/json")],
