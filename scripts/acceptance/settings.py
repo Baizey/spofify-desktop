@@ -65,7 +65,7 @@ class View:
 
     def elements(self):
         root = self.root()
-        return self.window.subtree(root) if root else []
+        return self.window.subtree(root, max_elements=1000) if root else []
 
     def find(self, name, role="Button", elements=None):
         elements = self.elements() if elements is None else elements
