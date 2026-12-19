@@ -1786,6 +1786,13 @@ impl Browser {
                 Route::Album(id) => id.as_str().into(),
                 _ => Default::default(),
             });
+            ui.set_saved_playlist_id(
+                p.saved_pin
+                    .as_ref()
+                    .map(|pin| pin.id.as_str())
+                    .unwrap_or_default()
+                    .into(),
+            );
             ui.set_active_playlist(match &route {
                 Route::Playlist(id) => id.as_str().into(),
                 _ => Default::default(),

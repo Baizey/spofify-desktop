@@ -214,7 +214,8 @@ class Review(View):
             return next((e for e in self.window.elements() if self.window.matches(e, "Remove offline save") and
                          e.get("accessibleChecked") and e.get("accessibleDescription") == "Saved on this device"), None)
         wait(f"committed offline audio for {title}", committed, 28)
-        check(self.window.rail_playlist(title).get("accessibleDescription"), "missing sidebar download state")
+        check("Saved" in self.window.rail_playlist(title).get("accessibleDescription", ""),
+              "missing sidebar download state")
 
     def geometry(self, title, rows, labels):
         self.park()

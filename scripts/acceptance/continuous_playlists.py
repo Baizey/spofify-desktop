@@ -203,7 +203,17 @@ class Review:
     def sidebar(self):
         window = self.window
         window.section("History")
-        window.rail_playlist("Synthetic Manual")  # Expanded without a click.
+        rail = element_type(window.elements(), "WorkspaceRail")
+        check(rail and bounds(rail)[2] - bounds(rail)[0] == 224, "expected the wide desktop sidebar")
+        covers = []
+        for name in ("Synthetic Manual", "Synthetic Rules"):
+            row = window.rail_playlist(name)  # Expanded without a click.
+            check(f"{COUNT} songs" in row.get("accessibleDescription", ""), "missing sidebar song count")
+            cover = element_type(window.subtree(row), "Cover")
+            check(cover and contains(row, cover) and center(cover)[1] == center(row)[1],
+                  f"missing or misaligned playlist cover for {name}")
+            covers.append(bounds(cover))
+        check(covers[0][0::2] == covers[1][0::2], "offline state shifted the artwork lane")
         window.click("Playlists")
         window.section("History")
         window.absent("Synthetic Manual|Synthetic Rules", roles=("Button",))

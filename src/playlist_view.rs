@@ -1,6 +1,6 @@
-//! The small set of occurrence indices currently mounted in the catalog scroll surface.
-use crate::AppWindow;
-use slint::{Model, ModelNotify, ModelRc, ModelTracker};
+//! Playlist presentation shared by the desktop and native fixtures.
+use crate::{AppWindow, PlaylistArt};
+use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker};
 use std::{cell::Cell, rc::Rc};
 
 #[derive(Default)]
@@ -68,7 +68,14 @@ impl Model for VisibleRows {
     }
 }
 
+// Stable across processes and Rust releases. Only the exact playlist ID participates.
+fn cover_seed(id: &str) -> i32 {
+    use ring::digest::{SHA256, digest};
+    i32::from(digest(&SHA256, id.as_bytes()).as_ref()[0])
+}
+
 pub(crate) fn install(ui: &AppWindow) {
+    ui.global::<PlaylistArt>().on_seed(|id| cover_seed(&id));
     let rows = Rc::new(VisibleRows::default());
     ui.set_visible_playlist_indices(ModelRc::from(rows.clone()));
     ui.on_playlist_viewport_changed(move |start, end| rows.show(start, end));
@@ -77,6 +84,12 @@ pub(crate) fn install(ui: &AppWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playlist_cover_seeds_are_stable() {
+        assert_eq!(cover_seed("fixture-manual"), 188);
+        assert_eq!(cover_seed("fixture-rules"), 149);
+    }
 
     #[test]
     fn viewport_indices_are_absolute_through_overlapping_and_disjoint_moves() {
