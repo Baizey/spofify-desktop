@@ -9,7 +9,7 @@ export component PlaylistListIndicator inherits Rectangle {
     in property <PlaylistListOffline> status;
     accessible-role: none;
     if root.status.percent == "": Glyph {
-        width: 23px; height: self.width;
+        width: 18px; height: self.width;
         x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
         name: root.status.mark == PlaylistOfflineMark.Saved ? "downloaded"
             : root.status.mark == PlaylistOfflineMark.Pending ? "pending" : "↓";

@@ -178,7 +178,7 @@ impl Fixture {
             }
             4 => {
                 self.frame(ui, "05-playing-hidden", false)?;
-                let rail = if self.width < 820.0 { 164.0 } else { 194.0 };
+                let rail = if self.width < 820.0 { 164.0 } else { 224.0 };
                 mouse(ui, rail + 85.0, 29.0);
                 key(ui, "a");
                 check(ui.get_query() == "a", "pointer did not focus search")?;

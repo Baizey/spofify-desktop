@@ -131,6 +131,7 @@ fn rail_playlist(page: Page) -> RailPlaylist {
     RailPlaylist {
         id: page.playlist_id().into(),
         title: page.title().into(),
+        count: format!("{COUNT} songs").into(),
         revision: if rules { "11" } else { "7" }.into(),
         actions: model(if rules {
             vec!["queue".into(), "unpin-playlist".into(), "rules".into()]
@@ -163,6 +164,14 @@ fn show(ui: &AppWindow, page: Page, has_parent: bool, generation: usize) {
     ui.set_page_kind(page.kind().into());
     ui.set_page_key(page.kind().into());
     ui.set_active_playlist(page.playlist_id().into());
+    ui.set_saved_playlist_id(
+        if page == Page::Saved {
+            Page::Rules.playlist_id()
+        } else {
+            ""
+        }
+        .into(),
+    );
     ui.set_page_title(page.title().into());
     ui.set_playlist_metadata(match page {
         Page::Manual => format!("{COUNT} songs").into(),
@@ -254,6 +263,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let journal = Rc::new(OpenOptions::new().write(true).create_new(true).open(path)?);
     let ui = AppWindow::new()?;
     playlist_view::install(&ui);
+    let art = ui.global::<PlaylistArt>();
+    let manual = art.invoke_placeholder(Page::Manual.playlist_id().into());
+    let rules = art.invoke_placeholder(Page::Rules.playlist_id().into());
+    assert!(manual.size().width > 0 && rules.size().width > 0);
+    assert_ne!(manual, rules);
+    assert_eq!(art.invoke_placeholder("".into()).size().width, 0);
     ui.set_inspection_width(1280.0);
     ui.set_inspection_height(685.0);
     ui.set_signed_in(true);

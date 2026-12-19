@@ -1,10 +1,29 @@
 import { ScrollView } from "std-widgets.slint";
 import { OverflowMenu } from "overflow-menu.slint";
 import { PlaylistListIndicator, PlaylistListOffline, PlaylistOfflineMark } from "playlist-list-offline.slint";
-import { Action, Caption, Divider, Eyebrow, Theme } from "theme.slint";
+import { Action, Caption, Cover, Divider, Eyebrow, Theme } from "theme.slint";
+
+export global PlaylistArt {
+    pure callback seed(string) -> int;
+    private property <image> empty;
+    // Keep this palette in stable order: it maps playlist IDs, not list positions.
+    private property <[image]> covers: [
+        @image-url("../assets/playlist-covers/drive.png"),
+        @image-url("../assets/playlist-covers/tide.png"),
+        @image-url("../assets/playlist-covers/eclipse.png"),
+        @image-url("../assets/playlist-covers/forest.png"),
+        @image-url("../assets/playlist-covers/waves.png"),
+        @image-url("../assets/playlist-covers/shapes.png"),
+        @image-url("../assets/playlist-covers/orbit.png"),
+        @image-url("../assets/playlist-covers/peaks.png"),
+    ];
+    public pure function placeholder(id: string) -> image {
+        return id == "" ? PlaylistArt.empty : PlaylistArt.covers[mod(PlaylistArt.seed(id), PlaylistArt.covers.length)];
+    }
+}
 
 export struct RailPlaylist {
-    id: string, title: string, revision: string, actions: [string], offline: PlaylistListOffline,
+    id: string, title: string, count: string, revision: string, actions: [string], offline: PlaylistListOffline,
 }
 
 component RailAction inherits Action {
@@ -48,23 +67,39 @@ component PlaylistLeaf inherits RailAction {
     in property <length> window-height;
     callback activated(string);
     callback focused();
-    leading: true; leading-inset: 31px; min-width: 0px; quiet: true;
+    property <bool> dense: self.height < 44px;
+    property <bool> show-count: !root.dense && root.entry.count != "";
+    property <length> status-width: root.entry.offline.mark == PlaylistOfflineMark.None ? 0px
+        : root.entry.offline.percent == "" ? 18px : 34px;
+    leading: true; leading-inset: cover.x + cover.width + (root.dense ? 6px : 8px);
+    label-font-size: 13px;
+    label-end-inset: root.status-width + 5px;
+    label-bottom-inset: root.show-count ? 16px : 0px;
+    min-width: 0px; quiet: true;
     text: root.entry.title;
-    accessible-description: root.entry.offline.description;
+    accessible-description: root.entry.count == "" ? root.entry.offline.description
+        : root.entry.offline.description == "" ? root.entry.count : root.entry.count + ", " + root.entry.offline.description;
     click-scope: root.entry.id + "|" + root.entry.revision;
     changed has-focus => { if self.has-focus { root.focused(); } }
+    changed height => { if self.has-focus { root.focused(); } }
     clicked => { root.activated("open"); }
     context-requested => {
         if root.entry.actions.length == 0 { return false; }
         root.take-focus();
         return menu.open-menu();
     }
-    if root.entry.offline.mark == PlaylistOfflineMark.None: Divider {
-        x: 14px; y: 0px; width: root.selected ? 2px : 1px; height: parent.height;
-        background: root.selected ? Theme.primary : Theme.line;
+    cover := Cover {
+        x: root.dense ? 4px : 6px; y: (parent.height - self.height) / 2;
+        width: root.dense ? 26px : 40px; height: self.width;
+        artwork: PlaylistArt.placeholder(root.entry.id);
     }
-    if root.entry.offline.mark != PlaylistOfflineMark.None: PlaylistListIndicator {
-        x: 0px; y: 0px; width: 30px; height: parent.height;
+    if root.show-count: Caption {
+        x: root.leading-inset; y: parent.height / 2 + 1px;
+        width: max(0px, parent.width - self.x - root.label-end-inset); height: 16px;
+        text: root.entry.count; font-size: 11px; accessible-role: none;
+    }
+    if root.status-width > 0px: PlaylistListIndicator {
+        x: parent.width - self.width - 4px; y: 0px; width: root.status-width; height: parent.height;
         status: root.entry.offline;
     }
     menu := OverflowMenu {
@@ -182,10 +217,10 @@ export component WorkspaceRail inherits Rectangle {
         accessible-role: AccessibleRole.list;
         accessible-label: "Playlists";
         accessible-item-count: root.playlists.length;
-        property <length> pitch: root.short ? 28px : 30px;
+        property <length> pitch: root.short || root.compact ? 36px : 56px;
         content-height: root.playlists.length * self.pitch;
         for i in root.playlists.length: PlaylistLeaf {
-            x: root.left-inset; y: i * list.pitch; height: list.pitch;
+            x: root.left-inset; y: i * list.pitch; height: list.pitch - 4px;
             width: list.visible-width - self.x - (list.content-height > list.visible-height ? 15px : root.right-inset);
             entry: root.playlists[i]; selected: root.active-playlist != "" && self.entry.id == root.active-playlist;
             enabled: list.visible && !root.locked; window-height: root.window-height;

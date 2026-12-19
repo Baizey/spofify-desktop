@@ -62,6 +62,7 @@ impl Sidebar {
                 id: row.id.as_str().into(),
                 revision: self.revision(meta).into(),
                 title: row.title.as_str().into(),
+                count: row.subtitle.as_str().into(),
                 offline: playlist_list_offline(pin),
                 ..Default::default()
             };

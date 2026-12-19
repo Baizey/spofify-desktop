@@ -88,6 +88,8 @@ export component Action inherits Rectangle {
     accessible-action-default => { if root.enabled { root.pointer-focused = false; root.clicked(); } }
     height: 38px;
     in property <length> label-bottom-inset;
+    in property <length> label-end-inset: 4px;
+    in property <length> label-font-size: 14px;
     in property <length> label-min-inset: 23px;
     min-width: text == "" ? 36px : max(40px, words.preferred-width + (icon == "" ? label-min-inset : 43px));
     horizontal-stretch: 0;
@@ -115,9 +117,9 @@ export component Action inherits Rectangle {
     if root.icon != "": Glyph { x: root.inset; y: (root.height - self.height) / 2; width: root.glyph-size; height: self.width; name: root.icon; ink: root.ink; }
     words := Text {
         x: root.inset + root.glyph-size + root.gap; y: 0px; height: root.height - root.label-bottom-inset;
-        width: min(self.preferred-width, max(0px, root.width - self.x - 4px)); text: root.text;
+        width: min(self.preferred-width, max(0px, root.width - self.x - root.label-end-inset)); text: root.text;
         color: root.selected-icon-only ? root.secondary-ink : root.ink;
-        font-size: 14px; font-weight: 600; overflow: elide; vertical-alignment: center; accessible-role: none;
+        font-size: root.label-font-size; font-weight: 600; overflow: elide; vertical-alignment: center; accessible-role: none;
     }
     pointer := TouchArea {
         x: -root.pointer-left-extension; y: -root.pointer-vertical-extension;

@@ -339,7 +339,8 @@ def real_playlist_offline_actions(window, ready, *, offline_mode):
 
     def row_toggle(saved):
         face = window.rail_playlist(name)
-        check(bool(face.get("accessibleDescription")) == saved, "incorrect sidebar download description")
+        status = re.sub(r"^\d+ songs?(?:, |$)", "", face.get("accessibleDescription", ""))
+        check(bool(status) == saved, "incorrect sidebar download description")
         check(bool(element_type(window.subtree(face), "PlaylistListIndicator")) == saved,
               "sidebar download indicator and saved state disagree")
         window.playlist_menu(name)
