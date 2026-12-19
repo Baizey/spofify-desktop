@@ -8,6 +8,8 @@ mod rail_history;
 mod rail_layout;
 #[path = "desk/rail_play.rs"]
 mod rail_play;
+#[path = "desk/recent.rs"]
+mod recent;
 
 use crate::{
     AppWindow, BrowseRow, HistoryTopControls, PlaylistActions, PlaylistListOffline,
@@ -91,6 +93,7 @@ enum Intent {
     Search(String),
     Row(String, usize),
     Page(String, String),
+    HistoryDay(String),
     Calendar {
         scope: String,
         op: String,
@@ -533,12 +536,21 @@ impl Desk {
                 d.submit(&ui, Intent::Row(op.into(), i as usize));
             }
         });
+        let (d, w) = (self.clone(), ui.as_weak());
+        ui.on_history_day(move |key| {
+            if let Some(ui) = w.upgrade()
+                && ui.get_history_leaf() == "recent"
+            {
+                d.submit(&ui, Intent::HistoryDay(key.into()));
+            }
+        });
         let d = self.clone();
         ui.on_history_rank_selection(move |leaf| {
             d.top_visible.send_replace(leaf.into());
         });
         self.top_visible
             .send_replace(ui.get_history_ranked_leaf().into());
+        history_calendar::picker::install(ui);
         ui.on_history_valid_period(|period, latest| {
             period.len() == latest.len()
                 && period.as_str() != "all"
@@ -698,6 +710,8 @@ struct Browser {
     trail: Trail,
     cache: Replica,
     page: Arc<Page>,
+    recent: recent::Recent,
+    recent_today: chrono::NaiveDate,
     catalog_visits: HashMap<u64, CatalogVisit>,
     catalog_position: Option<CatalogPosition>,
     catalog_restore: Option<CatalogPosition>,
@@ -1359,6 +1373,8 @@ impl Browser {
             trail: Trail::default(),
             cache: Replica::default(),
             page: Arc::default(),
+            recent: Default::default(),
+            recent_today: history_calendar::Zone::device().date(chrono::Utc::now()),
             catalog_visits: HashMap::new(),
             catalog_position: None,
             catalog_restore: None,
@@ -1709,7 +1725,15 @@ impl Browser {
         };
         let token = self.generation;
         let shown = self.shown.clone();
-        let p = self.page.clone();
+        let have_recent = self.route == Route::History
+            && self.page.kind == "history"
+            && (!self.page.rows.is_empty() || !self.busy && !self.error);
+        if models || self.page.rows.is_empty() {
+            self.recent
+                .refresh(have_recent.then_some(self.page.as_ref()));
+        }
+        let p = self.display_page();
+        let recent = have_recent.then(|| self.recent.controls(self.recent_today, p.rows.len()));
         let route = self.route.clone();
         let access = self.access.clone();
         let pin_view = self.pin_view.clone();
@@ -1840,6 +1864,11 @@ impl Browser {
                 _ => Default::default(),
             });
             ui.set_page_kind(kind.clone().into());
+            if let Some(recent) = recent {
+                recent.publish(&ui);
+            } else if route == Route::History {
+                ui.set_history_recent_controls(Default::default());
+            }
             ui.set_page_key(key.into());
             ui.set_page_title(title.into());
             ui.set_page_subtitle(p.subtitle.clone().into());
@@ -2124,10 +2153,14 @@ impl Browser {
         self.error = false;
         let history_account_changed = self.access.as_ref().and_then(Access::history_account)
             != access.as_ref().and_then(Access::history_account);
+        if history_account_changed {
+            self.recent = Default::default();
+        }
         self.access = access;
         self.scoped_ui(move |ui| {
             if history_account_changed {
                 ui.set_history_leaf("recent".into());
+                ui.set_history_recent_controls(Default::default());
                 ui.set_rail_week(Default::default());
                 ui.set_history_top_rows(Default::default());
                 ui.set_history_top_controls(Default::default());
@@ -3170,7 +3203,11 @@ impl Browser {
         if self.writing || self.saving_from_rail() {
             return;
         }
+        if self.route == Route::History && self.epoch.load(Ordering::SeqCst) != i.epoch {
+            return;
+        }
         let offline = a.local();
+        let page = self.display_page();
         let (op, idx, val) = match i.intent {
             Intent::Organize { scope, edit } => {
                 self.organize(&a, scope, edit);
@@ -3272,9 +3309,15 @@ impl Browser {
                 }
                 return;
             }
-            Intent::Row(op, idx)
-                if i.generation == self.generation && idx < self.page.rows.len() =>
+            Intent::HistoryDay(key)
+                if i.generation == self.generation && self.route == Route::History =>
             {
+                if self.recent.select(&key) {
+                    self.render(true);
+                }
+                return;
+            }
+            Intent::Row(op, idx) if i.generation == self.generation && idx < page.rows.len() => {
                 (op, Some(idx), String::new())
             }
             // New drafts do not depend on the page behind the dialog. A catalog
@@ -3297,9 +3340,8 @@ impl Browser {
         };
         self.row_editor = None;
         self.rail_play = None;
-        let row = idx.and_then(|i| self.page.rows.get(i)).cloned();
+        let row = idx.and_then(|i| page.rows.get(i)).cloned();
         let route = self.route.clone();
-        let page = self.page.clone();
         // Work offline closes the session gate before the access watch arrives.
         if op == "add-songs" {
             if !offline
@@ -5377,21 +5419,24 @@ mod tests {
             pins,
         );
         let mut page = pages::recent(&[]);
-        page.rows = ["A", "B/音", "C"]
+        page.rows = [("A", 3), ("B/音", 2), ("C", 2)]
             .into_iter()
-            .map(|id| pages::Row {
+            .map(|(id, day)| pages::Row {
                 id: id.into(),
                 kind: "track".into(),
+                played_on: chrono::NaiveDate::from_ymd_opt(2026, 3, day),
                 playable: true,
                 playback: Some(pages::track_selection(id, None)),
                 ..pages::Row::default()
             })
             .collect();
+        page.total = Some(3);
         browser.access = Some(access.clone());
         browser.route = Route::History;
         browser.page = Arc::new(page);
         browser.personal_ready = true;
-        browser.generation = 12;
+        browser.generation = 11;
+        browser.render(true);
         let input = |op: &str, epoch, generation| Input {
             epoch,
             generation,
@@ -5424,6 +5469,39 @@ mod tests {
                 "kind":"track","track":{"id":"B/音"}
             }})
         );
+        let day = |key: &str, epoch, generation| Input {
+            intent: Intent::HistoryDay(key.into()),
+            ..input("", epoch, generation)
+        };
+        browser.handle_input(day("2026-03-02", 6, 12));
+        browser.handle_input(day("2026-03-02", 7, 11));
+        browser.handle_input(day("2026-03-01", 7, 12));
+        assert_eq!(browser.generation, 12);
+        browser.handle_input(day("2026-03-02", 7, 12));
+        assert_eq!(browser.generation, 13);
+        assert_eq!(browser.page.rows.len(), 3);
+        assert_eq!(browser.display_page().total, Some(2));
+        browser.handle_input(input("play", 7, 12));
+        browser.handle_input(Input {
+            intent: Intent::Row("queue".into(), 2),
+            ..input("", 7, 13)
+        });
+        browser.handle_input(input("play", 7, 13));
+        assert_eq!(
+            sent(),
+            json!({"type":"play","shuffle":false,"selection":{
+                "kind":"track","track":{"id":"C"},"orderedTrackIds":["B/音","C"]
+            }})
+        );
+        browser.handle_input(input("queue", 7, 13));
+        assert_eq!(
+            sent(),
+            json!({"type":"add","placement":"low","selection":{
+                "kind":"track","track":{"id":"C"}
+            }})
+        );
+        browser.handle_input(day("", 7, 13));
+        assert!(Arc::ptr_eq(&browser.display_page(), &browser.page));
         assert!(commands.try_recv().is_err());
     }
 
@@ -6510,6 +6588,13 @@ fn publish_top(
         row_scope: showing.token().into(),
         local_audio: showing.page.local_audio,
         play_failure: play_failure.into(),
+        total: view
+            .data
+            .as_ref()
+            .filter(|data| data.total > 0)
+            .map(|data| history_calendar::picker::play_total(data.total))
+            .unwrap_or_default()
+            .into(),
         period: view.period.as_str().into(),
         period_compact: view.period_compact.as_str().into(),
         period_key: view.period_key.as_str().into(),
@@ -6680,8 +6765,13 @@ pub fn start(
                     },
                     _=availability.tick()=>{
                         let latest_zone = history_calendar::Zone::device();
+                        let today = latest_zone.date(chrono::Utc::now());
+                        let rollover = b.recent_today != today;
+                        b.recent_today = today;
                         if zone != latest_zone && b.route == Route::History && !b.writing {
                             b.visit(Navigation::Untracked(Route::History));
+                        } else if rollover && b.route == Route::History {
+                            b.render(false);
                         }
                         zone = latest_zone;
                         b.check_availability(); scan_top = true;

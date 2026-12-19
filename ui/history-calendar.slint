@@ -1,88 +1,252 @@
+import { ScrollView } from "std-widgets.slint";
 import { Action, Caption, Divider, Field, Theme } from "theme.slint";
-import { OverflowMenu } from "overflow-menu.slint";
 
 export struct HistoryTopControls {
     scope: string, row-scope: string, leaf: string, period: string, period-compact: string, period-key: string, latest: string,
-    can-previous: bool, can-next: bool, kind: string, local-audio: bool, play-failure: string, message: string,
+    can-previous: bool, can-next: bool, kind: string, total: string, local-audio: bool, play-failure: string, message: string,
+}
+export struct RecentDay { key: string, label: string }
+export struct RecentControls { days: [RecentDay], selected: string, period: string, count: string }
+export struct PeriodCell { key: string, label: string }
+export struct PeriodGrid { title: string, previous: bool, next: bool, cells: [PeriodCell] }
+
+component Chip inherits Action {
+    in property <bool> compact;
+    primary: self.selected; round: true; pointer-focus-visible: false;
+    accessible-checkable: true;
+    height: compact ? 30px : 34px;
+    label-font-size: compact ? 11px : 13px;
+    glyph-size: self.icon == "" ? 0px : 15px;
+    background: !self.primary && !self.has-hover && !self.focus-visible ? Theme.bg : self.primary
+        ? (self.has-hover ? Theme.primary.brighter(0.1) : Theme.primary) : Theme.raised;
 }
 
 export component HistoryCalendar inherits VerticalLayout {
     in property <HistoryTopControls> state;
+    in property <RecentControls> recent;
+    in property <string> leaf;
     in property <length> window-height;
+    in property <length> inset;
     callback command(string, string, string);
+    callback day(string);
     pure callback valid-period(string, string) -> bool;
+    pure callback period-grid(string, string, int) -> PeriodGrid;
     callback focused(length, length);
-    property <bool> calendar: root.state.leaf == "year" || root.state.leaf == "month";
-    property <string> rank-label: root.state.kind == "artists" ? "Artists" : root.state.kind == "albums" ? "Albums" : root.state.kind == "genres" ? "Genres" : "Tracks";
-    property <string> scope: root.state.scope;
-    changed scope => { jump.close(); }
-    spacing: 5px;
+    property <bool> ranked: root.leaf != "recent";
+    property <bool> calendar: root.leaf == "year" || root.leaf == "month";
+    property <bool> ready: root.ranked && root.leaf == root.state.leaf;
+    property <bool> compact: root.width < 460px;
+    property <bool> short: root.window-height < 500px;
+    property <string> scope: root.leaf + "|" + root.state.scope;
+    property <string> total: root.ranked ? (root.ready ? root.state.total : "") : root.recent.count;
+    property <[string]> kinds: ["tracks", "artists", "albums", "genres"];
+    property <[string]> labels: ["Tracks", "Artists", "Albums", "Genres"];
+    property <[string]> icons: ["♫", "◉", "◎", "genres"];
+    changed scope => { jump.close(); dates.close(); }
+    changed recent => { if dates.is-open { dates.close(); } }
+    min-width: 0px; vertical-stretch: 0; padding-bottom: 5px;
 
-    bar := HorizontalLayout {
-        height: 34px; spacing: 4px;
-        if root.calendar: previous := Action {
-            text: "‹"; height: 34px; width: 23px; quiet: true;
-            enabled: root.state.can-previous;
-            accessible-label: root.state.leaf == "year" ? "Previous year" : "Previous month";
-            keyboard-focus-changed(owns) => { if owns { root.focused(bar.y, bar.height); } }
-            clicked => { root.command(root.state.scope, "period", "previous"); }
+    hero := Rectangle {
+        height: root.short ? 76px : root.compact ? 102px : 139px;
+        Rectangle {
+            x: -root.inset; width: root.width + 2 * root.inset;
+            background: @linear-gradient(90deg, #161b1c 0%, #1d3031 100%);
         }
-        if root.calendar: date := Action {
-            text: root.width < 400px ? root.state.period-compact : root.state.period;
-            height: 34px; width: min(130px, root.width * 0.46);
-            quiet: true;
-            accessible-label: "Choose period: " + self.text;
-            accessible-expanded: jump.is-open;
-            keyboard-focus-changed(owns) => { if owns { root.focused(bar.y, bar.height); } }
-            clicked => {
-                if jump.is-open { jump.close(); }
-                else { self.take-focus(); jump.show(); }
+        title := Text {
+            x: 0px; y: (hero.height - self.height - meta.height - gap) / 2;
+            property <length> gap: root.compact ? 0px : 1px;
+            width: parent.width; height: self.font-size * 1.3;
+            text: !root.ranked ? "Recent" : "Top " + (root.state.kind == "" ? "tracks" : root.state.kind);
+            color: Theme.text; font-size: root.short ? 21px : root.compact ? 24px : 40px;
+            font-weight: 750; vertical-alignment: center; overflow: elide;
+        }
+        meta := HorizontalLayout {
+            x: 0px; y: title.y + title.height + title.gap; width: root.width;
+            height: root.short ? 28px : 34px; spacing: root.compact ? 5px : 12px; alignment: start;
+            if !root.calendar: Text {
+                text: root.ranked ? "All time" : root.recent.period;
+                font-size: root.compact ? 11px : 13px; font-weight: 550; color: Theme.text;
+                vertical-alignment: center; overflow: elide; horizontal-stretch: 0;
+            }
+            if root.calendar: HorizontalLayout {
+                spacing: 4px; horizontal-stretch: 0;
+                Action {
+                    text: "‹"; height: meta.height; width: 28px; quiet: true; label-font-size: 19px;
+                    enabled: root.ready && root.state.can-previous; click-scope: root.scope;
+                    accessible-label: root.leaf == "year" ? "Previous year" : "Previous month";
+                    keyboard-focus-changed(owns) => { if owns { root.focused(hero.y, hero.height); } }
+                    clicked => { root.command(root.state.scope, "period", "previous"); }
+                }
+                Action {
+                    property <string> date: !root.ready ? "" : root.compact ? root.state.period-compact : root.state.period;
+                    text: self.date + "  ⌄"; label-font-size: root.compact ? 12px : 13px;
+                    height: meta.height; width: root.leaf == "year" ? 79px : root.compact ? 115px : 163px;
+                    quiet: true; enabled: root.ready; click-scope: root.scope;
+                    accessible-label: "Choose period: " + self.date; accessible-expanded: jump.is-open;
+                    keyboard-focus-changed(owns) => { if owns { root.focused(hero.y, hero.height); } }
+                    clicked => {
+                        if jump.is-open { jump.close(); }
+                        else { self.take-focus(); jump.show(); }
+                    }
+                }
+                Action {
+                    text: "›"; height: meta.height; width: 28px; quiet: true; label-font-size: 19px;
+                    enabled: root.ready && root.state.can-next; click-scope: root.scope;
+                    accessible-label: root.leaf == "year" ? "Next year" : "Next month";
+                    keyboard-focus-changed(owns) => { if owns { root.focused(hero.y, hero.height); } }
+                    clicked => { root.command(root.state.scope, "period", "next"); }
+                }
+            }
+            if root.total != "" && (!root.calendar || root.width >= 330px) && (root.ranked || root.recent.period != ""): Text {
+                text: "·"; color: Theme.muted; vertical-alignment: center; font-size: 13px;
+            }
+            if root.total != "" && (!root.calendar || root.width >= 330px): Text {
+                text: root.total; color: Theme.primary; font-size: root.compact ? 11px : 13px; font-weight: 600;
+                vertical-alignment: center; overflow: elide; horizontal-stretch: 0;
             }
         }
-        if root.calendar: next := Action {
-            text: "›"; height: 34px; width: 23px; quiet: true;
-            enabled: root.state.can-next;
-            accessible-label: root.state.leaf == "year" ? "Next year" : "Next month";
-            keyboard-focus-changed(owns) => { if owns { root.focused(bar.y, bar.height); } }
-            clicked => { root.command(root.state.scope, "period", "next"); }
-        }
-        if root.calendar: Rectangle {
-            width: 4px; height: 32px;
-            Divider { y: 4px; width: 1px; height: parent.height - 8px; }
-        }
-        OverflowMenu {
-            text: root.rank-label + "  ⌄"; closed-icon: ""; open-icon: ""; height: 34px;
-            align-menu-left: !root.calendar;
-            label: "Rank by " + root.rank-label; actions: ["Tracks", "Artists", "Albums", "Genres"];
-            context-key: root.scope; window-height: root.window-height;
-            focused => { root.focused(bar.y, bar.height); }
-            action(kind) => {
-                root.command(root.state.scope, "kind", kind == "Artists" ? "artists" : kind == "Albums" ? "albums" : kind == "Genres" ? "genres" : "tracks");
-            }
-        }
-        Rectangle { horizontal-stretch: 1; }
     }
-    Divider { }
-    if root.state.message != "": Caption { text: root.state.message; min-height: 26px; wrap: word-wrap; }
+    bar := Rectangle {
+        height: root.short ? 44px : root.compact ? 52px : 60px;
+        property <length> gap: root.compact ? 5px : 8px;
+        for kind[i] in root.ranked ? root.kinds : []: Chip {
+            compact: root.compact;
+            width: root.compact ? min(88px, (bar.width - 3 * bar.gap) / 4) : 108px;
+            x: i * (self.width + bar.gap); y: (bar.height - self.height) / 2;
+            icon: root.compact ? "" : root.icons[i]; text: root.labels[i];
+            selected: root.state.kind == kind; enabled: root.ready; click-scope: root.scope;
+            keyboard-focus-changed(owns) => { if owns { root.focused(bar.y, bar.height); } }
+            clicked => { if !self.selected { root.command(root.state.scope, "kind", kind); } }
+        }
+        if !root.ranked: shortcuts := HorizontalLayout {
+            x: 0px; y: (bar.height - self.height) / 2; height: root.compact ? 30px : 34px;
+            spacing: bar.gap; alignment: start;
+            property <int> shown: min(root.recent.days.length, root.width < 340px ? 2 : 3);
+            Chip {
+                compact: root.compact; text: "All"; selected: root.recent.selected == "";
+                keyboard-focus-changed(owns) => { if owns { root.focused(bar.y, bar.height); } }
+                clicked => { root.day(""); }
+            }
+            for i in shortcuts.shown: Chip {
+                property <RecentDay> date: root.recent.days[i];
+                compact: root.compact; text: self.date.label;
+                width: root.compact ? 79px : 106px;
+                selected: self.date.key == root.recent.selected; click-scope: self.date.key;
+                accessible-label: self.text + ", " + self.date.key;
+                keyboard-focus-changed(owns) => { if owns { root.focused(bar.y, bar.height); } }
+                clicked => { root.day(self.date.key); }
+            }
+            if root.recent.days.length > shortcuts.shown: Action {
+                height: shortcuts.height; width: 36px; icon: "calendar"; quiet: true;
+                accessible-label: "Choose day"; accessible-expanded: dates.is-open;
+                selected: dates.is-open || (root.recent.selected != "" && root.recent.selected != root.recent.days[0].key
+                    && root.recent.selected != root.recent.days[1].key && (shortcuts.shown < 3 || root.recent.selected != root.recent.days[2].key));
+                keyboard-focus-changed(owns) => { if owns { root.focused(bar.y, bar.height); } }
+                clicked => {
+                    if dates.is-open { dates.close(); }
+                    else { self.take-focus(); root.date-x = self.x + self.width; dates.show(); }
+                }
+            }
+        }
+        Divider { x: 0px; y: parent.height - 1px; width: parent.width; }
+    }
+    if root.ready && root.state.message != "": Caption { text: root.state.message; min-height: 31px; wrap: word-wrap; }
+
+    property <length> date-x;
+    dates := PopupWindow {
+        x: max(0px, root.date-x - self.width); y: bar.y + bar.height;
+        width: 184px; height: min(250px, root.window-height - bar.absolute-position.y - bar.height - 8px, 12px + 36px * root.recent.days.length);
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Theme.panel; border-color: Theme.line; border-width: 1px; border-radius: Theme.container-radius;
+            keys := FocusScope {
+                x: 6px; y: 6px; width: parent.width - 12px; height: parent.height - 12px;
+                property <int> cursor;
+                init => { self.focus(); }
+                accessible-role: AccessibleRole.list; accessible-label: "Choose day";
+                accessible-item-count: root.recent.days.length; accessible-delegate-focus: keys.cursor;
+                key-pressed(event) => {
+                    let last = root.recent.days.length - 1;
+                    if event.text == Key.Escape { dates.close(); return accept; }
+                    if event.text == Key.Home || event.text == Key.End || event.text == Key.DownArrow || event.text == Key.UpArrow {
+                        keys.cursor = event.text == Key.Home ? 0 : event.text == Key.End ? last
+                            : clamp(keys.cursor + (event.text == Key.DownArrow ? 1 : -1), 0, last);
+                        return accept;
+                    }
+                    if event.text == Key.Return || event.text == Key.Space {
+                        if !event.repeat && last >= 0 { root.day(root.recent.days[keys.cursor].key); dates.close(); }
+                        return accept;
+                    }
+                    return reject;
+                }
+                list := ScrollView {
+                    horizontal-scrollbar-policy: always-off;
+                    content-width: self.visible-width; content-height: 36px * root.recent.days.length;
+                    for date[i] in root.recent.days: Action {
+                        property <bool> highlighted: keys.has-focus && keys.cursor == i;
+                        x: 0px; y: 36px * i; width: list.visible-width; height: 34px;
+                        text: date.key; selected: date.key == root.recent.selected; quiet: true;
+                        keyboard-focusable: false; click-scope: date.key;
+                        accessible-role: list-item; accessible-item-selectable: true; accessible-item-selected: self.selected;
+                        init => { if self.selected { keys.cursor = i; } }
+                        changed highlighted => {
+                            if self.highlighted { list.content-y = clamp(min(list.content-y, list.visible-height - self.y - self.height), -self.y, 0px); }
+                        }
+                        border-width: self.highlighted ? 2px : 0px; border-color: Theme.tertiary;
+                        clicked => { root.day(date.key); dates.close(); }
+                    }
+                }
+            }
+        }
+    }
 
     jump := PopupWindow {
-        x: 23px; y: bar.height + 4px; width: min(230px, root.width - 26px); height: 85px;
+        x: 0px; y: meta.y + meta.height + 4px; width: min(268px, root.width); height: 254px;
         close-policy: close-on-click-outside;
+        property <int> offset;
+        property <PeriodGrid> grid: root.period-grid(root.state.period-key, root.state.latest, self.offset);
+        function choose(key: string) {
+            if root.valid-period(key, root.state.latest) { root.command(root.state.scope, "jump", key); jump.close(); }
+        }
         Rectangle {
             width: parent.width; height: parent.height; border-radius: Theme.container-radius;
             background: Theme.panel; border-color: Theme.line; border-width: 1px;
             VerticalLayout {
                 padding: 8px; spacing: 4px;
+                HorizontalLayout {
+                    height: 32px;
+                    Action {
+                        height: 32px; width: 32px; quiet: true; text: "‹"; enabled: jump.grid.previous;
+                        accessible-label: root.leaf == "year" ? "Earlier years" : "Earlier year";
+                        clicked => { jump.offset -= 1; }
+                    }
+                    Text { text: jump.grid.title; color: Theme.text; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
+                    Action {
+                        height: 32px; width: 32px; quiet: true; text: "›"; enabled: jump.grid.next;
+                        accessible-label: root.leaf == "year" ? "Later years" : "Later year";
+                        clicked => { jump.offset += 1; }
+                    }
+                }
+                Rectangle {
+                    height: 140px;
+                    for cell[i] in jump.grid.cells: Action {
+                        width: (parent.width - 8px) / 3; height: 32px;
+                        x: mod(i, 3) * (self.width + 4px); y: floor(i / 3) * 36px;
+                        text: cell.label; label-font-size: 13px; enabled: root.valid-period(cell.key, root.state.latest);
+                        selected: cell.key == root.state.period-key; primary: self.selected; quiet: !self.selected;
+                        click-scope: cell.key; accessible-label: cell.key;
+                        clicked => { jump.choose(cell.key); }
+                    }
+                }
                 input := Field {
-                    height: 34px;
-                    text: root.state.period-key;
-                    field-label: root.state.leaf == "year" ? "Choose a year (YYYY)" : "Choose a month (YYYY-MM)";
+                    height: 34px; text: root.state.period-key;
+                    field-label: root.leaf == "year" ? "Choose a year (YYYY)" : "Choose a month (YYYY-MM)";
                     init => { self.take-focus(); }
-                    accepted => { if root.valid-period(self.text, root.state.latest) { root.command(root.state.scope, "jump", self.text); jump.close(); } }
+                    accepted => { jump.choose(self.text); }
                 }
                 Caption {
                     min-height: 20px;
-                    text: root.valid-period(input.text, root.state.latest) ? "" : "Enter " + (root.state.leaf == "year" ? "YYYY" : "YYYY-MM") + " up to " + root.state.latest;
+                    text: root.valid-period(input.text, root.state.latest) ? "" : "Enter " + (root.leaf == "year" ? "YYYY" : "YYYY-MM") + " up to " + root.state.latest;
                 }
             }
         }

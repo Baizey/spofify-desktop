@@ -17,6 +17,9 @@ use crate::{
     desk::Access,
 };
 
+#[path = "history_picker.rs"]
+pub(crate) mod picker;
+
 #[cfg(test)]
 #[path = "history_calendar_tests.rs"]
 mod tests;
@@ -93,15 +96,9 @@ impl Zone {
         self.local_time(now).date()
     }
 
-    pub(crate) fn played_at(&self, value: &str) -> Option<String> {
-        let instant = DateTime::parse_from_rfc3339(value)
-            .ok()?
-            .with_timezone(&Utc);
-        Some(
-            self.local_time(instant)
-                .format("%Y-%m-%d %H:%M")
-                .to_string(),
-        )
+    pub(crate) fn played_at(&self, value: &str) -> Option<NaiveDateTime> {
+        let instant = DateTime::parse_from_rfc3339(value).ok()?.to_utc();
+        Some(self.local_time(instant))
     }
 }
 
@@ -370,9 +367,7 @@ pub(crate) struct Calendar {
 }
 impl Default for Calendar {
     fn default() -> Self {
-        let locale = sys_locale::get_locale()
-            .and_then(|tag| tag.split('.').next()?.replace('-', "_").parse().ok())
-            .unwrap_or(Locale::en_US);
+        let locale = picker::locale();
         Self {
             account: None,
             online: None,

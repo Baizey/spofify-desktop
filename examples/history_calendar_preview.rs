@@ -6,6 +6,8 @@ use slint::{
 use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
 
 slint::include_modules!();
+#[path = "../src/history_picker.rs"]
+mod history_picker;
 
 fn click(ui: &AppWindow, x: f32, y: f32) {
     let position = LogicalPosition::new(x, y);
@@ -57,7 +59,7 @@ fn rows() -> Vec<BrowseRow> {
 }
 
 // Two different IDs with unchanged dock metadata isolate the row's paint.
-fn check_rank_highlight(ui: &AppWindow) {
+fn check_rank_highlight(ui: &AppWindow, first: f32) {
     let capture = |track: &str| {
         ui.set_now_track_id(track.into());
         ui.window().take_snapshot().expect("native render")
@@ -73,7 +75,7 @@ fn check_rank_highlight(ui: &AppWindow) {
         (260, 850)
     };
     assert!(
-        (120..174).any(|y| (left..right).any(|x| {
+        (first as usize - 24..first as usize + 8).any(|y| (left..right).any(|x| {
             let i = y * width + x;
             let pixel = current.as_slice()[i];
             (pixel.r, pixel.g, pixel.b) == (0x66, 0xe3, 0xb4) && pixel != other.as_slice()[i]
@@ -89,15 +91,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let width: u32 = args.next().unwrap().parse()?;
     let height: u32 = args.next().unwrap().parse()?;
     let narrow = width < 820;
-    // At 1280 the docked Queue occupies the rightmost 304px. Target the
-    // ranked row's overflow button, not the empty part of the Queue.
-    let menu_x = if narrow { width as f32 - 40.0 } else { 928.0 };
+    let dock = if width >= 1136 {
+        (width as f32 * 0.229).clamp(304., 390.)
+    } else {
+        0.
+    };
+    let rail = if narrow { 164. } else { 224. };
+    let content = width as f32 - dock - rail;
+    let inset = (content * 0.038).clamp(14., 38.);
+    let left = rail + inset;
+    let menu_x = width as f32 - dock - inset - 22.;
+    let compact = content - 2. * inset < 460.;
+    let toolbar = if narrow { 57. } else { 65. };
+    let hero = if height < 500 {
+        76.
+    } else if compact {
+        102.
+    } else {
+        139.
+    };
+    let bar = if height < 500 {
+        44.
+    } else if compact {
+        52.
+    } else {
+        60.
+    };
+    let filter_y = toolbar + hero + bar / 2.;
+    let first = toolbar + hero + bar + 32.;
+    let date_y = toolbar + hero / 2. + if compact { 16. } else { 30. };
     let (right, upper, lower) = if narrow {
         (120., 89., 118.)
     } else {
         (160., 128., 174.)
     };
     let ui = AppWindow::new()?;
+    history_picker::install(&ui);
     ui.set_inspection_width(width as f32);
     ui.set_inspection_height(height as f32);
     ui.set_signed_in(true);
@@ -121,6 +150,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     recent[3].playable = false;
     recent[3].track_unavailable = true;
     recent[3].actions = Default::default();
+    ui.set_history_recent_controls(RecentControls {
+        period: "Dec 1 – Dec 6, 2026".into(),
+        count: "12 tracks".into(),
+        days: ModelRc::new(VecModel::from(
+            ["Today", "Yesterday", "Dec 4", "Dec 3", "Dec 2", "Dec 1"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, label)| RecentDay {
+                    key: format!("2026-12-0{}", 6 - i).into(),
+                    label: label.into(),
+                })
+                .collect::<Vec<_>>(),
+        )),
+        ..Default::default()
+    });
+    let selected_day = Rc::new(RefCell::new(String::new()));
+    let selected = selected_day.clone();
+    ui.on_history_day(move |key| *selected.borrow_mut() = key.into());
     ui.set_browse_rows(ModelRc::new(VecModel::from(recent)));
     ui.set_history_top_rows(ModelRc::new(VecModel::from(rows())));
     let weak = ui.as_weak();
@@ -137,6 +184,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             scope: leaf.clone(),
             row_scope: leaf.clone(),
             leaf,
+            total: history_picker::play_total(match key {
+                "2026-12" => 4621,
+                "2026" => 17143,
+                _ => 42462,
+            })
+            .into(),
             period: period.into(),
             period_compact: if key == "2026-12" {
                 "Dec 2026".into()
@@ -193,6 +246,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let weak = ui.as_weak();
     let timer = Timer::default();
     let step = std::cell::Cell::new(0);
+    let waits = std::cell::Cell::new(0);
     timer.start(
         slint::TimerMode::Repeated,
         Duration::from_millis(500),
@@ -214,36 +268,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 0 => {
                     ui.set_now_track_id("track-2".into());
                     capture("recent");
-                    let x = if narrow { 194. } else { 268. };
+                    let x = left + 16.;
                     ui.window().dispatch_event(WindowEvent::PointerMoved {
-                        position: LogicalPosition::new(x, 103.),
+                        position: LogicalPosition::new(x, first),
                     });
                     let window = ui.as_weak();
                     Timer::single_shot(Duration::from_millis(30), move || {
-                        click(&window.unwrap(), x, 103.);
+                        click(&window.unwrap(), x, first);
                     });
                 }
                 1 => {
+                    // Encoding a full-resolution snapshot can overrun one timer interval.
+                    if recent_play.borrow().is_none() && waits.get() < 3 {
+                        waits.set(waits.get() + 1);
+                        return;
+                    }
+                    waits.set(0);
                     assert_eq!(recent_play.borrow_mut().take(), Some(("play".into(), 0)));
+                    click(&ui, left + 80., filter_y);
+                    assert_eq!(*selected_day.borrow(), "2026-12-06");
+                    click(
+                        &ui,
+                        left + if compact {
+                            if content < 370. { 235. } else { 313. }
+                        } else {
+                            412.
+                        },
+                        filter_y,
+                    );
+                    capture("days");
+                    key(&ui, Key::End.into());
+                    key(&ui, Key::Return.into());
+                    assert_eq!(*selected_day.borrow(), "2026-12-01");
                     click(&ui, 55., if narrow { 56. } else { 83. });
                     click(&ui, right, lower);
                 }
                 2 => {
                     assert_eq!(ui.get_history_top_controls().period_key, "2026-12");
-                    check_rank_highlight(&ui);
+                    check_rank_highlight(&ui, first);
                     capture("month");
-                    click(&ui, if narrow { 420.0 } else { 470.0 }, 89.0);
-                    capture("filter-open");
-                    key(&ui, Key::DownArrow.into());
-                    key(&ui, Key::Return.into());
+                    click(&ui, left + if compact { 108. } else { 167. }, filter_y);
                     assert_eq!(
                         events.borrow_mut().pop(),
                         Some(("kind".into(), "artists".into(), "".into()))
                     );
                 }
                 3 => {
-                    click(&ui, if narrow { 264.0 } else { 300.0 }, 89.0);
+                    click(&ui, left + 85., date_y);
                     capture("month-jump");
+                    // The grid and typed jump both use the same validated period command.
+                    click(&ui, left + 134., date_y + 84.);
+                    assert_eq!(
+                        events.borrow_mut().pop(),
+                        Some(("jump".into(), "2026-02".into(), "".into()))
+                    );
+                    click(&ui, left + 85., date_y);
                     ui.window().dispatch_event(WindowEvent::KeyPressed {
                         text: Key::Control.into(),
                     });
@@ -270,7 +349,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         kind: "tracks".into(),
                         ..artist_filter.clone()
                     });
-                    check_rank_highlight(&ui);
+                    check_rank_highlight(&ui, first);
                     ui.set_history_top_controls(artist_filter);
                     let artists = rows()
                         .into_iter()
@@ -289,16 +368,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 5 => {
                     assert_eq!(ui.get_history_top_controls().period_key, "all");
-                    capture("top");
-                    click(&ui, if narrow { 229.0 } else { 265.0 }, 89.0);
-                    key(&ui, Key::Home.into());
+                    click(&ui, left + 35., filter_y);
+                    assert_eq!(
+                        events.borrow_mut().pop(),
+                        Some(("kind".into(), "tracks".into(), "".into()))
+                    );
+                    key(&ui, Key::Tab.into());
                     key(&ui, Key::Return.into());
+                    assert_eq!(
+                        events.borrow_mut().pop(),
+                        Some(("kind".into(), "artists".into(), "".into()))
+                    );
+                    click(&ui, left + 35., filter_y);
                     assert_eq!(
                         events.borrow_mut().pop(),
                         Some(("kind".into(), "tracks".into(), "".into()))
                     );
                     ui.set_history_top_rows(ModelRc::new(VecModel::from(rows())));
-                    check_rank_highlight(&ui);
+                    check_rank_highlight(&ui, first);
+                    ui.window().dispatch_event(WindowEvent::PointerMoved {
+                        position: LogicalPosition::new(12., 13.),
+                    });
+                    capture("top");
                     if narrow {
                         click(&ui, width as f32 - 175.0, height as f32 - 119.0);
                         assert!(!ui.get_history_top_visible(), "compact Queue covers Top");
@@ -316,7 +407,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 6 => {
-                    let (x, y) = (if narrow { 330.0 } else { 520.0 }, 145.0);
+                    let (x, y) = (if narrow { 330.0 } else { 520.0 }, first);
                     click(&ui, x, y);
                     click(&ui, x, y);
                     assert_eq!(
@@ -350,7 +441,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ui.set_initial_connection(false);
                     ui.set_reconnecting(false);
                     capture("offline-rows");
-                    click(&ui, menu_x, 145.0);
+                    click(&ui, menu_x, first);
                     capture("offline-track-menu");
                     key(&ui, Key::DownArrow.into());
                     key(&ui, Key::Return.into());
@@ -359,7 +450,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Some(("play".into(), "".into(), "rank-0".into()))
                     );
                     if narrow {
-                        click(&ui, 330.0, 145.0);
+                        click(&ui, 330.0, first);
                         key(&ui, Key::Return.into());
                         assert_eq!(
                             events.borrow_mut().pop(),
@@ -374,7 +465,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 8 => {
                     if narrow {
-                        assert!(ui.get_catalog_scroll_y() < -70.0);
+                        // ScrollView may cap each wheel tick to a fraction of its viewport.
+                        let offset = ui.get_catalog_scroll_y();
+                        if offset > -(first - toolbar + 32.) && waits.get() < 4 {
+                            waits.set(waits.get() + 1);
+                            ui.window().dispatch_event(WindowEvent::PointerScrolled {
+                                position: LogicalPosition::new(330., first),
+                                delta_x: 0.,
+                                delta_y: -540.,
+                            });
+                            return;
+                        }
+                        assert!(offset < -(first - toolbar + 27.), "offset {offset}");
                         key(&ui, Key::Return.into());
                         assert!(
                             events.borrow().is_empty(),
