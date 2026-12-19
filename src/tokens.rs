@@ -274,15 +274,6 @@ pub(crate) fn install(ui: &AppWindow, access: AccessRx, epoch: Arc<AtomicU64>) -
     let (tx, rx) = watch::channel(None::<Arc<Job>>);
     let scope = Scope { access, epoch };
     let panel = ui.global::<ApiTokens>();
-    panel.on_account_initial(|name| {
-        name.trim()
-            .chars()
-            .next()
-            .unwrap_or('?')
-            .to_uppercase()
-            .to_string()
-            .into()
-    });
     let (weak, jobs) = (ui.as_weak(), tx.clone());
     panel.on_close(move || {
         jobs.send_replace(None);

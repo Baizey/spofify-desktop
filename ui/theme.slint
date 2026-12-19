@@ -21,6 +21,24 @@ export global Theme {
     }
 }
 
+export global AccountProfile {
+    pure callback initials(string) -> string;
+}
+
+export component AccountAvatar inherits Rectangle {
+    in property <string> account;
+    border-radius: self.width / 2;
+    background: Theme.primary.with-alpha(0.18);
+    accessible-role: none;
+    Text {
+        property <string> initials: AccountProfile.initials(root.account);
+        text: self.initials == "" ? "♪" : self.initials;
+        color: Theme.primary; font-size: root.height * 0.4; font-weight: 650;
+        horizontal-alignment: center; vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
 export component Caption inherits Text {
     color: Theme.muted;
     font-size: 12px;

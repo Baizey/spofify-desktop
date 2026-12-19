@@ -19,7 +19,7 @@ use crate::api::{
 };
 
 const MAX_PLAYLISTS: usize = 100;
-const MAX_RECENT: usize = 40;
+pub(crate) const MAX_RECENT: usize = 40;
 const MAX_DETAILS: usize = 8;
 // Estimated row memory for cache eviction only. Staging and the watched
 // detail can exceed this budget without truncating rows.

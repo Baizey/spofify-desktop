@@ -1,5 +1,5 @@
 //! Playlist presentation shared by the desktop and native fixtures.
-use crate::{AppWindow, PlaylistArt};
+use crate::{AppWindow, PlaylistArt, RailDrop, RailGeometry, RailMoves, RailPlaylist, RailSlot};
 use slint::{ComponentHandle, Model, ModelNotify, ModelRc, ModelTracker};
 use std::{cell::Cell, rc::Rc};
 
@@ -74,7 +74,113 @@ fn cover_seed(id: &str) -> i32 {
     i32::from(digest(&SHA256, id.as_bytes()).as_ref()[0])
 }
 
+// Nested items use shorter rows. Painting, focus reveal, drag insertion and
+// keyboard moves must all agree on the same row and subtree boundaries.
+fn rail_slots(rows: ModelRc<RailPlaylist>, compact: bool) -> ModelRc<RailSlot> {
+    let mut slots: Vec<RailSlot> = Vec::with_capacity(rows.row_count());
+    let mut ancestors: Vec<usize> = Vec::new();
+    let mut top = 0.;
+    for (index, row) in rows.iter().enumerate() {
+        while ancestors.len() > row.depth as usize {
+            slots[ancestors.pop().unwrap()].last = index as i32 - 1;
+        }
+        let owner = ancestors.last().map_or(-1, |i| *i as i32);
+        if row.folder {
+            ancestors.push(index);
+        }
+        let pitch = if compact {
+            36.
+        } else if row.folder {
+            44.
+        } else if row.depth > 0 {
+            48.
+        } else {
+            56.
+        };
+        slots.push(RailSlot {
+            top,
+            pitch,
+            last: index as i32,
+            owner,
+        });
+        top += pitch;
+    }
+    for index in ancestors {
+        slots[index].last = slots.len() as i32 - 1;
+    }
+    ModelRc::new(slint::VecModel::from(slots))
+}
+
+// Offer each insertion gap once. Closing a group adds an independent stop
+// after its last child, then another at the enclosing level. The lifted
+// subtree contributes only the starting cursor, never a drop destination.
+fn rail_moves(rows: ModelRc<RailPlaylist>, slots: ModelRc<RailSlot>, source: i32) -> RailMoves {
+    let Some(lifted) = slots.row_data(source as usize) else {
+        return RailMoves::default();
+    };
+    let mut stops = vec![];
+    let mut last = Vec::<i32>::new();
+    let mut start = 0;
+    let drop = |index, placement: &str| RailDrop {
+        index,
+        placement: placement.into(),
+    };
+    stops.push(drop(-1, "root"));
+    for (i, row) in rows.iter().enumerate() {
+        let i = i as i32;
+        if i > source && i <= lifted.last {
+            continue;
+        }
+        let depth = row.depth as usize;
+        while last.len() > depth + 1 {
+            let end = last.pop().unwrap();
+            if end != source {
+                stops.push(drop(end, "after"));
+            }
+        }
+        if i == source {
+            start = stops.len() as i32;
+            stops.push(drop(source, ""));
+        } else {
+            if last.get(depth) != Some(&source) {
+                stops.push(drop(i, "before"));
+            }
+            if row.folder {
+                stops.push(drop(i, "inside"));
+            }
+        }
+        last.truncate(depth);
+        last.push(i);
+    }
+    for i in last.into_iter().rev() {
+        if i != source {
+            stops.push(drop(i, "after"));
+        }
+    }
+    RailMoves {
+        start,
+        stops: ModelRc::new(slint::VecModel::from(stops)),
+    }
+}
+
+fn hit_row(slots: ModelRc<RailSlot>, y: f32) -> i32 {
+    let (mut lo, mut hi) = (0, slots.row_count());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if slots.row_data(mid).is_some_and(|s| s.top <= y) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo as i32 - 1
+}
+
 pub(crate) fn install(ui: &AppWindow) {
+    let geometry = ui.global::<RailGeometry>();
+    geometry.on_layout(rail_slots);
+    geometry.on_hit_row(hit_row);
+    geometry.on_moves(rail_moves);
     ui.global::<PlaylistArt>().on_seed(|id| cover_seed(&id));
     let rows = Rc::new(VisibleRows::default());
     ui.set_visible_playlist_indices(ModelRc::from(rows.clone()));
@@ -84,6 +190,31 @@ pub(crate) fn install(ui: &AppWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_placement_skips_lifted_descendants_and_ends_after_the_root_folder() {
+        let rows = ModelRc::new(slint::VecModel::from(
+            [(0, true), (1, false), (0, true), (1, true), (2, false)]
+                .map(|(depth, folder)| RailPlaylist {
+                    depth,
+                    folder,
+                    ..Default::default()
+                })
+                .to_vec(),
+        ));
+        let slots = rail_slots(rows.clone(), false);
+        assert_eq!(hit_row(slots.clone(), 44.), 1);
+        let moves = rail_moves(rows, slots, 0);
+        let targets: Vec<_> = moves
+            .stops
+            .iter()
+            .map(|s| (s.index, s.placement.to_string()))
+            .collect();
+        assert_eq!(moves.start, 1);
+        assert!(!targets.iter().any(|(i, _)| *i == 1));
+        assert!(targets.contains(&(3, "inside".into())));
+        assert_eq!(targets.last(), Some(&(2, "after".into())));
+    }
 
     #[test]
     fn playlist_cover_seeds_are_stable() {

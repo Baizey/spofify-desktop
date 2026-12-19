@@ -2,6 +2,12 @@
 //! cancellable reads populate bounded account-scoped snapshots off the UI thread.
 #[path = "desk/rail.rs"]
 mod rail;
+#[path = "desk/rail_history.rs"]
+mod rail_history;
+#[path = "desk/rail_layout.rs"]
+mod rail_layout;
+#[path = "desk/rail_play.rs"]
+mod rail_play;
 
 use crate::{
     AppWindow, BrowseRow, HistoryTopControls, PlaylistActions, PlaylistListOffline,
@@ -78,6 +84,10 @@ enum Intent {
         op: String,
     },
     RailCreate(String, String),
+    Organize {
+        scope: String,
+        edit: rail_layout::Edit,
+    },
     Search(String),
     Row(String, usize),
     Page(String, String),
@@ -440,6 +450,20 @@ impl Desk {
             }
         });
         let (d, w) = (self.clone(), ui.as_weak());
+        ui.on_rail_edit(move |scope, op, key, value| {
+            if let Some(ui) = w.upgrade()
+                && let Some(edit) = rail_layout::Edit::parse(&op, key.into(), value.into())
+            {
+                d.submit(
+                    &ui,
+                    Intent::Organize {
+                        scope: scope.into(),
+                        edit,
+                    },
+                );
+            }
+        });
+        let (d, w) = (self.clone(), ui.as_weak());
         ui.on_search_edited(move || {
             if let Some(ui) = w.upgrade() {
                 d.submit(&ui, Intent::Search(ui.get_query().to_string()));
@@ -697,6 +721,9 @@ struct Browser {
     pending: Option<Pending>,
     edit_basis: Option<EditBasis>,
     row_editor: Option<RowEditor>,
+    rail_play: Option<rail_play::Request>,
+    layout: rail_layout::Layout,
+    layout_version: u64,
     writing: bool,
     message: String,
     error: bool,
@@ -1351,6 +1378,9 @@ impl Browser {
             pending: None,
             edit_basis: None,
             row_editor: None,
+            rail_play: None,
+            layout: Default::default(),
+            layout_version: 0,
             writing: false,
             message: String::new(),
             error: false,
@@ -1362,6 +1392,7 @@ impl Browser {
     }
 
     fn cancel(&mut self) {
+        self.rail_play = None;
         if let Some(task) = self.task.take() {
             task.abort();
         }
@@ -2087,6 +2118,7 @@ impl Browser {
         self.scoped_ui(move |ui| {
             if history_account_changed {
                 ui.set_history_leaf("recent".into());
+                ui.set_rail_week(Default::default());
                 ui.set_history_top_rows(Default::default());
                 ui.set_history_top_controls(Default::default());
             }
@@ -2458,6 +2490,7 @@ impl Browser {
         }
         self.render(render_models);
         self.finish_row_editor();
+        self.finish_rail_play();
     }
 
     fn personal_timeout(&mut self) {
@@ -2522,6 +2555,7 @@ impl Browser {
         if self.personal_due.is_some_and(|due| due <= now) {
             self.personal_due = None;
             self.row_editor = None;
+            self.rail_play = None;
             self.personal_changed(false);
         }
     }
@@ -3128,7 +3162,12 @@ impl Browser {
         }
         let offline = a.local();
         let (op, idx, val) = match i.intent {
+            Intent::Organize { scope, edit } => {
+                self.organize(&a, scope, edit);
+                return;
+            }
             Intent::Rail { id, revision, op } => {
+                self.rail_play = None;
                 self.rail_action(&a, id, &revision, &op);
                 return;
             }
@@ -3247,6 +3286,7 @@ impl Browser {
             _ => return,
         };
         self.row_editor = None;
+        self.rail_play = None;
         let row = idx.and_then(|i| self.page.rows.get(i)).cloned();
         let route = self.route.clone();
         let page = self.page.clone();
@@ -3424,7 +3464,23 @@ impl Browser {
             if let Some(selection) = selection
                 && let Some(action) = showing_action(&page, idx, selection, op == "queue")
             {
-                self.playback(Command::Playback(action));
+                let command =
+                    if idx.is_none() && op == "play" && matches!(route, Route::Playlist(_)) {
+                        let (Some(observed), Some(meta)) =
+                            (self.personal_view, page.playlist.as_ref())
+                        else {
+                            return;
+                        };
+                        Command::PlaylistPlay {
+                            observed,
+                            mode_stamp: *a.session.network_changes().borrow(),
+                            revision: meta.revision,
+                            action,
+                        }
+                    } else {
+                        Command::Playback(action)
+                    };
+                self.playback(command);
             }
             return;
         }
@@ -3794,8 +3850,10 @@ impl Browser {
                     let changed = *self.page != page;
                     self.page = Arc::new(page);
                     self.render(changed);
+                    self.finish_rail_play();
                 }
                 Err(e) => {
+                    self.rail_play = None;
                     let retiring_remote = !self.page.local_audio;
                     if retiring_remote {
                         let page = Arc::make_mut(&mut self.page);
@@ -5431,7 +5489,7 @@ mod tests {
         }
     }
 
-    fn sidebar_fixture(
+    pub(super) fn sidebar_fixture(
         route: Route,
     ) -> (
         crate::personal_bridge::PersonalHub,
@@ -5488,7 +5546,13 @@ mod tests {
             send(browser, save(stale));
             assert_eq!(browser.route, Route::Appearance);
         }
-        send(browser, save("7:1"));
+        let token = rail::fixture_revision(browser);
+        let session = browser.access.as_ref().unwrap().session.clone();
+        session.set_offline(true);
+        session.set_offline(false);
+        send(browser, save(&token));
+        assert_eq!(browser.route, Route::Appearance);
+        send(browser, save(&rail::fixture_revision(browser)));
         assert!(browser.saving_from_rail());
         assert!(browser.personal_due.is_some());
         send(browser, Intent::Navigate("history".into()));
@@ -6530,6 +6594,7 @@ pub fn start(
             let mut b = Browser::new(window, epoch, shown, engine, results, art, pins);
             let initial = access.borrow_and_update().clone();
             let mut personal_updates = initial.as_ref().map(|a| a.personal.changes());
+            b.layout.bind(initial.as_ref());
             b.access_changed(initial);
             b.refresh_rail();
             let mut availability = tokio::time::interval(Duration::from_secs(2));
@@ -6542,7 +6607,15 @@ pub fn start(
             let mut top_local = TopLocalPlayback::default();
             let mut scan_top = false;
             let mut zone = history_calendar::Zone::device();
+            let mut week = rail_history::Week::default();
+            let mut active_playlist = None;
             loop {
+                week.sync(&b, &zone);
+                let selected = b.rail_selection();
+                if selected != active_playlist.as_deref() {
+                    active_playlist = selected.map(str::to_owned);
+                    b.refresh_rail();
+                }
                 let leaf = (b.route == Route::History).then(|| history_calendar::Leaf::parse(&top_visibility.borrow_and_update())).flatten();
                 let top = leaf.is_some();
                 recent.update(b.access.as_ref().filter(|_| b.route == Route::History));
@@ -6570,6 +6643,7 @@ pub fn start(
                         if b.access.as_ref().map(|a| a.epoch) != next.as_ref().map(|a| a.epoch) {
                             personal_updates = next.as_ref().map(|a| a.personal.changes());
                         }
+                        b.layout.bind(next.as_ref());
                         b.access_changed(next);
                         b.refresh_rail();
                     },
@@ -6578,6 +6652,7 @@ pub fn start(
                     Ok(())=pin_updates.changed()=>b.pins_changed(pin_updates.borrow_and_update().clone()),
                     Some(u)=updates.recv()=>b.result(u),
                     Ok(())=top_visibility.changed()=>{},
+                    result=b.layout.wait()=>b.layout_changed(result),
                     result=calendar.wait()=>calendar.complete(result),
                     records=top_downloads.wait()=>top_downloads.complete(records),
                     result=top_local.wait()=>{

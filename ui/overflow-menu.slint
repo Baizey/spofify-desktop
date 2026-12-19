@@ -8,11 +8,16 @@ export global ActionCopy {
             : action == "open-album" ? "Open album" : action == "open-artist" ? "Open artist"
             : action == "album" ? "Album" : action == "artist" ? "Artist" : action == "rename" ? "Rename"
             : action == "rules" ? "Edit rules" : action == "delete" ? "Delete" : action == "new-manual" ? "New playlist"
-            : action == "new-rules" ? "New rules playlist" : action;
+            : action == "new-rules" ? "New rules playlist" : action == "new-folder" ? "New folder"
+            : action == "subfolder" ? "New subfolder" : action == "rename-folder" ? "Rename folder"
+            : action == "dissolve" ? "Dissolve folder" : action == "move-to" ? "Move to…"
+            : action == "reorder" ? "Reorder" : action == "undo-layout" ? "Undo sidebar change" : action;
     }
     public pure function mark(action: string) -> string {
         return action == "play" ? "▶" : action == "queue" ? "≡" : action == "add" ? "+" : action == "save" || self.offline-toggle(action) ? "↓"
-            : action == "remove" || action == "delete" ? "−"
+            : action == "new-folder" || action == "subfolder" || action == "move-to" ? "folder"
+            : action == "reorder" ? "≡" : action == "rename-folder" ? "rename" : action == "undo-layout" ? "←"
+            : action == "remove" || action == "delete" || action == "dissolve" ? "−"
             : action == "album" || action == "open-album" ? "◎"
             : action == "artist" || action == "open-artist" ? "◉" : "";
     }
@@ -20,7 +25,7 @@ export global ActionCopy {
         return action == "pin-playlist" || action == "unpin-playlist";
     }
     public pure function separates(previous: string, action: string) -> bool {
-        return action == "delete" || self.offline-toggle(previous) || self.offline-toggle(action);
+        return action == "delete" || action == "dissolve" || action == "reorder" || self.offline-toggle(previous) || self.offline-toggle(action);
     }
 }
 
@@ -96,7 +101,9 @@ export component OverflowMenu inherits Rectangle {
         width: root.wheel-scroll ? root.scroll-window-width : root.menu-width;
         height: root.wheel-scroll ? root.window-height : items.preferred-height;
         property <length> panel-x: root.align-menu-left ? 0px : root.width - root.menu-width;
-        property <length> panel-y: self.open-above ? -items.preferred-height - 4px : root.height + 4px;
+        property <length> panel-y: root.context-only && root.window-height > 0px
+            ? clamp(root.anchor-y, 4px, max(4px, root.window-height - items.preferred-height - 4px)) - root.anchor-y
+            : self.open-above ? -items.preferred-height - 4px : root.height + 4px;
         property <bool> open-above: root.window-height > 0px
             && root.anchor-y + root.height + 4px + items.preferred-height > root.window-height
             && root.anchor-y > root.window-height - root.anchor-y - root.height;

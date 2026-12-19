@@ -406,6 +406,18 @@ impl PersonalAccess {
         state.cache.projection(route)
     }
 
+    pub(crate) fn admits_playlist_play(&self, observed: Status, id: &str, revision: u64) -> bool {
+        self.read(|now, replica| {
+            now.epoch == observed.epoch
+                && now.generation == observed.generation
+                && now.interruption == observed.interruption
+                && now.link == Link::Ready
+                && replica.current_detail(id).is_some_and(|detail| {
+                    detail.summary.revision == revision && detail.summary.capabilities.play
+                })
+        })
+    }
+
     pub(crate) fn can_play_shared_playlist(&self, epoch: u64, id: &str) -> bool {
         let state = self.state.lock().expect("personal state");
         state.status.epoch == epoch
@@ -457,6 +469,29 @@ impl PersonalAccess {
         }
         let state = self.state.lock().expect("personal state");
         state.status.generation == generation && state.download_basis(epoch, id) == Some(&basis)
+    }
+
+    /// Capture the three retained play windows together. Parse timestamps and
+    /// group events outside the reducer lock, including in Work offline.
+    pub(crate) fn history_plays(&self, access: &Access) -> Option<HistoryPlays> {
+        let state = self.state.lock().expect("personal state");
+        let binding = state.cache_binding.as_ref()?;
+        if state.status.epoch != access.epoch
+            || !binding.local(access.epoch)
+            || !binding.session.same_grant(&access.session)
+        {
+            return None;
+        }
+        Some(HistoryPlays {
+            version: *self.changed.borrow(),
+            live: !access.offline
+                && state.status.link == Link::Ready
+                && binding.network(access.epoch),
+            snapshot: state.cache.snapshot.clone(),
+            recent: state.cache.history_recent.items.clone(),
+            local: state.cache.local_recent.clone(),
+            local_omitted_at: state.cache.local_omitted_at,
+        })
     }
 
     /// Observe the same known-clear marker as Recent, including Work offline.
@@ -1116,6 +1151,16 @@ impl PersonalAccess {
     fn signal(&self) {
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
     }
+}
+
+#[derive(Default)]
+pub(crate) struct HistoryPlays {
+    pub version: u64,
+    pub live: bool,
+    pub snapshot: Option<Arc<crate::personal::Snapshot>>,
+    pub recent: Option<Arc<Vec<crate::api::library::HistoryEntry>>>,
+    pub local: Arc<Vec<crate::api::library::HistoryEntry>>,
+    pub local_omitted_at: Option<i64>,
 }
 
 pub(crate) struct BrowseView {

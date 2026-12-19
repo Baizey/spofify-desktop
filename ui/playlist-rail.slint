@@ -1,0 +1,433 @@
+import { ScrollView } from "std-widgets.slint";
+import { Action, Caption, Cover, Divider, Theme } from "theme.slint";
+import { Glyph } from "icon.slint";
+import { OverflowMenu } from "overflow-menu.slint";
+import { RailDialog, RailDestination } from "rail-dialog.slint";
+import { PlaylistListIndicator, PlaylistListOffline, PlaylistOfflineMark } from "playlist-list-offline.slint";
+
+export global PlaylistArt {
+    pure callback seed(string) -> int;
+    private property <image> empty;
+    // Keep this palette in stable order: it maps playlist IDs, not list positions.
+    private property <[image]> covers: [
+        @image-url("../assets/playlist-covers/drive.png"),
+        @image-url("../assets/playlist-covers/tide.png"),
+        @image-url("../assets/playlist-covers/eclipse.png"),
+        @image-url("../assets/playlist-covers/forest.png"),
+        @image-url("../assets/playlist-covers/waves.png"),
+        @image-url("../assets/playlist-covers/shapes.png"),
+        @image-url("../assets/playlist-covers/orbit.png"),
+        @image-url("../assets/playlist-covers/peaks.png"),
+    ];
+    public pure function placeholder(id: string) -> image {
+        return id == "" ? PlaylistArt.empty : PlaylistArt.covers[mod(PlaylistArt.seed(id), PlaylistArt.covers.length)];
+    }
+}
+
+export struct RailPlaylist {
+    key: string, id: string, title: string, count: string, revision: string,
+    actions: [string], offline: PlaylistListOffline, depth: int, folder: bool,
+    expanded: bool, contains-active: bool, folder-path: string,
+}
+export struct RailSlot { top: length, pitch: length, last: int, owner: int }
+export struct RailDrop { index: int, placement: string }
+export struct RailMoves { stops: [RailDrop], start: int }
+export global RailGeometry {
+    pure callback layout([RailPlaylist], bool) -> [RailSlot];
+    pure callback hit-row([RailSlot], length) -> int;
+    pure callback moves([RailPlaylist], [RailSlot], int) -> RailMoves;
+}
+
+component PlaylistLeaf inherits TouchArea {
+    in property <RailPlaylist> entry;
+    in property <string> scope;
+    in property <bool> current;
+    in property <bool> dense;
+    in property <bool> lifted;
+    in property <bool> destination;
+    in property <bool> organizing;
+    in property <bool> editable;
+    in property <length> window-height;
+    in property <int> focus-request;
+    in property <string> focus-key;
+    callback activated(string);
+    callback shortcut(KeyEvent) -> bool;
+    callback drag(length, length, bool);
+    callback cancel();
+    callback focused();
+    private property <length> indent: min(root.entry.depth, root.dense ? 3 : 4) * (root.dense ? 8px : 12px);
+    private property <bool> with-count: !root.dense && root.entry.count != "" && !root.entry.folder;
+    private property <length> status-width: root.entry.folder ? 31px : root.entry.offline.mark == PlaylistOfflineMark.None
+        ? 0px : root.entry.offline.percent == "" ? 18px : 34px;
+    private property <color> ink: root.current || root.destination ? Theme.primary : Theme.text;
+    private property <string> identity: root.scope + "|" + root.entry.key + "|" + root.entry.revision;
+    private property <string> pressed-on;
+    private property <string> previous;
+    private property <bool> double-ready;
+    private property <bool> dragging;
+    private property <bool> pointer-focus;
+    private property <bool> focused-by-key: keys.has-focus && !root.pointer-focus;
+    private property <string> details: root.entry.folder ? root.entry.count + (root.entry.count == "1" ? " playlist" : " playlists")
+        : root.entry.count == "" ? root.entry.offline.description : root.entry.offline.description == "" ? root.entry.count
+        : root.entry.count + ", " + root.entry.offline.description;
+    accessible-role: button;
+    accessible-label: root.entry.title;
+    accessible-description: root.lifted ? "Lifted, " + root.details : root.details;
+    accessible-enabled: root.enabled;
+    accessible-checkable: !root.entry.folder;
+    accessible-checked: root.current;
+    accessible-expandable: root.entry.folder;
+    accessible-expanded: root.entry.expanded;
+    accessible-action-default => { if root.enabled { root.activate(); } }
+    mouse-cursor: root.lifted ? MouseCursor.grabbing : MouseCursor.pointer;
+    function activate() { root.activated(root.entry.folder ? "toggle" : "open"); }
+    function take-focus() { root.pointer-focus = false; keys.focus(); root.focused(); }
+    function context() { root.take-focus(); menu.open-menu(); }
+    changed focus-request => { if self.enabled && self.focus-key == self.entry.key { self.take-focus(); } }
+    changed height => { if keys.has-focus { root.focused(); } }
+    changed current => { if root.current && !root.organizing { root.focused(); } }
+    init => { if root.current { root.focused(); } }
+    changed identity => {
+        if self.dragging { self.cancel(); }
+        self.previous = ""; self.pressed-on = ""; self.dragging = false;
+    }
+    changed lifted => {
+        if !self.lifted && self.dragging { self.pressed-on = ""; }
+    }
+    pointer-event(event) => {
+        if event.kind == PointerEventKind.cancel {
+            root.pressed-on = ""; root.dragging = false; root.cancel();
+        } else if event.kind == PointerEventKind.down {
+            root.cancel(); root.dragging = false;
+            if event.button == PointerEventButton.right { root.context(); }
+            else if event.button == PointerEventButton.left {
+                root.pressed-on = root.identity; root.pointer-focus = true; keys.focus();
+            }
+        } else if root.pressed-on == root.identity && root.editable {
+            if event.kind == PointerEventKind.move && root.pressed && (root.dragging
+                || abs(root.mouse-y - root.pressed-y) > 6px || abs(root.mouse-x - root.pressed-x) > 6px) {
+                root.dragging = true; root.previous = "";
+                root.drag(root.mouse-x, root.mouse-y, false);
+            } else if event.kind == PointerEventKind.up && root.dragging {
+                root.drag(root.mouse-x, root.mouse-y, true);
+            }
+        }
+    }
+    clicked => {
+        if root.dragging || root.pressed-on != root.identity { return; }
+        root.double-ready = root.previous == root.identity;
+        root.previous = root.identity;
+        // Slint sends the second click before double-clicked. Defer by a single
+        // tick so it cannot reopen the detail and invalidate its Play request.
+        open-tick.running = true;
+    }
+    double-clicked => {
+        if !root.double-ready || root.dragging || root.pressed-on != root.identity { return; }
+        open-tick.running = false; root.previous = "";
+        if !root.entry.folder { root.activated("play"); }
+    }
+    open-tick := Timer {
+        interval: 1ms; running: false;
+        triggered => { self.running = false; if root.enabled && root.previous == root.identity { root.activate(); } }
+    }
+    keys := FocusScope {
+        enabled: root.enabled; focus-on-click: false;
+        focus-gained(reason) => {
+            if reason == FocusReason.tab-navigation { root.pointer-focus = false; }
+            root.focused();
+        }
+        focus-lost(reason) => { if root.lifted { root.cancel(); } }
+        key-pressed(event) => {
+            if root.shortcut(event) { return accept; }
+            if event.repeat { return reject; }
+            if event.text == Key.Menu || (event.modifiers.shift && event.text == Key.F10) { root.context(); return accept; }
+            if event.text == Key.Return || event.text == Key.Space { root.activate(); return accept; }
+            return reject;
+        }
+    }
+    if root.entry.depth > 0: Divider {
+        x: root.indent - (root.dense ? 6px : 8px); y: 0px;
+        width: 1px; height: parent.height; background: Theme.line;
+    }
+    face := Rectangle {
+        x: root.indent; y: 0px; height: parent.height; width: parent.width - self.x;
+        background: root.destination ? Theme.primary.with-alpha(0.20) : root.current ? Theme.primary.with-alpha(0.12)
+            : (root.has-hover && !root.organizing) || root.focused-by-key ? Theme.raised : transparent;
+        border-radius: Theme.control-radius; opacity: root.lifted ? 0.55 : 1;
+        border-width: root.destination || root.focused-by-key ? 2px : 0px;
+        border-color: root.destination ? Theme.primary : Theme.tertiary;
+        property <length> pad: root.dense ? 4px : 6px;
+        property <length> side: root.dense ? 26px : root.entry.depth > 0 ? 34px : 40px;
+        if !root.entry.folder: Cover {
+            x: face.pad; y: (parent.height - self.height) / 2;
+            width: face.side; height: self.width; artwork: PlaylistArt.placeholder(root.entry.id);
+        }
+        if root.entry.folder: Path {
+            x: face.pad; y: (parent.height - self.height) / 2; width: 12px; height: self.width;
+            viewbox-width: 14; viewbox-height: 14; stroke: Theme.subtle; stroke-width: 1.4px;
+            commands: root.entry.expanded ? "M2 5L7 10L12 5" : "M5 2L10 7L5 12";
+        }
+        if root.entry.folder: Glyph {
+            x: face.pad + (root.dense ? 15px : 20px); y: (parent.height - self.height) / 2;
+            width: root.dense ? 16px : 19px; height: self.width;
+            ink: root.current || root.destination ? Theme.primary : Theme.tertiary;
+            name: root.entry.expanded ? "folder-open" : "folder";
+        }
+        name := Text {
+            x: face.pad + (root.entry.folder ? (root.dense ? 36px : 47px) : face.side + (root.dense ? 6px : 8px));
+            y: 0px; height: parent.height - (root.with-count ? 16px : 0px);
+            width: max(0px, parent.width - self.x - root.status-width - 5px);
+            text: root.entry.title; font-size: root.dense ? 12px : 13px;
+            font-weight: 600; color: root.ink; overflow: elide; vertical-alignment: center; accessible-role: none;
+        }
+        if root.with-count: Caption {
+            x: name.x; y: parent.height / 2 + 1px; height: 16px; width: name.width;
+            text: root.entry.count; font-size: 11px; accessible-role: none;
+        }
+        if root.entry.folder: Caption {
+            x: parent.width - self.width - face.pad; y: 0px; height: parent.height; width: root.status-width;
+            horizontal-alignment: right; text: root.entry.count; font-size: 11px; accessible-role: none;
+        }
+        if !root.entry.folder && root.status-width > 0px: PlaylistListIndicator {
+            x: parent.width - self.width - 4px; y: 0px; width: root.status-width; height: parent.height;
+            status: root.entry.offline;
+        }
+    }
+    menu := OverflowMenu {
+        x: parent.width; y: 0px; width: 0px; height: parent.height; context-only: true;
+        label: "Actions for " + root.entry.title; item-context: root.entry.title;
+        context-key: root.identity; actions: root.entry.actions;
+        window-height: root.window-height; align-menu-left: true;
+        action(op) => { if root.enabled { root.activated(op); } }
+    }
+}
+
+export component PlaylistRail inherits Rectangle {
+    in property <[RailPlaylist]> rows;
+    in property <[RailDestination]> destinations;
+    in property <int> count;
+    in property <string> scope;
+    in property <string> active;
+    in property <bool> online;
+    in property <bool> undoable;
+    in property <bool> locked;
+    in property <bool> dense;
+    in property <length> window-height;
+    in property <length> left-inset;
+    in property <length> right-inset;
+    in-out property <bool> expanded: true;
+    callback playlist-action(string, string, string);
+    callback edit(string, string, string);
+    private property <bool> editable: root.scope != "" && !root.locked;
+    private property <[RailSlot]> slots: RailGeometry.layout(root.rows, root.dense);
+    private property <int> source: -1;
+    private property <int> target: -1;
+    private property <string> where;
+    private property <string> captured;
+    private property <bool> keyboard;
+    private property <RailMoves> moves;
+    private property <int> cursor;
+    private property <length> pointer-y;
+    private property <length> pointer-x;
+    private property <string> focus-key;
+    private property <int> focus-serial;
+    private property <string> restore;
+    private property <bool> active-move: root.source >= 0 && root.source < root.rows.length && root.editable && root.scope == root.captured;
+    private property <bool> show-create: root.online || root.editable;
+    out property <length> minimum: heading.height + list-gap + min(root.rows.length, 2) * (root.dense ? 36px : 56px);
+    private property <length> list-gap: root.dense ? 4px : 6px;
+    public function take-focus() { heading.take-focus(); }
+    public function cancel() -> bool {
+        let was = root.source >= 0;
+        root.source = -1; root.target = -1; root.where = ""; root.keyboard = false;
+        return was;
+    }
+    changed active => { if self.active != "" { self.expanded = true; } }
+    changed expanded => { root.cancel(); }
+    changed rows => { root.cancel(); }
+    changed locked => { root.cancel(); }
+    changed dense => { root.cancel(); }
+    changed scope => {
+        root.cancel();
+        if root.editable && root.restore != "" { root.focus-key = root.restore; root.focus-serial += 1; root.restore = ""; }
+    }
+    function reveal(index: int) {
+        if index < 0 || index >= root.slots.length || list.visible-height <= 0px { return; }
+        let slot = root.slots[index];
+        if slot.top < -list.content-y { list.content-y = -slot.top; }
+        else if slot.top + slot.pitch - 4px > -list.content-y + list.visible-height {
+            list.content-y = min(0px, list.visible-height - slot.top - slot.pitch + 4px);
+        }
+    }
+    function focus-row(index: int) {
+        if index < 0 || index >= root.rows.length { return; }
+        root.focus-key = root.rows[index].key; root.focus-serial += 1; root.reveal(index);
+    }
+    function submit(op: string, key: string, value: string) {
+        if !root.editable { return; }
+        root.restore = key;
+        if op == "new-folder" { root.expanded = true; if key == "" { list.content-y = 0px; } }
+        root.edit(op, key, value);
+    }
+    function begin(index: int, keyboard: bool) {
+        if !root.editable { return; }
+        root.source = index; root.target = index; root.where = "";
+        root.captured = root.scope; root.keyboard = keyboard;
+        if keyboard {
+            root.moves = RailGeometry.moves(root.rows, root.slots, index);
+            root.cursor = root.moves.start;
+        }
+    }
+    function command(index: int, op: string) {
+        let row = root.rows[index];
+        if op == "reorder" { root.begin(index, true); }
+        else if op == "subfolder" || op == "rename-folder" || op == "move-to" {
+            dialog.open(op == "subfolder" ? "new-folder" : op, row.key, row.title, row.folder-path);
+        } else if row.folder { root.submit(op, row.key, ""); }
+        else { root.playlist-action(row.id, row.revision, op); }
+    }
+    function place() {
+        if !root.active-move || root.where == "" { root.cancel(); return; }
+        let from = root.rows[root.source].key;
+        let to = root.target < 0 ? "" : root.rows[root.target].key;
+        let op = root.where;
+        root.cancel();
+        root.submit(op, from, to);
+        if op == "inside" { root.restore = to; }
+    }
+    function aim(index: int, op: string) {
+        root.target = index;
+        root.where = index >= root.source && index <= root.slots[root.source].last ? "" : op;
+    }
+    function track() {
+        root.where = "";
+        if !root.active-move || root.pointer-x < 0px || root.pointer-x >= root.width { return; }
+        if root.pointer-y < 0px {
+            if root.pointer-y >= -list.y { root.aim(-1, "root"); }
+            return;
+        }
+        if root.pointer-y >= list.visible-height { return; }
+        let y = root.pointer-y - list.content-y;
+        let i = RailGeometry.hit-row(root.slots, y);
+        if i < 0 { return; }
+        if y >= list.content-height { root.aim(-1, "root"); return; }
+        let at = (y - root.slots[i].top) / root.slots[i].pitch;
+        root.aim(i, root.rows[i].folder && at > 0.22 && at < 0.78 ? "inside" : at < 0.5 ? "before" : "after");
+    }
+    function key(index: int, event: KeyEvent) -> bool {
+        if !root.editable { return false; }
+        if root.active-move {
+            if event.text == Key.Escape || event.text == Key.Tab || event.text == Key.Backtab {
+                root.cancel(); return event.text == Key.Escape;
+            }
+            if event.text == Key.Return || event.text == Key.Space { if !event.repeat { root.place(); } return true; }
+            let last = root.moves.stops.length - 1;
+            if last < 0 { return true; }
+            if event.text == Key.DownArrow || event.text == Key.UpArrow || event.text == Key.Home || event.text == Key.End {
+                root.cursor = event.text == Key.Home ? 0 : event.text == Key.End ? last
+                    : clamp(root.cursor + (event.text == Key.DownArrow ? 1 : -1), 0, last);
+                let stop = root.moves.stops[root.cursor];
+                root.aim(stop.index, stop.placement);
+                if stop.index >= 0 { root.reveal(root.where == "after" ? root.slots[stop.index].last : stop.index); }
+            }
+            return true;
+        }
+        if event.text == Key.Space { if !event.repeat { root.begin(index, true); } return true; }
+        if event.modifiers.control && (event.text == "z" || event.text == "Z") && root.undoable {
+            if !event.repeat { root.submit("undo-layout", "", ""); } return true;
+        }
+        if event.text == Key.DownArrow || event.text == Key.UpArrow || event.text == Key.Home || event.text == Key.End {
+            root.focus-row(event.text == Key.Home ? 0 : event.text == Key.End ? root.rows.length - 1
+                : index + (event.text == Key.DownArrow ? 1 : -1)); return true;
+        }
+        if event.text == Key.RightArrow || event.text == Key.LeftArrow {
+            let right = event.text == Key.RightArrow;
+            if root.rows[index].folder && root.rows[index].expanded != right {
+                if !event.repeat { root.command(index, "toggle"); }
+            } else if !right { root.focus-row(root.slots[index].owner); }
+            else if root.slots[index].last > index { root.focus-row(index + 1); }
+            return true;
+        }
+        return false;
+    }
+    Timer {
+        interval: 35ms;
+        running: root.active-move && !root.keyboard && root.pointer-y >= 0px && root.pointer-y < list.visible-height
+            && (root.pointer-y < 18px || root.pointer-y > list.visible-height - 18px);
+        triggered => { list.scroll-by(root.pointer-y < 18px ? 9px : -9px); root.track(); }
+    }
+    heading := Action {
+        x: root.left-inset; y: 0px; width: root.width - self.x - root.right-inset - (root.show-create ? create.width + 4px : 0px);
+        height: root.dense ? 29px : 36px; leading: true; leading-inset: root.dense ? 3px : 5px;
+        icon: "playlist-list"; text: "Playlists"; min-width: 0px; quiet: true; label-font-size: root.dense ? 12px : 14px;
+        glyph-size: root.dense ? 14px : 18px; pointer-focus-visible: false;
+        enabled: !root.locked; accessible-expandable: true; accessible-expanded: root.expanded;
+        selected: root.where == "root" || (!root.expanded && root.active != "");
+        accessible-label: "Playlists";
+        clicked => { root.expanded = !root.expanded; }
+        if !root.dense && root.count > 0: Caption {
+            x: 116px; y: 0px; width: max(0px, parent.width - self.x - 19px); height: parent.height;
+            font-size: 11px; text: root.count; accessible-role: none;
+        }
+        Path {
+            x: parent.width - 18px; y: (parent.height - 14px) / 2; width: 14px; height: 14px;
+            viewbox-width: 14; viewbox-height: 14; stroke: Theme.subtle; stroke-width: 1.4px;
+            commands: root.expanded ? "M2 5L7 10L12 5" : "M5 2L10 7L5 12";
+        }
+    }
+    create := OverflowMenu {
+        x: root.width - root.right-inset - self.width; y: 0px; width: 26px; height: heading.height;
+        visible: root.show-create && !root.locked;
+        closed-icon: "+"; label: "Create playlist"; align-menu-left: true; window-height: root.window-height;
+        context-key: root.scope;
+        actions: !root.editable ? ["new-manual", "new-rules"]
+            : root.online ? (root.undoable ? ["new-manual", "new-rules", "new-folder", "undo-layout"] : ["new-manual", "new-rules", "new-folder"])
+            : root.undoable ? ["new-folder", "undo-layout"] : ["new-folder"];
+        action(op) => {
+            if op == "new-folder" { dialog.open(op, "", "", ""); }
+            else if op == "undo-layout" { root.submit(op, "", ""); }
+            else { root.playlist-action("", "", op); }
+        }
+    }
+    dialog := RailDialog {
+        x: 0px; y: 0px; width: 0px; height: 0px; window-height: root.window-height;
+        destinations: root.destinations; scope: root.scope;
+        submitted(op, key, value) => { root.submit(op, key, value); }
+    }
+    list := ScrollView {
+        x: 0px; y: heading.height + root.list-gap; width: parent.width; height: max(0px, parent.height - self.y);
+        visible: root.expanded && root.rows.length > 0;
+        accessible-role: AccessibleRole.list; accessible-label: "Playlists"; accessible-item-count: root.rows.length;
+        horizontal-scrollbar-policy: always-off; mouse-drag-pan-enabled: false;
+        content-width: self.visible-width;
+        content-height: root.slots.length == 0 ? 0px : root.slots[root.slots.length - 1].top + root.slots[root.slots.length - 1].pitch;
+        function scroll-by(delta: length) { self.content-y = clamp(self.content-y + delta, min(0px, self.visible-height - self.content-height), 0px); }
+        changed content-height => { self.scroll-by(0px); }
+        changed visible-height => { self.scroll-by(0px); }
+        for row[i] in root.rows: PlaylistLeaf {
+            x: root.left-inset; y: root.slots[i].top; height: root.slots[i].pitch - 4px;
+            width: list.visible-width - self.x - (list.content-height > list.visible-height ? 15px : root.right-inset);
+            entry: row; scope: root.scope; current: row.folder ? row.contains-active && !row.expanded : root.active != "" && row.id == root.active;
+            enabled: list.visible && !root.locked; dense: root.dense; editable: root.editable;
+            focus-request: root.focus-serial; focus-key: root.focus-key; window-height: root.window-height;
+            lifted: root.active-move && i == root.source; organizing: root.active-move;
+            destination: root.active-move && root.target == i && root.where == "inside";
+            focused => { root.reveal(i); }
+            activated(op) => { root.command(i, op); }
+            shortcut(event) => { return root.key(i, event); }
+            cancel => { root.cancel(); }
+            drag(x, y, release) => {
+                if !root.active-move && !release { root.begin(i, false); }
+                if !root.active-move || root.source != i { return; }
+                root.pointer-x = self.x + x; root.pointer-y = list.content-y + self.y + y;
+                root.track(); if release { root.place(); }
+            }
+        }
+        if root.active-move && root.target >= 0 && (root.where == "before" || root.where == "after"): Rectangle {
+            property <RailSlot> slot: root.slots[root.where == "before" ? root.target : root.slots[root.target].last];
+            x: root.left-inset + min(4, root.rows[root.target].depth) * (root.dense ? 8px : 12px);
+            y: max(0px, self.slot.top + (root.where == "before" ? 0px : self.slot.pitch) - 3px);
+            width: list.visible-width - self.x - root.right-inset; height: 2px; background: Theme.primary; accessible-role: none;
+        }
+    }
+}

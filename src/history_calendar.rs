@@ -82,7 +82,7 @@ impl Zone {
         &self.wire
     }
 
-    fn date(&self, now: DateTime<Utc>) -> NaiveDate {
+    pub(crate) fn date(&self, now: DateTime<Utc>) -> NaiveDate {
         match self.clock {
             Clock::Iana(zone) => now.with_timezone(&zone).date_naive(),
             Clock::Fixed(zone) => now.with_timezone(&zone).date_naive(),

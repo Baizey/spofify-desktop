@@ -1,0 +1,157 @@
+import { Action, Theme } from "theme.slint";
+
+export struct RailDay {
+    name: string, initial: string, value: string, fraction: float,
+}
+export struct RailWeek {
+    days: [RailDay], value: string, description: string,
+}
+
+// One tab stop and one activation target. The outer area observes movement
+// over the plot while Action handles pointer, keyboard and accessibility.
+component WeekChart inherits TouchArea {
+    in property <RailWeek> week;
+    in property <bool> dense;
+    callback chosen();
+    callback focused();
+    private property <length> inset: root.dense ? 4px : 6px;
+    private property <length> gap: root.dense ? 4px : 6px;
+    private property <length> pitch: (root.width - 2 * root.inset + root.gap) / 7;
+    private property <length> plot-y: root.dense ? 17px : 28px;
+    private property <length> plot-height: root.dense ? 34px : 56px;
+    private property <int> column: floor((root.mouse-x - root.inset) / root.pitch);
+    private property <bool> on-day: root.enabled && root.has-hover
+        && root.mouse-y >= root.plot-y && root.mouse-y < root.plot-y + root.plot-height
+        && root.column >= 0 && root.column < root.week.days.length
+        && root.mouse-x < root.inset + (root.column + 1) * root.pitch - root.gap;
+    mouse-cursor: MouseCursor.pointer;
+    Action {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        enabled: root.enabled; quiet: true; min-width: 0px; pointer-focus-visible: false;
+        accessible-label: "Recent history";
+        accessible-description: root.week.description;
+        clicked => { root.chosen(); }
+        changed has-focus => { if self.has-focus { root.focused(); } }
+        readout := Text {
+            x: root.inset; y: root.dense ? 1px : 4px; height: root.dense ? 14px : 20px;
+            width: max(0px, amount.x - self.x - 3px);
+            text: root.on-day ? root.week.days[root.column].name : "Last 7 days";
+            font-size: root.dense ? 10px : 11px; color: Theme.muted;
+            vertical-alignment: center; overflow: elide; accessible-role: none;
+        }
+        amount := Text {
+            x: parent.width - root.inset - self.width; y: readout.y - (root.dense ? 0px : 1px); height: readout.height;
+            width: self.preferred-width;
+            text: root.on-day ? root.week.days[root.column].value : root.week.value == "" ? "—" : root.week.value;
+            font-size: root.dense ? 11px : 14px; font-weight: 650; letter-spacing: -0.5px;
+            color: Theme.primary; vertical-alignment: center; accessible-role: none;
+        }
+        for day[i] in root.week.days: Rectangle {
+            x: root.inset + i * root.pitch; y: root.plot-y;
+            width: root.pitch - root.gap; height: root.plot-height;
+            property <bool> hovered: root.on-day && root.column == i;
+            property <length> baseline: self.height - (root.dense ? 12px : 19px);
+            if day.fraction > 0: Rectangle {
+                x: 0px; y: parent.baseline - self.height; width: parent.width;
+                height: max(2px, parent.baseline * day.fraction);
+                border-top-left-radius: 3px; border-top-right-radius: 3px;
+                border-bottom-left-radius: 1px; border-bottom-right-radius: 1px;
+                background: parent.hovered || i == 6 ? Theme.primary : #38685c;
+                accessible-role: none;
+            }
+            // No bar for zero. A dash distinguishes missing coverage from zero.
+            if day.value == "—": Text {
+                x: 0px; width: parent.width; height: 12px; y: parent.baseline - self.height;
+                text: "—"; horizontal-alignment: center; vertical-alignment: center;
+                color: Theme.subtle; font-size: 10px; accessible-role: none;
+            }
+            Text {
+                x: 0px; y: parent.height - self.height; height: root.dense ? 10px : 14px; width: parent.width;
+                text: day.initial; color: parent.hovered ? Theme.primary : Theme.muted;
+                font-size: root.dense ? 9px : 10px; horizontal-alignment: center;
+                vertical-alignment: center; accessible-role: none;
+            }
+        }
+    }
+}
+
+export component RailHistory inherits Rectangle {
+    in property <string> kind;
+    in property <string> leaf: "recent";
+    in property <bool> locked;
+    in property <bool> compact;
+    in property <bool> short;
+    in property <RailWeek> week;
+    callback chosen(string);
+    callback focused(length, length);
+    public function take-focus() { heading.take-focus(); }
+
+    private property <bool> dense: root.compact || root.short;
+    private property <bool> current: root.kind == "history" || root.kind == "recent";
+    private property <bool> expanded: false;
+    private property <length> face-y: heading.height + 6px;
+    private property <length> face-height: root.dense ? 54px : 88px;
+    changed current => { if !root.current { root.expanded = false; } }
+    height: root.face-y + root.face-height;
+    horizontal-stretch: 1;
+    heading := Action {
+        x: 0px; y: 0px; width: parent.width; height: root.dense ? 29px : 36px;
+        text: "History"; leading: true; quiet: true; min-width: 0px;
+        leading-inset: clock.x + clock.width + 7px;
+        label-font-size: root.dense ? 12px : 14px;
+        enabled: !root.locked; selected: root.current && !root.expanded;
+        accessible-expandable: true; accessible-expanded: root.expanded;
+        accessible-description: root.current ? "Current section" : "";
+        pointer-focus-visible: false;
+        clicked => { root.expanded = !root.expanded; }
+        changed has-focus => { if self.has-focus { root.focused(self.y, self.height); } }
+        clock := Path {
+            x: root.dense ? 3px : 5px; y: (parent.height - self.height) / 2;
+            width: root.dense ? 14px : 18px; height: self.width; viewbox-width: 24; viewbox-height: 24;
+            commands: "M2 5v6h6M2.6 10a9.5 9.5 0 1 1 1.9 8M12 7v5l3 2";
+            stroke: heading.selected ? Theme.primary : Theme.text;
+            stroke-width: 1.4px; accessible-role: none;
+        }
+        Path {
+            x: parent.width - 18px; y: (parent.height - self.height) / 2;
+            width: 14px; height: self.width; viewbox-width: 14; viewbox-height: 14;
+            commands: root.expanded ? "M2,5 L7,10 L12,5" : "M5,2 L10,7 L5,12";
+            stroke: Theme.subtle; stroke-width: 1.4px; accessible-role: none;
+        }
+    }
+    if !root.expanded: WeekChart {
+        x: 0px; y: root.face-y; width: parent.width; height: root.face-height;
+        enabled: !root.locked; week: root.week; dense: root.dense;
+        focused => { root.focused(self.y, self.height); }
+        chosen => {
+            // The chart is about to leave the focus chain.
+            if self.has-hover { heading.take-pointer-focus(); } else { heading.take-focus(); }
+            root.expanded = true;
+            root.chosen("recent");
+        }
+    }
+    if root.expanded: Rectangle {
+        x: 0px; y: root.face-y; width: parent.width; height: root.face-height;
+        for item[i] in [
+            { id: "recent", name: "Recent", path: "M12 6v6l3 2M12 2a10 10 0 1 1 0 20 10 10 0 1 1 0-20" },
+            { id: "top", name: "Top", path: "M5 19v-7m7 7V4m7 15V8" },
+            { id: "year", name: "Year", path: "M4 5h16v16H4zM4 10h16M8 3v4M16 3v4M8 14h2m4 0h2m-8 3h2m4 0h2" },
+            { id: "month", name: "Month", path: "M4 5h16v16H4zM4 10h16M8 3v4M16 3v4M9 15h6" },
+        ]: Action {
+            x: mod(i, 2) * (self.width + 4px); y: floor(i / 2) * (self.height + 4px);
+            width: (parent.width - 4px) / 2; height: (parent.height - 4px) / 2;
+            text: item.name; label-font-size: root.dense ? 11px : 12px; secondary-ink: #cbd2d6;
+            quiet: true; leading: true; leading-inset: root.dense ? 6px : 30px;
+            border-radius: 6px; min-width: 0px; pointer-focus-visible: false;
+            selected: root.current && root.leaf == item.id;
+            enabled: !root.locked; accessible-checkable: true;
+            clicked => { root.chosen(item.id); }
+            changed has-focus => { if self.has-focus { root.focused(root.face-y + self.y, self.height); } }
+            if !root.dense: Path {
+                x: 7px; y: (parent.height - self.height) / 2; width: 16px; height: self.width;
+                viewbox-width: 24; viewbox-height: 24; commands: item.path;
+                stroke: parent.selected ? Theme.primary : #9ba9ac; stroke-width: 1.35px; accessible-role: none;
+            }
+        }
+    }
+}

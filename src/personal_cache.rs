@@ -100,6 +100,10 @@ pub(crate) struct Cache {
     pub snapshot_at: u64,
     pub details: HashMap<String, Detail>,
     pub local_recent: Arc<Vec<HistoryEntry>>,
+    // Reconciliation can shorten the retained tail without restoring events
+    // it previously evicted. Keep the latest omitted instant, not the event.
+    #[serde(default)]
+    pub local_omitted_at: Option<i64>,
     #[serde(default)]
     pub history_recent: history_recent::Retained,
 }
@@ -302,7 +306,12 @@ impl Cache {
         }
         let events = Arc::make_mut(&mut self.local_recent);
         events.insert(0, play);
-        events.truncate(40);
+        if let Some(lost) = events.get(crate::personal::MAX_RECENT)
+            && let Ok(at) = chrono::DateTime::parse_from_rfc3339(&lost.played_at)
+        {
+            self.local_omitted_at = self.local_omitted_at.max(Some(at.timestamp()));
+        }
+        events.truncate(crate::personal::MAX_RECENT);
         true
     }
 

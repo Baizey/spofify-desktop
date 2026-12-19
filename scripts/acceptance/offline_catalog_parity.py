@@ -203,8 +203,7 @@ class Review(View):
             self.window.open_playlist(title)
 
     def nav(self, name):
-        self.window.click(name)
-        self.window.section(name)
+        self.window.open_section(name)
 
     def pin(self, title):
         self.open_detail(title)

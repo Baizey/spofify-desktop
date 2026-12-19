@@ -13,7 +13,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_page_kind("settings".into());
     ui.set_account_label("SyntheticSettingsUserWithLongUnbrokenName".into());
     ui.set_music_storage("12 downloads · 164.7 MiB".into());
-    ui.global::<ApiTokens>().on_account_initial(|_| "S".into());
+    ui.global::<AccountProfile>().on_initials(|_| "SY".into());
     let weak = ui.as_weak();
     ui.global::<ApiTokens>().on_open(move || {
         let ui = weak.unwrap();

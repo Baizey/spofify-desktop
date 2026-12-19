@@ -1,7 +1,8 @@
 import { Filters, RuleEditor, RuleLine, RuleChip, RuleSourceRow, RuleOption, RuleTrack } from "rule-editor.slint";
 export { Filters, RuleLine, RuleChip, RuleSourceRow, RuleOption, RuleTrack }
 import { ScrollView } from "std-widgets.slint";
-import { Action, Caption, Divider, Eyebrow, Field, Notice, Theme } from "theme.slint";
+import { AccountProfile, Action, Caption, Divider, Eyebrow, Field, Notice, Theme } from "theme.slint";
+export { AccountProfile }
 import { Copy, EmptyState, Hero, MediaLine, TrackPlayback } from "catalog.slint";
 import { PlaylistDetailHeader } from "playlist-detail.slint";
 import { PlaylistListOffline, PlaylistOfflineMark } from "playlist-list-offline.slint";
@@ -18,8 +19,11 @@ import { Settings } from "settings.slint";
 import { PlayerSettings } from "player-settings.slint";
 import { ApiTokens, TokenSettings, TokenPage, TokenCopy, TokenRow, TokenForm, TokenLifetime } from "tokens.slint";
 export { ApiTokens, TokenPage, TokenCopy, TokenRow, TokenForm, TokenLifetime }
-import { WorkspaceRail, RailPlaylist, PlaylistArt } from "workspace-parts.slint";
-export { RailPlaylist, PlaylistArt }
+import { WorkspaceRail } from "workspace-parts.slint";
+import { RailPlaylist, PlaylistArt, RailGeometry, RailSlot, RailDrop, RailMoves } from "playlist-rail.slint";
+import { RailDay, RailWeek } from "rail-history.slint";
+import { RailDestination } from "rail-dialog.slint";
+export { RailPlaylist, PlaylistArt, RailGeometry, RailSlot, RailDrop, RailMoves, RailDay, RailWeek, RailDestination }
 import { HistoryCalendar, HistoryTopControls } from "history-calendar.slint";
 export { HistoryTopControls }
 import { SearchAddChoice, SearchAddPicker, SearchAddProgress, SearchAddRow } from "search-add.slint";
@@ -170,6 +174,12 @@ export component AppWindow inherits Window {
 
     in property <[BrowseRow]> browse-rows;
     in property <[RailPlaylist]> rail-playlists;
+    in property <RailWeek> rail-week;
+    in property <[RailDestination]> rail-destinations;
+    in property <string> rail-scope;
+    in property <int> rail-count;
+    in property <bool> rail-undo;
+    callback rail-edit(string, string, string, string);
     in property <bool> rail-can-create;
     in property <string> active-playlist;
     in property <string> saved-playlist-id;
@@ -770,7 +780,7 @@ export component AppWindow inherits Window {
                 search.select-all(); return accept;
             }
             if event.text == Key.Escape {
-                if queue-order.cancel-grab() || playlist-order.cancel-grab() { return accept; }
+                if rail.cancel-grab() || queue-order.cancel-grab() || playlist-order.cancel-grab() { return accept; }
             }
             if event.text == Key.Escape || (event.modifiers.alt && event.text == Key.LeftArrow) {
                 if root.compact-queue-open {
@@ -797,7 +807,11 @@ export component AppWindow inherits Window {
                 x: 0px; y: 0px; width: root.rail-width; height: parent.height;
                 kind: root.page-kind; account: root.account-label; compact: root.compact;
                 locked: root.editor-open || root.form-busy;
-                playlists: root.rail-playlists;
+                playlists: root.rail-playlists; week: root.rail-week; playlist-count: root.rail-count;
+                destinations: root.rail-destinations; layout-scope: root.rail-scope; can-undo: root.rail-undo;
+                edit-layout(op, key, value) => {
+                    if !self.locked { root.rail-edit(root.rail-scope, op, key, value); }
+                }
                 active-playlist: root.active-playlist;
                 can-create: root.rail-can-create && !root.local-mode;
                 window-height: root.height;
@@ -820,6 +834,7 @@ export component AppWindow inherits Window {
                 history-changed(leaf) => {
                     if root.compact-queue-open { shell.hide-queue(false); }
                     root.history-leaf = leaf;
+                    if !root.is-history { shell.route("history"); }
                 }
                 navigate(target) => { shell.route(target); }
             }

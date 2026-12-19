@@ -690,8 +690,10 @@ async fn real_go_playlist_parity() {
             } else {
                 player::Action::Enqueue { selection }
             };
-            let Command::Playback(actual) = *command else {
-                panic!("expected online {op}");
+            let actual = match *command {
+                Command::PlaylistPlay { action, .. } if op == "play" => action,
+                Command::Playback(action) if op == "queue" => action,
+                _ => panic!("expected online {op}"),
             };
             assert_eq!(
                 serde_json::to_value(actual.wire().unwrap()).unwrap(),

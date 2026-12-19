@@ -115,6 +115,8 @@ fn main() -> Result<(), slint::PlatformError> {
         std::process::exit(2);
     }
     let ui = build_version::new_window()?;
+    ui.global::<AccountProfile>()
+        .on_initials(|name| artwork::monogram(&name).into());
     playlist_view::install(&ui);
     motion::install(&ui);
     if cfg!(debug_assertions) && std::env::var_os("SLINT_MCP_PORT").is_some() {

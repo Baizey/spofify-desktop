@@ -256,8 +256,7 @@ def seed_playlist_actions(api, track_id):
 def real_playlist_actions(window, api, ready):
     from playback import Peer
 
-    window.click("History")
-    window.section("History")
+    window.open_section("History")
     cases = seed_playlist_actions(api, ready["duplicateTrackId"])
     for summary in cases:
         kind = "derived" if summary["kind"] == "derived" else "playlist"
@@ -975,16 +974,17 @@ def disabled_back_input(window):
 
 def root_navigation(window, *, wide):
     disabled_back_input(window)
-    window.click("History")
-    window.section("History")
+    window.open_section("History")
     expected_tools = pane_layout(window, wide=wide)
     dock = assert_empty_dock(window)
     for label in ("Settings", SAVED, "Back", "History"):
         if label == SAVED:
             window.open_saved()
-        else:
+        elif label == "Back":
             window.click(label)
-            window.section("Settings" if label == "Back" else label)
+            window.section("Settings")
+        else:
+            window.open_section(label)
         actual_tools = pane_layout(window, wide=wide, can_go_back=label == SAVED)
         check(dock_identity(window) == dock, f"{label} moved or replaced the empty dock")
         check(same_tool_bounds(expected_tools, actual_tools),
@@ -1030,8 +1030,7 @@ def inside(point, element):
 
 
 def playlist_hit_checks(window):
-    window.click("History")
-    window.section("History")
+    window.open_section("History")
     window.rail_playlist(PLAYLIST)
     heading = window.find("Playlists", roles=("Button",))
     create = window.find("Create playlist", roles=("Button",))

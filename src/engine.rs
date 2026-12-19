@@ -69,6 +69,12 @@ pub enum DeviceCommand {
 pub enum Command {
     Scoped(u64, Box<Command>),
     Playback(Action),
+    PlaylistPlay {
+        observed: PersonalStatus,
+        mode_stamp: u64,
+        revision: u64,
+        action: Action,
+    },
     Personal {
         epoch: u64,
         generation: u64,
@@ -1168,6 +1174,32 @@ impl Engine {
                     && snapshot.is_current()
                 {
                     self.action(Action::Seek(seconds));
+                }
+            }
+            // Header Play and sidebar double-click share this last check after
+            // draining account events. Neither may play a replacement revision.
+            Command::PlaylistPlay {
+                observed,
+                mode_stamp,
+                revision,
+                action,
+            } => {
+                if let Action::Play {
+                    selection: crate::player::Selection::Collection { context },
+                    ..
+                } = &action
+                    && observed.epoch == self.epoch
+                    && self.online_generation() == Some(observed.generation)
+                    && self
+                        .account
+                        .as_ref()
+                        .is_some_and(|a| *a.session.network_changes().borrow() == mode_stamp)
+                    && self
+                        .personal
+                        .access()
+                        .admits_playlist_play(observed, &context.id, revision)
+                {
+                    self.action(action);
                 }
             }
             Command::Playback(action) if !action.depends_on_visible_queue() => self.action(action),

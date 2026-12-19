@@ -123,6 +123,11 @@ class Window:
             (e for e in self.elements() if self.matches(e, "Back")
              and e.get("accessibleRole") == "Button" and e.get("accessibleEnabled", False) == enabled), None))
 
+    def open_section(self, label):
+        # The History heading only swaps the chart and its four shortcuts.
+        self.click("Recent history|Recent" if label == "History" else label)
+        self.section(label)
+
     def section(self, label):
         def current():
             elements = self.elements()
@@ -794,7 +799,7 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
                   "default seekbar style was not selected")
             check(json.loads(appearance.read_text()) == {"version": 1},
                   "restoring the default seekbar style left obsolete settings")
-            window.click("History")
+            window.open_section("History")
             print("PASS preserved seekbar style and dropped obsolete appearance settings", flush=True)
             root_navigation(window, wide=True)
             playlist_root(window, wide=True)
@@ -849,12 +854,12 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
             for mode in (DESKTOP, WIDE, COMPACT):
                 if mode != DESKTOP:
                     window.resize(mode)
-                    window.click("History")
+                    window.open_section("History")
                 wide = mode != COMPACT
                 root_navigation(window, wide=wide)
                 playlist_root(window, wide=wide)
                 playlist_hit_checks(window)
-                window.click("History")
+                window.open_section("History")
                 still_history()
                 empty_devices(window, still_history, wide=wide, observer=True,
                               capture="03-devices" if mode == DESKTOP else None)
