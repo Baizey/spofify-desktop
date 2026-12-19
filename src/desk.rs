@@ -886,9 +886,13 @@ fn browse_row(row: &pages::Row, subtitle: slint::SharedString) -> BrowseRow {
     }
 }
 
-fn search_track_unavailable(route: &Route, row: &pages::Row) -> bool {
-    // Search's catalog row uses hasAudio; local search only projects verified recordings.
-    route.is_search() && row.kind == "track" && !row.playable
+fn track_unavailable(route: &Route, row: &pages::Row) -> bool {
+    // In Recent, a failed local check can disable Play without losing the
+    // catalog item. Only a known recording without audio is unavailable.
+    row.kind == "track"
+        && !row.playable
+        && (route.is_search()
+            || (*route == Route::History && !row.id.is_empty() && row.item.is_none()))
 }
 
 fn quick_add_kind(row: &pages::Row) -> Option<&str> {
@@ -1882,7 +1886,7 @@ impl Browser {
                                 row_open_target(&route, r).is_some()
                             },
                             playable: r.playable && can_play_rows,
-                            track_unavailable: search_track_unavailable(&route, r),
+                            track_unavailable: track_unavailable(&route, r),
                             ..browse_row(r, subtitle)
                         }
                     })
@@ -4520,22 +4524,23 @@ mod tests {
     }
 
     #[test]
-    fn search_track_unavailable_distinguishes_media_from_play_controls() {
+    fn track_unavailable_distinguishes_media_from_play_controls() {
         let route = Route::Search("fixture".into());
         let mut row = pages::Row {
             kind: "track".into(),
             ..Default::default()
         };
-        assert!(search_track_unavailable(&route, &row));
-        assert!(!search_track_unavailable(
-            &Route::Playlist("list".into()),
-            &row
-        ));
+        assert!(track_unavailable(&route, &row));
+        assert!(!track_unavailable(&Route::Playlist("list".into()), &row));
+        row.id = "without-audio".into();
+        assert!(track_unavailable(&Route::History, &row));
+        row.id.clear(); // Missing metadata already has an unavailable title.
+        assert!(!track_unavailable(&Route::History, &row));
         row.kind = "album".into();
-        assert!(!search_track_unavailable(&route, &row));
+        assert!(!track_unavailable(&route, &row));
         row.kind = "track".into();
         row.playable = true;
-        assert!(!search_track_unavailable(&route, &row));
+        assert!(!track_unavailable(&route, &row));
     }
 
     #[test]

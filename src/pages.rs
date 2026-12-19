@@ -1116,15 +1116,13 @@ fn history_row(entry: library::HistoryEntry, zone: &crate::history_calendar::Zon
         row.display_only_track_id = Some(std::mem::take(&mut row.id).into_boxed_str());
         row.music = MusicMetadata::default();
         row.subtitle.clear();
-        row.detail.clear();
         row.playable = false;
         row.playback = None;
         row.item = None;
         row.route = None;
     }
-    if let Some(date) = zone.played_date(&entry.played_at) {
-        row.detail = join_labels(&date, &row.detail);
-    }
+    // Recent describes a play event, not the recording's duration.
+    row.detail = zone.played_at(&entry.played_at).unwrap_or_default();
     row
 }
 
@@ -2036,21 +2034,20 @@ mod tests {
             Some(online.id.as_str())
         );
         assert!(missing.id.is_empty());
+        assert_eq!(missing.detail, "2026-05-01 00:00");
         assert!(!missing.playable && missing.item.is_none() && missing.route.is_none());
     }
 
     #[test]
-    fn history_dates_use_the_device_zone_without_a_new_column() {
+    fn recent_shows_local_play_time_instead_of_track_duration() {
         let west = crate::history_calendar::Zone::parse("America/Los_Angeles").unwrap();
         let mut entry = history_entry("near-midnight", false);
         entry.played_at = "2026-03-01T00:02:00Z".into();
-        assert!(
-            history_row(entry.clone(), &west)
-                .detail
-                .starts_with("2026-02-28")
-        );
+        assert_eq!(history_row(entry.clone(), &west).detail, "2026-02-28 16:02");
+        entry.played_at = "2026-07-01T04:30:00+02:00".into();
+        assert_eq!(history_row(entry.clone(), &west).detail, "2026-06-30 19:30");
         entry.played_at = "2026-02-99-invalid".into();
-        assert!(!history_row(entry, &west).detail.contains("2026-02-99"));
+        assert!(history_row(entry, &west).detail.is_empty());
     }
 
     #[test]
