@@ -38,6 +38,7 @@ export global Copy {
     }
     // Shared by the live row and its virtual layout slot. Fixed-pitch
     // playlists reserve room for credits even when one song has none.
+    out property <length> playlist-row-height: 55px;
     public pure function row-height(credits: bool, album: bool) -> length {
         return credits && album ? 74px : 56px;
     }
@@ -205,9 +206,12 @@ export component MediaLine inherits Rectangle {
     property <bool> leading-state: root.queue-row && root.marked && !root.leading-cover;
     property <bool> leading-marker: root.sequence == 0 && root.compact && !root.queue-row
         && (root.kind == "track" || root.type-mark != "");
-    property <length> leading-slot: root.sequence > 0 ? (root.compact ? 26px : 33px)
+    // Playlist numbers and cover art have independent slots.
+    property <bool> numbered-playlist: root.playlist-track-row && root.sequence > 0;
+    property <length> leading-slot: root.numbered-playlist ? 31px : root.sequence > 0 ? (root.compact ? 26px : 33px)
         : root.leading-cover || root.leading-state ? 39px : root.leading-marker ? 16px : 0px;
-    property <length> word-gap: !root.queue-row && root.compact && root.kind == "track" ? 6px : 8px;
+    property <length> word-gap: root.numbered-playlist ? (root.width < 435px ? 2px : root.width < 575px ? 4px : 8px)
+        : !root.queue-row && root.compact && root.kind == "track" ? 6px : 8px;
     property <bool> row-reveals-play: row-face.has-hover || (row-keys.has-focus && !root.row-pointer-focus);
     property <bool> row-pointer-focus;
     property <bool> play-focused;
@@ -307,7 +311,7 @@ export component MediaLine inherits Rectangle {
     callback focused();
     callback keyboard-focus-changed(bool /* owns */, bool /* body */);
     property <bool> has-credits: root.credits.length > 0 || root.subtitle != "";
-    property <bool> show-album-line: root.show-separate-album && !root.title-opens-album && root.album-name != "";
+    property <bool> show-album-line: root.show-separate-album && !root.numbered-playlist && !root.title-opens-album && root.album-name != "";
     out property <bool> title-focused;
     in property <string> title-focus-key: root.menu-key;
     property <string> focused-title-key;
@@ -319,7 +323,7 @@ export component MediaLine inherits Rectangle {
             || root.row-viewport-y + words.y + song-title.y >= root.play-viewport-height)));
     changed title-unavailable => { if root.title-unavailable { root.title-focused = false; root.play-focus-evicted(); } }
     min-width: 0px;
-    min-height: Copy.row-height(root.has-credits, root.show-album-line);
+    min-height: root.numbered-playlist ? Copy.playlist-row-height : Copy.row-height(root.has-credits, root.show-album-line);
     vertical-stretch: 0;
     property <bool> play-on-activate: root.selectable && root.playable && !root.can-open;
     property <bool> body-actionable: root.can-open || root.play-on-activate;
@@ -365,21 +369,24 @@ export component MediaLine inherits Rectangle {
         if root.play-on-activate { root.activate-row(); }
     }
 
-    // Both paint layers reach the pane edges without changing the row's
-    // layout, interactive face, accessibility bounds or divider.
+    // Keep playlist highlights close to the content without narrowing the
+    // interactive face or changing the accessibility bounds.
     Rectangle {
-        x: -root.paint-left; y: 0px;
-        width: root.width + root.paint-left + root.paint-right; height: root.height;
+        x: root.numbered-playlist ? -5px : -root.paint-left; y: 0px;
+        width: root.width - self.x + (root.numbered-playlist ? 5px : root.paint-right); height: root.height;
+        border-radius: root.numbered-playlist ? 7px : 0px;
         property <bool> engaged: root.body-focusable && (row-face.pressed || row-face.has-hover || row-keys.has-focus);
-        background: root.selected || (root.selectable && row-keys.has-focus) ? Theme.panel
+        property <bool> current-playlist-row: root.numbered-playlist && root.current-track;
+        background: self.current-playlist-row ? Theme.primary.with-alpha(0.10)
+            : root.selected || (root.selectable && row-keys.has-focus) ? Theme.panel
             : self.engaged ? root.paint-surface : transparent;
 
         Rectangle {
-            width: parent.width; height: parent.height;
+            width: parent.width; height: parent.height; border-radius: parent.border-radius;
             border-width: row-keys.has-focus && !root.queue-row ? 2px : 0px;
             border-color: Theme.tertiary;
             background: !parent.engaged ? transparent : row-face.pressed ? Theme.line.with-alpha(0.7)
-                : Theme.raised.with-alpha(0.55);
+                : parent.current-playlist-row ? Theme.primary.with-alpha(0.06) : Theme.raised.with-alpha(0.55);
         }
         if root.queue-row && row-keys.has-focus && !root.row-pointer-focus: Rectangle {
             x: 8px; y: 1px; width: max(0px, parent.width - 16px); height: parent.height - 2px;
@@ -459,6 +466,7 @@ export component MediaLine inherits Rectangle {
                 Caption {
                     width: parent.width; height: parent.height; visible: !root.marked;
                     text: root.sequence; horizontal-alignment: center; font-family: "JetBrains Mono";
+                    font-size: root.numbered-playlist && root.sequence >= 10000 ? 10px : 12px;
                 }
                 TrackState {
                     visible: root.marked; playing: root.playing-track;
@@ -466,6 +474,17 @@ export component MediaLine inherits Rectangle {
                     viewport-y: root.row-viewport-y + (root.height - self.height) / 2;
                     viewport-height: root.play-viewport-height;
                     x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                }
+            }
+            // Keep Play and the current-track marker in the number slot. The
+            // cover is decorative, with the same 4px inset as the title text.
+            if root.numbered-playlist: Rectangle {
+                property <length> size: root.width < 360px ? 31px : root.width < 435px ? 33px : root.width < 575px ? 36px : 40px;
+                width: self.size + 4px;
+                Cover {
+                    x: 4px; y: (parent.height - self.height) / 2;
+                    width: parent.size; height: self.width; border-radius: 5px;
+                    artwork: root.artwork; mark: Copy.mark(root.kind);
                 }
             }
             if root.leading-cover: Rectangle {
@@ -556,9 +575,12 @@ export component MediaLine inherits Rectangle {
                 }
             }
             if (root.trailing-detail || root.availability-status || !root.compact || root.sequence > 0) && root.detail != "": Caption {
-                property <length> column-width: root.sequence > 0 ? (root.compact ? 42px : 64px) : 126px;
+                property <length> column-width: root.numbered-playlist ? (root.width < 575px ? 34px : 48px)
+                    : root.sequence > 0 ? (root.compact ? 42px : 64px) : 126px;
                 width: root.trailing-detail ? min(root.trailing-detail-max, self.preferred-width) : root.availability-status ? self.preferred-width
+                    : root.numbered-playlist ? max(self.column-width, min(root.width / 3, self.preferred-width))
                     : root.playlist-track-row && !root.playable ? max(self.column-width, min(180px, self.preferred-width)) : self.column-width;
+                wrap: root.numbered-playlist && !root.playable ? word-wrap : no-wrap;
                 text: root.detail; horizontal-alignment: root.trailing-detail || root.availability-status || root.sequence > 0 ? right : left;
             }
         }
@@ -673,5 +695,5 @@ export component MediaLine inherits Rectangle {
             focused => { root.focused(); }
         }
     }
-    Divider { y: parent.height - 1px; x: 0px; width: parent.width; opacity: row-keys.has-focus ? 0 : 0.5; }
+    Divider { visible: !root.numbered-playlist; y: parent.height - 1px; x: 0px; width: parent.width; opacity: row-keys.has-focus ? 0 : 0.5; }
 }

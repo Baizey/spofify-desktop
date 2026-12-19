@@ -19,6 +19,19 @@ export global PlaylistArt {
         @image-url("../assets/playlist-covers/orbit.png"),
         @image-url("../assets/playlist-covers/peaks.png"),
     ];
+    private property <[image]> banners: [
+        @image-url("../assets/playlist-banners/drive.png"),
+        @image-url("../assets/playlist-banners/tide.png"),
+        @image-url("../assets/playlist-banners/eclipse.png"),
+        @image-url("../assets/playlist-banners/forest.png"),
+        @image-url("../assets/playlist-banners/waves.png"),
+        @image-url("../assets/playlist-banners/shapes.png"),
+        @image-url("../assets/playlist-banners/orbit.png"),
+        @image-url("../assets/playlist-banners/peaks.png"),
+    ];
+    public pure function panorama(id: string) -> image {
+        return id == "" ? PlaylistArt.empty : PlaylistArt.banners[mod(PlaylistArt.seed(id), PlaylistArt.covers.length)];
+    }
     public pure function placeholder(id: string) -> image {
         return id == "" ? PlaylistArt.empty : PlaylistArt.covers[mod(PlaylistArt.seed(id), PlaylistArt.covers.length)];
     }

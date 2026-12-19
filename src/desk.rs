@@ -1764,6 +1764,7 @@ impl Browser {
             route: self.route.clone(),
             page: p.clone(),
             window: 0..0,
+            filtered: None,
             ranked: None,
             show_ranked: false,
         });
@@ -1801,7 +1802,13 @@ impl Browser {
                         .map(|row| row.occurrence_key)
                         .filter(|key| !key.is_empty())
                 };
-                (ui.get_catalog_scroll_y(), focused, occurrence, control)
+                // Resolve each side against its own projection, before and after the model swap.
+                (
+                    ui.get_catalog_scroll_y(),
+                    ui.invoke_display_index(focused),
+                    occurrence,
+                    control,
+                )
             });
             // Invalidate a captured gesture before changing its view, then publish the
             // new scope after both row models and the shown generation are installed.
@@ -1903,7 +1910,7 @@ impl Browser {
                         ui.set_playlist_source_restore(PlaylistSourceRestore {
                             y,
                             before,
-                            after,
+                            after: ui.invoke_display_index(after),
                             control,
                             occurrence,
                             serial: ui.get_playlist_source_restore().serial.wrapping_add(1),
@@ -1947,8 +1954,7 @@ impl Browser {
             if models || append_from.is_some() {
                 let previous = art.borrow().clone();
                 let request = request.map(|mut next| {
-                    next.window = ui.get_artwork_start() as usize..ui.get_artwork_end() as usize;
-                    next.show_ranked = ui.get_history_show_top();
+                    next.set_viewport(&ui);
                     if let Some(old) = previous
                         .as_ref()
                         .filter(|old| old.epoch == next.epoch && old.route == next.route)

@@ -159,15 +159,18 @@ fn main() -> Result<(), slint::PlatformError> {
     );
     let (art, pages) = watch::channel(None);
     let viewport = art.clone();
-    ui.on_artwork_viewport(move |start, end, ranked| {
+    let window = ui.as_weak();
+    ui.on_artwork_viewport(move || {
+        let Some(ui) = window.upgrade() else { return };
         viewport.send_if_modified(|request: &mut Option<artwork::Request>| {
             let Some(request) = request else { return false };
-            let window = start.max(0) as usize..end.max(start) as usize;
-            if request.window == window && request.show_ranked == ranked {
+            let previous = request.clone();
+            if !request.set_viewport(&ui) {
                 return false;
             }
-            request.window = window;
-            request.show_ranked = ranked;
+            if previous.filtered.is_some() || request.filtered.is_some() {
+                artwork::retain_covers(&ui, Some(&previous), Some(request));
+            }
             true
         });
     });

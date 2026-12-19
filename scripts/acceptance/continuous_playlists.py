@@ -20,8 +20,8 @@ from time import sleep
 
 sys.dont_write_bytecode = True
 from fixture import Failure, check, private_env
-from native import (DOWN, END, ESCAPE, F10, RETURN, SAVED, SHIFT, bounds, contains,
-                    desktop, element_id, element_type, named, wait)
+from native import (DOWN, END, ESCAPE, F10, RETURN, SAVED, SHIFT, assert_playlist_spacing, bounds,
+                    contains, desktop, element_id, element_type, named, visible_playlist_lines, wait)
 
 
 COUNT = 1207
@@ -34,10 +34,6 @@ TAB = "\t"
 def center(element):
     x, y, right, bottom = bounds(element)
     return (x + right) / 2, (y + bottom) / 2
-
-
-def has_type(element, name):
-    return element_type([element], name) is not None
 
 
 class Review:
@@ -80,7 +76,7 @@ class Review:
     def visible_rows(self):
         viewport = self.viewport()
         elements = self.window.subtree(viewport, max_elements=1000)
-        lines = [e for e in elements if has_type(e, "MediaLine") and contains(viewport, e, slack=1)]
+        lines = visible_playlist_lines(elements, viewport)
         rows = {}
         for face in elements:
             match = re.fullmatch(r"Song (\d+)(?:, (?:Playing|Current track))?",
@@ -173,7 +169,8 @@ class Review:
             l, t, r, b = bounds(line)
             lefts.append(l)
             rights.append(r)
-            words = element_id(self.window.subtree(line), "words")
+            children = self.window.subtree(line)
+            words = element_id(children, "words")
             check(words and contains(line, words), f"song {number}: missing/clipped title and artist column")
             word_columns.append(bounds(words)[0])
             patterns = [f"Play {self.label(number)}"]
@@ -184,6 +181,11 @@ class Review:
                 x, y = center(control)
                 check(abs(y - (t + b) / 2) <= 1, f"song {number}: {pattern} not vertically centered")
                 columns.append(x)
+            cover = element_type(children, "Cover")
+            play = named(self.window, children, patterns[0])
+            check(play and cover and contains(line, cover) and bounds(play)[2] <= bounds(cover)[0]
+                  and bounds(cover)[2] <= bounds(words)[0] and abs(center(cover)[1] - (t + b) / 2) <= 1,
+                  f"song {number}: artwork is not centered between number Play and title")
         for edges in (lefts, rights, word_columns, play_columns, menu_columns):
             check(not edges or max(edges) - min(edges) <= 1, f"playlist columns drift: {edges!r}")
         self.evidence(alignment=dict(songs=numbers, lefts=lefts, rights=rights, words=word_columns,
@@ -192,12 +194,10 @@ class Review:
 
     def boundaries(self, numbers):
         for number in numbers:
-            rows = self.reveal(number, number + 1)
-            earlier, later = (bounds(rows[i][0]) for i in (number, number + 1))
-            gap = later[1] - earlier[3]
-            check(abs(earlier[0] - later[0]) <= 1 and 0 <= gap <= 3,
-                  f"old boundary {number}/{number + 1} is not one continuous list: {earlier}, {later}")
-            self.evidence(boundary=[number, number + 1], boxes=[earlier, later])
+            rows = self.reveal(number, number + 2)
+            boxes = [bounds(rows[i][0]) for i in range(number, number + 3)]
+            assert_playlist_spacing(boxes)
+            self.evidence(boundary=[number, number + 1], boxes=boxes[:2])
         self.expect()
 
     def sidebar(self):
@@ -312,7 +312,7 @@ class Review:
         self.row_action("play", 1100)
         first_browse_row = next(iter(self.visible_rows()[1]))
 
-        self.window.click("Edit order")
+        self.window.click("Edit order", within=self.window.playlist_actions())
         self.window.find("Done", roles=("Button",))
         self.window.pixels("04-manual-edit-order")
 
@@ -341,10 +341,28 @@ class Review:
         self.window.absent("Done", roles=("Button",))
         check(bounds(self.context(1100)[0]) == before, "Edit order / Done changed playlist scroll")
         self.window.pixels("05-manual-order-done")
+        # Done must restore the sticky menu trigger without scrolling to the hero.
+        menu = self.window.playlist_actions(keyboard=True)
+        self.window.find("Edit order", roles=("Button",), within=menu)
+        self.key(ESCAPE)
+        self.window.absent("Playlist actions", roles=("List",))
         self.window.back_control(enabled=False)
         self.key(ESCAPE)
         self.expect()
         self.context(1100)
+        self.window.click("Find in playlist")
+        self.key("repeated")
+        self.context(100)
+        self.context(101)
+        check(set(self.visible_rows()[1]) <= DUPLICATES, "Find included a different recording")
+        self.key(RETURN)
+        self.key(DOWN)
+        self.key(RETURN)
+        self.row_action("play", 101)
+        self.key(ESCAPE)
+        self.context(1)
+        self.window.click("Add songs")
+        self.expect("page", self.detail, "add-songs", "")
         print("PASS manual continuous boundaries, last row, exact pointer/keyboard play and menu, Back and Done", flush=True)
 
     def rules(self):

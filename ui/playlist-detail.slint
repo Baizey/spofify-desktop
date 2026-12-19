@@ -1,13 +1,5 @@
-import { Action, Caption, Cover, Divider, Theme } from "theme.slint";
-
-component DetailCommand inherits Action {
-    in property <string> return-key;
-    in property <string> form-return;
-    in property <int> resume;
-    changed resume => {
-        if self.enabled && self.return-key != "" && self.return-key == self.form-return { self.take-focus(); }
-    }
-}
+import { Action, Caption, Cover, Divider, Field, Theme } from "theme.slint";
+import { OverflowMenu } from "overflow-menu.slint";
 
 // A short, input-transparent label for the one icon-only command. Unlike a
 // pointer-position tooltip, it stays under its own control for keyboard and hover.
@@ -40,25 +32,21 @@ component OfflineActionHint inherits Rectangle {
 }
 
 export component PlaylistDetailHeader inherits Rectangle {
-    in property <bool> compact;
-    in property <bool> active: true;
+    in property <bool> active;
     in property <string> title;
     in property <string> metadata;
     in property <string> description;
     in property <image> artwork;
+    in property <image> banner;
+    in property <length> inset;
+    in property <length> scroll;
+    in property <length> viewport-height;
+    in property <length> window-height;
     in property <bool> play;
     in property <bool> queue;
     in property <bool> queue-enabled: true;
-    in property <bool> rename;
     in property <bool> add-songs;
-    property <int> add-songs-focus;
-    public function focus-add-songs() { if root.add-songs && root.active { root.add-songs-focus += 1; } }
-    in property <bool> rules;
-    in property <bool> edit-order;
-    in property <bool> sticky-order;
-    out property <length> order-top: stack.y + toolbar.y + manage.y + order-slot.y;
-    out property <bool> order-has-focus: order.has-focus;
-    public function focus-order() { if order.enabled { order.take-focus(); } }
+    in property <[string]> management;
     in property <string> offline-action;
     in property <string> remove-action;
     in property <bool> saved;
@@ -70,184 +58,192 @@ export component PlaylistDetailHeader inherits Rectangle {
     in property <string> order-scope;
     in property <string> form-return;
     in property <int> form-resume;
+    in property <bool> searchable;
+    in property <int> matches;
+    in-out property <bool> finding;
+    in-out property <string> query;
     callback command(string);
-    callback focused(length, length);
-
-    property <string> save-command: offline-action != "" ? offline-action : remove-action == "unpin-playlist" || remove-action == "remove" ? remove-action : "";
-    property <string> save-name: save-command == "remove" ? "Remove from Saved" : save-command == "unpin-playlist" ? "Remove offline save" : "Save offline";
-    property <bool> listening: play || queue || save-command != "" || add-songs;
-    property <bool> editing: rename || rules || edit-order || remove-action == "delete";
-    property <bool> tight: self.width < 315px;
-    property <length> title-size: self.compact ? 29px : 35px;
-    // Size the inline lane for pending and progress, not each changing count.
-    // A longer exceptional notice still gets the full width instead of elision.
-    property <bool> inline-feedback: offline-feedback != "" && save-command != "" && self.width
-        >= listens.preferred-width + manage.preferred-width
-            + max(measure-routine.preferred-width, measure-feedback.preferred-width) + 24px;
+    callback find-changed();
+    callback find-accepted();
+    changed form-resume => {
+        if root.form-return == root.save-command && root.save-command != "" { offline.take-focus(); }
+        else if root.form-return == "rename" || root.form-return == "delete" || root.form-return == "rules" { menu.take-focus(); }
+    }
+    public function focus-add-songs() { if root.add-songs { add.take-focus(); } }
+    public function focus-order() { menu.take-focus(); }
+    public function close-find() -> bool {
+        if !root.finding { return false; }
+        root.finding = false; root.query = "";
+        find.take-focus(); root.find-changed(); return true;
+    }
+    private property <string> save-command: offline-action != "" ? offline-action : remove-action == "unpin-playlist" || remove-action == "remove" ? remove-action : "";
+    private property <string> save-name: save-command == "remove" ? "Remove from Saved" : save-command == "unpin-playlist" ? "Remove offline save" : "Save offline";
+    private property <bool> panoramic: root.banner.width > 0;
+    private property <bool> short: root.viewport-height < 350px;
+    private property <bool> narrow: root.width < 630px;
+    private property <bool> tight: root.width < 470px;
+    private property <length> title-size: root.short ? 25px : root.title.character-count > 10 ? clamp(21px, root.width * 0.057, 42px)
+        : !root.panoramic ? 31px : clamp(32px, root.width * 0.071, 54px);
+    private property <bool> has-tools: root.play || root.queue || root.save-command != "" || root.add-songs || root.searchable || root.management.length > 0;
+    private property <length> tool-height: !root.has-tools ? 0px : root.short ? 48px : root.tight ? 54px : 68px;
+    out property <length> pinned-height: tools.height;
+    out property <length> hero-height: hero.height;
+    min-height: hero.height + tools.height;
     min-width: 0px;
-    min-height: stack.preferred-height;
     vertical-stretch: 0;
 
-    stack := VerticalLayout {
-        spacing: 11px;
-        HorizontalLayout {
-            spacing: 12px;
-            min-width: 0px;
-            if root.artwork.width > 0: Cover { width: 62px; height: 62px; artwork: root.artwork; }
-            VerticalLayout {
-                spacing: 4px;
-                min-width: 0px;
-                Rectangle {
-                    min-width: 0px;
-                    height: min(name.preferred-height, root.title-size * 2.75);
-                    clip: true;
-                    name := Text {
-                        width: parent.width; height: parent.height;
-                        text: root.title; color: Theme.text; font-weight: 700;
-                        font-size: root.title-size;
-                        letter-spacing: -0.8px; overflow: elide; wrap: word-wrap;
-                        accessible-role: text; accessible-label: self.text;
-                    }
+    hero := Rectangle {
+        x: 0px; y: 0px; width: root.width;
+        property <length> pad: root.short ? 10px : root.narrow ? 16px : 23px;
+        height: max(copy.preferred-height + 2 * self.pad,
+            root.panoramic ? (root.short ? 90px : clamp(128px, root.width * 0.23, 198px)) : 62px + 2 * self.pad);
+        clip: true;
+        if root.panoramic: Rectangle {
+            // Anchor the main subject at the same point as the square cover
+            // even when a narrow viewport crops the sides of the landscape.
+            Image {
+                source: root.banner; height: parent.height;
+                width: max(parent.width, self.height * self.source.width / max(1, self.source.height));
+                x: (parent.width - self.width) * 0.74; y: 0px; image-fit: cover; accessible-role: none;
+            }
+            Rectangle { background: @linear-gradient(90deg, #10101ef2 0%, #161228bd 38%, #16122800 78%); }
+            Rectangle { background: @linear-gradient(0deg, #13161799 0%, #13161700 40%); }
+            // Long names can reach the bright subject on the right.
+            if root.title.character-count * root.title-size * 0.6 > root.width * 0.46 || root.description != "": Rectangle {
+                background: @linear-gradient(0deg, #0d0e1988 0%, #0d0e1966 55%, #0d0e1900 100%);
+            }
+        }
+        if !root.panoramic && root.artwork.width > 0: Cover {
+            x: root.inset; y: (parent.height - self.height) / 2;
+            width: 62px; height: 62px; artwork: root.artwork;
+        }
+        copy := VerticalLayout {
+            x: root.inset + (!root.panoramic && root.artwork.width > 0 ? 75px : 0px);
+            width: max(0px, parent.width - self.x - root.inset);
+            height: self.preferred-height; y: hero.height - self.height - hero.pad;
+            spacing: root.short ? 2px : 5px;
+            Rectangle {
+                height: min(name.preferred-height, root.title-size * 2.7); clip: true; min-width: 0px;
+                name := Text {
+                    x: 0px; width: parent.width; height: parent.height;
+                    text: root.title; color: white; font-weight: 750; font-size: root.title-size;
+                    letter-spacing: -0.035 * root.title-size; overflow: elide; wrap: word-wrap;
+                    accessible-role: text; accessible-label: self.text;
                 }
-                if root.metadata != "": Caption { text: root.metadata; font-size: 13px; }
-                if root.description != "": Rectangle {
-                    min-width: 0px;
-                    height: min(description-copy.preferred-height, 40px);
-                    clip: true;
-                    description-copy := Caption {
-                        width: parent.width; height: parent.height;
-                        text: root.description; color: Theme.text; font-size: 13px;
-                        vertical-alignment: top; wrap: word-wrap;
-                    }
+            }
+            if root.metadata != "": Caption {
+                text: root.metadata; font-size: root.tight ? 11px : 13px;
+                color: root.panoramic ? #ece5f2 : Theme.muted; wrap: word-wrap;
+            }
+            if root.description != "": Rectangle {
+                min-width: 0px; height: min(description-copy.preferred-height, 40px); clip: true;
+                description-copy := Caption {
+                    width: parent.width; height: parent.height;
+                    text: root.description; color: Theme.text; font-size: 13px;
+                    vertical-alignment: top; wrap: word-wrap; accessible-role: text; accessible-label: self.text;
                 }
             }
         }
-        toolbar := FlexboxLayout {
-            // Groups wrap together instead of moving isolated buttons as the pane shrinks.
-            visible: root.listening || root.editing;
-            height: self.visible ? self.preferred-height : 0px;
-            spacing: 12px;
-            flex-wrap: wrap;
-            cross-axis-alignment: center;
-            alignment: space-between;
-            cluster := HorizontalLayout {
-                horizontal-stretch: 0;
-                spacing: 10px;
-                listens := HorizontalLayout {
-                    horizontal-stretch: 0;
-                    spacing: root.tight ? 3px : 5px;
-                    if root.play: DetailCommand {
-                        width: max(84px, self.min-width); height: 42px;
-                        text: "Play"; icon: "▶"; primary: true; round: true;
-                        click-scope: root.click-scope;
-                        changed has-focus => { if self.has-focus { root.focused(stack.y + toolbar.y + cluster.y + listens.y + self.y, self.height); } }
-                        clicked => { root.command("play"); }
-                    }
-                    if root.queue: DetailCommand {
-                        enabled: root.queue-enabled;
-                        text: "Add to queue"; icon: root.tight ? "" : "queue-add"; quiet: true; height: 42px;
-                        label-min-inset: root.tight ? 17px : 23px;
-                        click-scope: root.click-scope;
-                        changed has-focus => { if self.has-focus { root.focused(stack.y + toolbar.y + cluster.y + listens.y + self.y, self.height); } }
-                        clicked => { root.command("queue"); }
-                    }
-                    if root.save-command != "": offline := DetailCommand {
-                        icon: root.saved ? "downloaded" : "↓";
-                        width: 44px; height: 42px;
-                        selected: root.saved; quiet: true;
-                        accessible-label: root.save-name;
-                        accessible-description: root.saved ? "Saved on this device" : "";
-                        accessible-checkable: root.save-command != "remove";
-                        accessible-checked: root.saved;
-                        click-scope: root.click-scope + "|" + root.save-command;
-                        return-key: root.save-command; resume: root.form-resume; form-return: root.form-return;
-                        changed has-focus => { if self.has-focus { root.focused(stack.y + toolbar.y + cluster.y + listens.y + self.y, self.height); } }
-                        clicked => { root.command(root.save-command); }
-                        OfflineActionHint {
-                            text: root.save-name;
-                            active: root.active && (offline.has-hover || (offline.focus-visible && !offline.pointer-focused));
-                            guide-left: -(toolbar.x + cluster.x + listens.x + offline.x);
-                            guide-right: root.width + self.guide-left;
-                            anchor-width: offline.width; anchor-height: offline.height;
-                        }
-                    }
-                }
-                if root.inline-feedback: Caption {
-                    text: root.offline-feedback; font-size: 13px;
-                    min-width: self.preferred-width;
-                    accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
-                }
-            }
-            // Let the online-only action wrap independently, leaving Play, Queue,
-            // and Save anchored as one shared group in both modes.
-            if root.add-songs: DetailCommand {
-                enabled: root.active;
-                text: "Add songs"; icon: "+"; height: 42px;
-                click-scope: root.click-scope;
-                property <int> resume-add-songs: root.add-songs-focus;
-                changed resume-add-songs => { if self.enabled { self.take-focus(); } }
-                changed has-focus => {
-                    if self.has-focus { root.focused(stack.y + toolbar.y + self.y, self.height); }
-                }
-                clicked => { root.command("add-songs"); }
-            }
-            manage := HorizontalLayout {
-                horizontal-stretch: 0;
-                spacing: root.tight ? 0px : 2px;
-                if root.rename: DetailCommand {
-                    text: "Rename"; quiet: true; secondary-ink: Theme.muted;
-                    label-min-inset: root.tight ? 17px : 23px;
-                    click-scope: root.click-scope;
-                    return-key: "rename"; resume: root.form-resume; form-return: root.form-return;
-                    changed has-focus => { if self.has-focus { root.focused(stack.y + toolbar.y + manage.y + self.y, self.height); } }
-                    clicked => { root.command("edit-rename"); }
-                }
-                if root.rules: DetailCommand {
-                    text: "Edit rules"; quiet: true; secondary-ink: Theme.muted;
-                    label-min-inset: root.tight ? 17px : 23px;
-                    click-scope: root.click-scope;
-                    return-key: "rules"; resume: root.form-resume; form-return: root.form-return;
-                    changed has-focus => { if self.has-focus { root.focused(stack.y + toolbar.y + manage.y + self.y, self.height); } }
-                    clicked => { root.command("edit-rules"); }
-                }
-                order-slot := Rectangle {
-                    // Preserve toolbar geometry when the sticky proxy takes over.
-                    width: root.edit-order ? order.min-width : 0px;
-                    height: root.edit-order ? order.height : 0px;
-                    order := Action {
-                        text: "Edit order"; quiet: true; secondary-ink: Theme.muted;
-                        visible: root.edit-order && !root.sticky-order;
-                        enabled: self.visible && root.active;
-                        width: parent.width;
-                        label-min-inset: root.tight ? 17px : 23px;
-                        click-scope: root.click-scope + "|" + root.order-scope;
-                        changed has-focus => { if self.has-focus { root.focused(root.order-top, self.height); } }
-                        clicked => { root.command("order"); }
-                    }
-                }
-                if root.remove-action == "delete": DetailCommand {
-                    text: "Delete"; quiet: true; secondary-ink: Theme.muted;
-                    label-min-inset: root.tight ? 17px : 23px;
-                    click-scope: root.click-scope + "|delete";
-                    return-key: "delete"; resume: root.form-resume; form-return: root.form-return;
-                    changed has-focus => { if self.has-focus { root.focused(stack.y + toolbar.y + manage.y + self.y, self.height); } }
-                    clicked => { root.command("edit-delete"); }
-                }
-            }
-        }
-        if root.offline-feedback != "" && !root.inline-feedback: Caption {
-            text: root.offline-feedback; font-size: 13px; wrap: word-wrap;
-            accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
-        }
-        if root.status != "" || root.loading: Caption {
-            text: root.status != "" ? root.status : "Loading…";
-            color: root.error ? Theme.error : Theme.muted;
-            font-size: 13px; wrap: word-wrap;
-            accessible-role: text; accessible-label: self.text;
-            accessible-live-region: root.error ? assertive : polite;
-        }
-        Divider { }
     }
-    measure-routine := Caption { text: "Waiting to download"; font-size: 13px; visible: false; }
-    measure-feedback := Caption { text: root.offline-feedback; font-size: 13px; visible: false; }
+    // One toolbar for both positions: menu focus, save feedback and Add songs
+    // never transfer to a second copy as the landscape scrolls out of view.
+    tools := Rectangle {
+        x: 0px; y: max(hero.height, root.scroll); width: parent.width;
+        property <length> controls: root.tool-height + (root.finding ? 48px : 0px);
+        height: self.controls + (messages.preferred-height > 0px ? messages.preferred-height + 8px : 0px);
+        background: Theme.bg;
+        // Do not hit tracks underneath the pinned strip. Wheel events bubble.
+        TouchArea { }
+        row := HorizontalLayout {
+            x: root.inset; y: (root.tool-height - self.size) / 2;
+            width: parent.width - 2 * self.x; height: self.size;
+            spacing: root.tight ? 4px : 7px;
+            property <length> side: root.tight ? 32px : 38px;
+            property <length> size: root.tight || root.short ? 36px : 40px;
+            if root.play: Action {
+                width: root.tight ? 74px : 90px; height: row.size;
+                text: "Play"; icon: "▶"; primary: true; round: true; label-font-size: root.tight ? 13px : 14px;
+                enabled: root.active; click-scope: root.click-scope;
+                clicked => { root.command("play"); }
+            }
+            if root.queue: Action {
+                enabled: root.active && root.queue-enabled;
+                text: root.narrow ? "" : "Add to queue"; icon: "queue-add"; quiet: true;
+                accessible-label: "Add to queue"; width: root.narrow ? row.side : 144px; height: row.size;
+                click-scope: root.click-scope; clicked => { root.command("queue"); }
+            }
+            offline := Action {
+                visible: root.save-command != ""; enabled: root.active && self.visible;
+                icon: root.saved ? "downloaded" : "↓"; width: self.visible ? row.side : 0px; height: row.size;
+                selected: root.saved; quiet: true; accessible-label: root.save-name;
+                accessible-description: root.saved ? "Saved on this device" : "";
+                accessible-checkable: root.save-command != "remove"; accessible-checked: root.saved;
+                click-scope: root.click-scope + "|" + root.save-command;
+                clicked => { root.command(root.save-command); }
+            }
+            if root.scroll > hero.height && root.width >= 700px: Caption {
+                text: root.title; min-width: 0px; horizontal-stretch: 1;
+                color: Theme.text; font-weight: 600; accessible-role: none;
+            }
+            Rectangle { min-width: 0px; horizontal-stretch: 1; }
+            find := Action {
+                visible: root.searchable || root.finding; enabled: self.visible && root.active;
+                width: self.visible ? row.side : 0px; height: row.size; icon: "⌕"; quiet: true;
+                selected: root.finding; accessible-label: "Find in playlist";
+                accessible-expandable: true; accessible-expanded: root.finding;
+                clicked => {
+                    if !root.close-find() { root.finding = true; field.take-focus(); }
+                }
+            }
+            add := Action {
+                visible: root.add-songs; enabled: self.visible && root.active;
+                text: root.tight ? "" : "Add songs"; icon: "+"; accessible-label: "Add songs";
+                width: !self.visible ? 0px : root.tight ? row.side : 119px; height: row.size;
+                click-scope: root.click-scope; clicked => { root.command("add-songs"); }
+            }
+            menu := OverflowMenu {
+                visible: root.management.length > 0 && root.active;
+                width: self.visible ? row.side : 0px; height: row.size; label: "Playlist actions";
+                actions: root.management; context-key: root.click-scope + "|" + root.order-scope;
+                window-height: root.window-height; scroll-position: root.scroll;
+                action(op) => { if root.active { root.command(op == "order" ? op : "edit-" + op); } }
+            }
+        }
+        field := Field {
+            visible: root.finding; enabled: self.visible && root.active;
+            x: root.inset; y: root.tool-height; height: 38px;
+            width: parent.width - 2 * self.x - (total.visible ? total.width + 10px : 0px);
+            prefix: "⌕"; placeholder-text: "Find in playlist"; field-label: self.placeholder-text;
+            text <=> root.query; clearable: true;
+            edited => { root.find-changed(); } cleared => { root.find-changed(); }
+            accepted => { if root.matches > 0 { root.find-accepted(); } }
+        }
+        total := Caption {
+            visible: root.finding && root.query != "";
+            x: parent.width - root.inset - self.width; y: field.y; height: field.height;
+            width: self.preferred-width; text: root.matches == 0 ? "No matches" : root.matches;
+            font-size: 12px; accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+        }
+        messages := VerticalLayout {
+            x: root.inset; y: tools.controls; width: parent.width - 2 * self.x;
+            height: self.preferred-height; spacing: 4px;
+            if root.offline-feedback != "": Caption {
+                text: root.offline-feedback; font-size: 13px; wrap: word-wrap;
+                accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+            }
+            if root.status != "" || root.loading: Caption {
+                text: root.status != "" ? root.status : "Loading…";
+                color: root.error ? Theme.error : Theme.muted;
+                font-size: 13px; wrap: word-wrap; accessible-role: text; accessible-label: self.text;
+                accessible-live-region: root.error ? assertive : polite;
+            }
+        }
+        Divider { x: root.inset; y: parent.height - 1px; width: parent.width - 2 * self.x; }
+        OfflineActionHint {
+            text: root.save-name; active: root.active && offline.visible && (offline.has-hover || (offline.focus-visible && !offline.pointer-focused));
+            // Anchor relative to the toolbar, outside the row's layout pass.
+            guide-left: 0px; guide-right: parent.width;
+            anchor-width: 2 * (row.x + offline.x) + offline.width; anchor-height: row.y + offline.y + offline.height;
+        }
+    }
 }

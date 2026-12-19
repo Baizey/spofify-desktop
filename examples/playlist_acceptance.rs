@@ -152,6 +152,29 @@ fn rail_playlist(page: Page) -> RailPlaylist {
     }
 }
 
+// Stand in for the account artwork worker, including sparse Find results.
+fn sample_artwork(ui: &AppWindow) {
+    let art = ui.global::<PlaylistArt>();
+    let rows = ui.get_browse_rows();
+    let matches = ui.get_playlist_matches();
+    let start = ui.get_artwork_start();
+    let images = (start..ui.get_artwork_end())
+        .map(|display| {
+            let source = if ui.get_playlist_filtered() {
+                matches.row_data(display as usize)
+            } else {
+                Some(display)
+            };
+            source
+                .and_then(|i| rows.row_data(i as usize))
+                .map(|r| art.invoke_placeholder(r.track_id))
+                .unwrap_or_default()
+        })
+        .collect();
+    ui.set_artwork_offset(start);
+    ui.set_browse_artwork(model(images));
+}
+
 fn show(ui: &AppWindow, page: Page, has_parent: bool, generation: usize) {
     // Publish routes and models in the same order as the application.
     ui.set_playlist_order_scope("".into());
@@ -215,6 +238,8 @@ fn show(ui: &AppWindow, page: Page, has_parent: bool, generation: usize) {
         vec![]
     }));
     ui.set_browse_rows(model(rows));
+    ui.set_playlist_add_songs(page == Page::Manual);
+    sample_artwork(ui);
     ui.set_playlist_actions(PlaylistActions {
         play: page.is_detail(),
         queue: matches!(page, Page::Manual | Page::Rules),
@@ -247,6 +272,7 @@ fn show_manual_loading(ui: &AppWindow, generation: usize) {
     ui.set_playlist_order_scope("".into());
     ui.set_page_album_id("".into());
     ui.set_page_kind("playlist".into());
+    ui.set_playlist_add_songs(false);
     ui.set_page_key(Page::Manual.kind().into());
     ui.set_page_title("Playlist".into());
     ui.set_playlist_metadata(Default::default());
@@ -265,6 +291,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let journal = Rc::new(OpenOptions::new().write(true).create_new(true).open(path)?);
     let ui = AppWindow::new()?;
     playlist_view::install(&ui);
+    let window = ui.as_weak();
+    ui.on_artwork_viewport(move || sample_artwork(&window.unwrap()));
     let art = ui.global::<PlaylistArt>();
     let manual = art.invoke_placeholder(Page::Manual.playlist_id().into());
     let rules = art.invoke_placeholder(Page::Rules.playlist_id().into());

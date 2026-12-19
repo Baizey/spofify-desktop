@@ -5,6 +5,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     io::Cursor,
+    ops::Range,
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
@@ -42,13 +43,46 @@ pub(crate) struct Request {
     pub page: Arc<Page>,
     pub ranked: Option<Arc<Page>>,
     pub show_ranked: bool,
-    pub window: std::ops::Range<usize>,
+    pub window: Range<usize>,
+    // Absolute page indices for just this display window. Some([]) means no matches.
+    pub filtered: Option<Vec<usize>>,
 }
 
 type Requests = watch::Receiver<Option<Request>>;
 type AccessRx = watch::Receiver<Option<Access>>;
 
+fn filtered_window(matches: &impl Model<Data = i32>, window: &Range<usize>) -> Vec<usize> {
+    (window.start..window.end.min(matches.row_count()))
+        // Never shift later covers into a missing or invalid slot.
+        .map(|i| matches.row_data(i).unwrap_or(-1) as usize)
+        .collect()
+}
+
 impl Request {
+    pub(crate) fn set_viewport(&mut self, ui: &AppWindow) -> bool {
+        let start = ui.get_artwork_start().max(0);
+        let window = start as usize..ui.get_artwork_end().max(start) as usize;
+        let show_ranked = ui.get_history_show_top();
+        let filtered = (matches!(self.route, Route::Playlist(_) | Route::SavedCollection(_))
+            && ui.get_playlist_filtered())
+        .then(|| filtered_window(&ui.get_playlist_matches(), &window));
+        if self.window == window && self.show_ranked == show_ranked && self.filtered == filtered {
+            return false;
+        }
+        self.window = window;
+        self.show_ranked = show_ranked;
+        self.filtered = filtered;
+        true
+    }
+
+    fn display_key(&self, ranked: bool, display: usize) -> Option<Key> {
+        let index = match &self.filtered {
+            Some(indices) => *indices.get(display.checked_sub(self.window.start)?)?,
+            None => display,
+        };
+        self.rows(ranked).get(index).and_then(Key::for_row)
+    }
+
     fn rows(&self, ranked: bool) -> &[Row] {
         if ranked {
             self.ranked
@@ -67,6 +101,7 @@ impl Request {
                     && self.generation == next.generation
                     && self.route == next.route
                     && self.window == next.window
+                    && self.filtered == next.filtered
                     && self.show_ranked == next.show_ranked
                     && (!self.show_ranked
                         || match (&self.ranked, &next.ranked) {
@@ -134,22 +169,27 @@ pub(crate) fn retain_covers(ui: &AppWindow, before: Option<&Request>, after: Opt
     let ranked = ui.get_artwork_ranked();
     let offset = ui.get_artwork_offset() as usize;
     if let Some(model) = displayed.as_any().downcast_ref::<VecModel<Image>>() {
-        remap_covers(model, offset, before.rows(ranked), after.rows(ranked));
+        remap_covers(model, offset, ranked, before, after);
     }
 }
 
-fn remap_covers(model: &VecModel<Image>, offset: usize, before: &[Row], after: &[Row]) {
+fn remap_covers(
+    model: &VecModel<Image>,
+    offset: usize,
+    ranked: bool,
+    before: &Request,
+    after: &Request,
+) {
     let known: HashMap<_, _> = (0..model.row_count())
         .filter_map(|i| {
             let image = model.row_data(i)?;
-            (image.size().width > 0).then_some((Key::for_row(before.get(offset + i)?)?, image))
+            (image.size().width > 0).then_some((before.display_key(ranked, offset + i)?, image))
         })
         .collect();
     let rows = (0..model.row_count())
         .map(|i| {
             after
-                .get(offset + i)
-                .and_then(Key::for_row)
+                .display_key(ranked, offset + i)
                 .and_then(|key| known.get(&key).cloned())
                 .unwrap_or_default()
         })
@@ -216,14 +256,20 @@ struct Targets {
 
 impl Targets {
     fn new(request: &Request) -> Self {
+        let available = match &request.filtered {
+            Some(indices) => indices.len(),
+            None => request
+                .rows(request.show_ranked)
+                .len()
+                .saturating_sub(request.window.start),
+        };
         Self {
             hero: Key::for_route(&request.route),
             rows: request
-                .rows(request.show_ranked)
-                .iter()
-                .skip(request.window.start)
-                .take(request.window.len())
-                .map(Key::for_row)
+                .window
+                .clone()
+                .take(available)
+                .map(|display| request.display_key(request.show_ranked, display))
                 .collect(),
         }
     }
@@ -666,6 +712,7 @@ mod tests {
             generation,
             route,
             window: 0..WINDOW,
+            filtered: None,
             ranked: None,
             show_ranked: false,
             page: Arc::new(Page {
@@ -695,20 +742,83 @@ mod tests {
         let first = Image::from_rgba8(Pixels::new(1, 1));
         let second = Image::from_rgba8(Pixels::new(2, 2));
         let model = VecModel::from(vec![first.clone(), second.clone(), Image::default()]);
-        let old = [track("offscreen"), track("a"), track("b"), track("c")];
+        let route = Route::Search("tracks".into());
+        let old = request(
+            1,
+            1,
+            route.clone(),
+            vec![track("offscreen"), track("a"), track("b"), track("c")],
+        );
         let album = Row {
             key: RowKey::Album("a".into()),
             ..Row::default()
         };
-        remap_covers(
-            &model,
+        let new = request(
             1,
-            &old,
-            &[track("other"), track("b"), album, track("a")],
+            2,
+            route,
+            vec![track("other"), track("b"), album, track("a")],
         );
+        remap_covers(&model, 1, false, &old, &new);
         assert_eq!(model.row_data(0), Some(second));
         assert_eq!(model.row_data(1).unwrap().size().width, 0);
         assert_eq!(model.row_data(2), Some(first));
+    }
+
+    #[test]
+    fn sparse_playlist_targets_only_the_display_window_and_uses_recording_ids() {
+        let mut rows: Vec<_> = (0..160)
+            .map(|i| Row {
+                id: format!("track-{i}"),
+                key: RowKey::ManualEntry {
+                    playlist_id: "p".into(),
+                    entry_id: format!("entry-{i}"),
+                },
+                ..Row::default()
+            })
+            .collect();
+        rows[150].id = "track-3".into();
+        rows[150].key = RowKey::DerivedOccurrence {
+            playlist_id: "p".into(),
+            occurrence_id: "other".into(),
+        };
+        let mut view = request(1, 1, Route::Playlist("p".into()), rows);
+        let matches = VecModel::from(vec![0, 3, -1, 80, 150, 159]);
+        view.window = 1..5;
+        view.filtered = Some(filtered_window(&matches, &view.window));
+        let targets = Targets::new(&view);
+        let first = Key(CatalogKind::Track, "track-3".into());
+        let second = Key(CatalogKind::Track, "track-80".into());
+        assert_eq!(targets.keys(), [first.clone(), second.clone()]);
+        assert_eq!(
+            targets.rows,
+            [Some(first.clone()), None, Some(second), Some(first)]
+        );
+        view.window = 6..10;
+        view.filtered = Some(filtered_window(&matches, &view.window));
+        assert!(Targets::new(&view).rows.is_empty());
+    }
+
+    #[test]
+    fn changing_matches_in_place_remaps_known_covers_and_rejects_old_frames() {
+        let rows = (0..10)
+            .map(|i| Row {
+                key: RowKey::Track(i.to_string()),
+                ..Row::default()
+            })
+            .collect();
+        let mut old = request(1, 1, Route::SavedCollection("p".into()), rows);
+        old.window = 2..4;
+        old.filtered = Some(vec![5, 7]);
+        let mut new = old.clone();
+        new.filtered = Some(vec![7, 9]);
+        let (_tx, requests) = watch::channel(Some(new.clone()));
+        assert!(!old.current(&requests));
+        let shared = Image::from_rgba8(Pixels::new(2, 2));
+        let model = VecModel::from(vec![Image::from_rgba8(Pixels::new(1, 1)), shared.clone()]);
+        remap_covers(&model, 2, false, &old, &new);
+        assert_eq!(model.row_data(0), Some(shared));
+        assert_eq!(model.row_data(1).unwrap().size().width, 0);
     }
 
     #[test]

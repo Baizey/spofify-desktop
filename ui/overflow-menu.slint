@@ -11,12 +11,12 @@ export global ActionCopy {
             : action == "new-rules" ? "New rules playlist" : action == "new-folder" ? "New folder"
             : action == "subfolder" ? "New subfolder" : action == "rename-folder" ? "Rename folder"
             : action == "dissolve" ? "Dissolve folder" : action == "move-to" ? "Move to…"
-            : action == "reorder" ? "Reorder" : action == "undo-layout" ? "Undo sidebar change" : action;
+            : action == "order" ? "Edit order" : action == "reorder" ? "Reorder" : action == "undo-layout" ? "Undo sidebar change" : action;
     }
     public pure function mark(action: string) -> string {
         return action == "play" ? "▶" : action == "queue" ? "≡" : action == "add" ? "+" : action == "save" || self.offline-toggle(action) ? "↓"
             : action == "new-folder" || action == "subfolder" || action == "move-to" ? "folder"
-            : action == "reorder" ? "≡" : action == "rename-folder" ? "rename" : action == "undo-layout" ? "←"
+            : action == "reorder" || action == "order" ? "≡" : action == "rename-folder" || action == "rename" ? "rename" : action == "undo-layout" ? "←"
             : action == "remove" || action == "delete" || action == "dissolve" ? "−"
             : action == "album" || action == "open-album" ? "◎"
             : action == "artist" || action == "open-artist" ? "◉" : "";

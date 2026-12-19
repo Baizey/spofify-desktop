@@ -290,8 +290,7 @@ class Review:
         return wait(id_, find)
 
     def control(self, label):
-        # The playlist header and its sticky strip show alternate Edit order
-        # buttons. Search the content pane, not the queue's identically named button.
+        # Playlist and Queue both have a Done button in their respective panes.
         pane = self.handle("queue-pane" if self.surface == "queue" else "main")
         return wait(f"enabled {self.surface} {label}", lambda: next(
             (e for e in self.tree(pane) if self.window.matches(e, label)
@@ -302,15 +301,15 @@ class Review:
         self.surface = surface
         if surface == "playlist":
             self.window.open_playlist(PLAYLIST)
-        # At 1280 px AppWindow opens the wide queue by default.
-        if surface == "queue":
+            self.window.click("Edit order", within=self.window.playlist_actions())
+        else:
+            # At 1280 px AppWindow opens the wide queue by default.
             self.frame("00-normal")
-        self.window.click_element(self.control("Edit order"))
+            self.window.click_element(self.control("Edit order"))
         self.editor = self.handle(f"{surface}-order")
         self.frame("01-editor-open", self.layout())
         self.idle_alignment()
         if surface == "playlist":
-            # The editable playlist reserves its order lane in both modes.
             # Move one row down so row 007 clears the dock and autoscroll edge.
             viewport, _ = self.rows()
             _, top, _, bottom = bounds(self.row(6))
@@ -688,7 +687,7 @@ def main():
                                     review.keyboard()
                                     review.edge_gesture()
                                 window.click_element(review.control("Done"))
-                                review.control("Edit order")
+                                review.control("Playlist actions" if surface == "playlist" else "Edit order")
                                 review.frame("06-done")
                     finally:
                         if (root / "desktop.log").exists():

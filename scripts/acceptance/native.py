@@ -170,6 +170,15 @@ class Window:
         button = self.rail_playlist(title)
         self.mcp.call("click_element", {"elementHandle": button["handle"], "action": "SingleClick", "button": "Right"})
 
+    def playlist_actions(self, *, keyboard=False):
+        # The sidebar menu has contextual labels, and the wide Queue has its
+        # own Edit order. Resolve detail commands only inside this popup.
+        if keyboard:
+            self.key(RETURN)
+        else:
+            self.click("Playlist actions")
+        return self.find("Playlist actions", roles=("List",))
+
     def settings_tab(self, label):
         self.section("Settings")
         viewport = wait("Settings viewport", lambda: element_id(self.elements(), "catalog-scroll"))
@@ -325,6 +334,23 @@ def contains(parent, child, slack=1):
     x, y, right, bottom = bounds(child)
     px, py, pright, pbottom = bounds(parent)
     return px - slack <= x < right <= pright + slack and py - slack <= y < bottom <= pbottom + slack
+
+
+def visible_playlist_lines(elements, viewport):
+    # Mounted rows can be inside the scroll viewport but under the sticky toolbar.
+    tools = element_id(elements, "tools")
+    if not tools:
+        return []  # Detail can still be mounting after Back.
+    top = bounds(tools)[3]
+    return [e for e in elements if element_type([e], "MediaLine") and contains(viewport, e)
+            and bounds(e)[1] >= top - 1]
+
+
+def assert_playlist_spacing(boxes):
+    # Compare the old page boundary with its neighbors, not a fixed row pitch.
+    gaps = [b[1] - a[3] for a, b in zip(boxes, boxes[1:])]
+    check(all(abs(box[0] - boxes[0][0]) <= 1 for box in boxes) and min(gaps) >= 0 and max(gaps) - min(gaps) <= 1,
+          f"playlist boundary is not one continuous list: {boxes}")
 
 
 def assert_disjoint(controls):
@@ -821,9 +847,9 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
             open_manual(window)
             manual_actions(window, capture="04-playlist-actions-1910")
             playlist_row_menu(window)
-            wide_queue_toggle(window, lambda: window.title(PLAYLIST), order_lane=True)
+            wide_queue_toggle(window, lambda: window.title(PLAYLIST))
             window.resize(COMPACT)
-            pane_layout(window, wide=False, order_lane=True)
+            pane_layout(window, wide=False)
             compact_queue(window, lambda: window.title(PLAYLIST), capture="05-queue-empty-compact")
             manual_actions(window, capture="05-playlist-actions-640")
             typed_catalog(window, COMPACT[0], capture=True, check_compact_targets=True)
@@ -831,8 +857,7 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
             window.find("Player & device", roles=("Button",))
             window.find("Capsule bars", roles=("Button",))
             window.pixels("06-settings-compact", COMPACT[0])
-            # Give the duplicate-row gestures room to use the actual hit targets,
-            # independent of how the direct actions wrap in the compact checks.
+            # Give the duplicate-row gestures room to clear the metadata links.
             window.resize(DESKTOP)
             track_play_and_highlight(window, ready["play_requests"])
             dock_title_routes(window, ready["play_requests"])
@@ -902,7 +927,7 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
                 if mode != DESKTOP:
                     window.resize(mode)
                 window.title(PLAYLIST)
-                pane_layout(window, wide=True, order_lane=True)
+                pane_layout(window, wide=True)
                 queue_state(window, populated=True)
                 window.pixels(f"04-dock-{mode[0]}", mode[0])
                 with verify(failures, f"dock geometry at {mode[0]}"):
@@ -919,7 +944,7 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
             dock = player_bar(window)
             window.find(DOCK_TITLE, roles=("Button",), within=dock)
             before_pause = dock_identity(window)
-            pane_layout(window, wide=False, order_lane=True)
+            pane_layout(window, wide=False)
             window.pixels("05-dock-compact", COMPACT[0])
             with verify(failures, "compact dock geometry"):
                 assert_dock_layout(window)
@@ -935,7 +960,7 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
             observe("paused or finished playback retains a canonical queue occurrence", paused_selection)
             window.find("Play", roles=("Button",), within=dock)
             check(dock_identity(window) == before_pause, "pausing moved or replaced the dock")
-            pane_layout(window, wide=False, order_lane=True)
+            pane_layout(window, wide=False)
             assert_dock_layout(window)
             window.pixels("06-dock-paused-compact", COMPACT[0])
             print("PASS canonical paused selection retains the dock and its controls", flush=True)

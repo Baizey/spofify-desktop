@@ -84,9 +84,9 @@ component BrowseLine inherits MediaLine {
     detail: page-kind == "search" ? (self.availability-status ? "Unavailable" : "")
         : self.show-offline-status && entry.download-missing ? entry.detail + self.download-separator + "Not downloaded"
         : entry.detail;
-    title-opens-album: entry.kind == "track" && (page-kind == "search" || is-playlist);
+    title-opens-album: entry.kind == "track" && (page-kind == "search" || self.playlist-track-row);
     type-mark: page-kind == "search" && (entry.kind == "album" || entry.kind == "artist") ? Copy.mark(entry.kind) : "";
-    sequence: page-kind == "album" || is-playlist ? index + 1 : 0;
+    sequence: page-kind == "album" || self.playlist-track-row ? index + 1 : 0;
     occurrence-description: is-playlist || page-kind == "saved-collection" ? "Song " + (index + 1) : "";
     credits: entry.credits; metadata-enabled: page-kind != "picker";
     album-id: entry.album-id; album-name: entry.album-name;
@@ -186,6 +186,21 @@ export component AppWindow inherits Window {
     callback rail-playlist-action(string, string, string);
     // The scroll surface owns geometry; the adapter mounts only these absolute indices.
     in property <[int]> visible-playlist-indices;
+    pure callback playlist-management(PlaylistActions, bool) -> [string];
+    pure callback find-playlist-rows([BrowseRow], string) -> [int];
+    pure callback match-position([int], int) -> int;
+    private property <bool> finding;
+    private property <string> find-query;
+    out property <bool> playlist-filtered: root.playlist-detail && root.finding && root.find-query != "";
+    out property <[int]> playlist-matches: root.playlist-filtered ? root.find-playlist-rows(root.browse-rows, root.find-query) : [];
+    changed playlist-matches => { root.artwork-viewport(); }
+    private property <int> playlist-size: root.playlist-filtered ? root.playlist-matches.length : root.browse-rows.length;
+    pure function source-index(display: int) -> int {
+        return root.playlist-filtered ? root.playlist-matches[display] : display;
+    }
+    public pure function display-index(source: int) -> int {
+        return source >= 0 && root.playlist-filtered ? root.match-position(root.playlist-matches, source) : source;
+    }
     callback playlist-viewport-changed(int, int);
     // Invalidates in-flight row gestures before an accepted model changes indices.
     in property <string> browse-model-key;
@@ -195,11 +210,11 @@ export component AppWindow inherits Window {
     private property <int> artwork-first;
     out property <int> artwork-start: max(0, floor(root.artwork-first / 8) * 8 - 2);
     out property <int> artwork-end: root.artwork-start + ceil(root.height / 48px) + 12;
-    callback artwork-viewport(int, int, bool);
-    changed artwork-end => { root.artwork-viewport(root.artwork-start, root.artwork-end, root.history-show-top); }
+    callback artwork-viewport();
+    changed artwork-end => { root.artwork-viewport(); }
     changed history-show-top => {
         root.artwork-first = 0;
-        root.artwork-viewport(root.artwork-start, root.artwork-end, root.history-show-top);
+        root.artwork-viewport();
     }
     pure function row-cover(i: int, ranked: bool) -> image {
         let slot = i - root.artwork-offset;
@@ -507,6 +522,8 @@ export component AppWindow inherits Window {
         property <int> playlist-return-row: -1;
         property <string> playlist-return-occurrence;
         property <string> playlist-return-control;
+        property <bool> return-finding;
+        property <string> return-query;
         property <bool> returning;
         property <string> restoring-key;
         property <length> restoring-y;
@@ -538,11 +555,11 @@ export component AppWindow inherits Window {
                     if root.now-track-id == root.title-return-key && root.now-album-id == root.title-return-album
                         && root.page-album-id != root.title-return-album { shell.dock-title-focus-serial += 1; }
                     else { player.focus-now(); }
-                } else if root.title-return-source == "playlist" && root.is-playlist {
+                } else if root.title-return-source == "playlist" && root.playlist-detail {
                     let i = root.title-return-row;
                     if i >= 0 && i < root.browse-rows.length && root.browse-rows[i].occurrence-key == root.title-return-key
                         && root.browse-rows[i].album-id == root.title-return-album {
-                        catalog-list.focus-row(i, true, "album:" + root.title-return-album, root.title-return-key, true);
+                        catalog-list.focus-row(root.display-index(i), true, "album:" + root.title-return-album, root.title-return-key, true);
                     }
                 }
             }
@@ -567,6 +584,8 @@ export component AppWindow inherits Window {
         changed account-scope => {
             self.search-return-key = "";
             self.playlist-return-key = "";
+            self.return-query = ""; self.return-finding = false;
+            root.find-query = ""; root.finding = false;
             self.restoring-key = "";
             self.returning = false;
             self.restore-title-focus = false;
@@ -581,6 +600,8 @@ export component AppWindow inherits Window {
                 self.playlist-return-row = row;
                 self.playlist-return-occurrence = row >= 0 && row < root.browse-rows.length ? root.browse-rows[row].occurrence-key : "";
                 self.playlist-return-control = control;
+                self.return-finding = root.finding;
+                self.return-query = root.find-query;
             }
         }
         function browse(op: string, index: int) {
@@ -626,10 +647,11 @@ export component AppWindow inherits Window {
             catalog-scroll.set-scroll(self.restoring-y);
             if catalog-scroll.content-y == self.restoring-y || (root.playlist-detail && !root.page-busy) {
                 let row = self.restoring-row;
-                if root.playlist-detail && row >= catalog-list.mount-range.start && row < catalog-list.mount-range.end
+                let display = root.display-index(row);
+                if root.playlist-detail && display >= catalog-list.mount-range.start && display < catalog-list.mount-range.end
                     && root.browse-rows[row].occurrence-key == self.playlist-return-occurrence
                     && self.playlist-return-control != "album:" + root.browse-rows[row].album-id {
-                    catalog-list.focus-row(row, false, self.playlist-return-control, self.playlist-return-occurrence, false);
+                    catalog-list.focus-row(display, false, self.playlist-return-control, self.playlist-return-occurrence, false);
                 }
                 self.restoring-key = "";
             }
@@ -648,11 +670,11 @@ export component AppWindow inherits Window {
         function restore-playlist-source(y: length, before: int, after: int, control: string, occurrence: string) {
             if !root.playlist-detail { return; }
             self.source-restore-key = catalog-scroll.scroll-key;
-            self.source-restore-y = after >= 0 ? y - (after - before) * catalog-list.pitch : y;
+            self.source-restore-y = after >= 0 && before >= 0 ? y - (after - before) * catalog-list.pitch : y;
             self.source-restore-focus = after;
             self.source-restore-control = control;
             self.source-restore-occurrence = occurrence;
-            if before >= 0 && after < 0 { catalog-list.focus(); }
+            if before >= 0 && self.source-restore-focus < 0 { catalog-list.focus(); }
         }
         Timer {
             interval: 1ms; running: shell.source-restore-key != "";
@@ -660,7 +682,7 @@ export component AppWindow inherits Window {
                 if shell.source-restore-key == catalog-scroll.scroll-key && root.playlist-detail {
                     catalog-scroll.set-scroll(shell.source-restore-y);
                     if shell.source-restore-focus >= 0 {
-                        catalog-list.focus-row(shell.source-restore-focus, false, shell.source-restore-control, shell.source-restore-occurrence,
+                        catalog-list.focus-row(shell.source-restore-focus, true, shell.source-restore-control, shell.source-restore-occurrence,
                             shell.source-restore-control != "");
                     }
                 }
@@ -676,6 +698,8 @@ export component AppWindow inherits Window {
             catalog-list.focused-row = -1;
             catalog-list.focus-owner = -1;
             catalog-list.focus-request = -1;
+            root.finding = false;
+            root.find-query = "";
             catalog-scroll.set-scroll(0px);
             if self.returning {
                 self.returning = false;
@@ -683,6 +707,8 @@ export component AppWindow inherits Window {
                     self.restoring-key = self.search-return-key;
                     self.restoring-y = self.search-return-y;
                 } else if root.playlist-detail && catalog-scroll.scroll-key == self.playlist-return-key {
+                    root.finding = self.return-finding;
+                    root.find-query = self.return-query;
                     self.restoring-key = self.playlist-return-key;
                     self.restoring-y = self.playlist-return-y;
                     self.restoring-row = self.playlist-return-row;
@@ -781,6 +807,7 @@ export component AppWindow inherits Window {
             }
             if event.text == Key.Escape {
                 if rail.cancel-grab() || queue-order.cancel-grab() || playlist-order.cancel-grab() { return accept; }
+                if playlist-header.active && playlist-header.close-find() { return accept; }
             }
             if event.text == Key.Escape || (event.modifiers.alt && event.text == Key.LeftArrow) {
                 if root.compact-queue-open {
@@ -892,46 +919,16 @@ export component AppWindow inherits Window {
                     }
                 }
                 property <bool> can-edit-order: root.is-playlist && root.playlist-order-scope != "";
-                // Only one Edit order target is shown. Keep the established deep-scroll
-                // shortcut and restore to it without revealing the header on Done.
-                property <bool> sticky-order: self.can-edit-order
-                    && -catalog-scroll.content-y > header-slot.y + playlist-header.order-top;
-                changed sticky-order => {
-                    if !self.can-edit-order || !catalog-scroll.visible || !history-pane.visible { return; }
-                    if self.sticky-order && playlist-header.order-has-focus && edit-playlist-order.enabled {
-                        edit-playlist-order.take-focus();
-                    } else if !self.sticky-order && edit-playlist-order.has-focus {
-                        playlist-header.focus-order();
-                    }
-                }
                 function begin-playlist-order() {
                     if !self.can-edit-order || root.editor-open { return; }
                     queue-order.cancel-grab();
                     shell.queue-order-edit = false;
-                    shell.playlist-order-start = catalog-list.first-visible;
+                    shell.playlist-order-start = root.playlist-size > 0 ? root.source-index(catalog-list.first-visible) : 0;
                     shell.playlist-order-edit = true;
                     playlist-order.focus-list();
                 }
-                sticky-order-lane := Rectangle {
-                    x: main.inset; y: root.toolbar-height; width: parent.width - 2 * main.inset;
-                    // Keep the viewport fixed while the sticky shortcut or order
-                    // mode changes, even if the order model temporarily loses its
-                    // write token (for example after an unconfirmed reorder).
-                    height: root.is-playlist && (main.can-edit-order || root.playlist-order-rows.length > 0
-                        || shell.playlist-order-edit) ? 46px : 0px;
-                    visible: self.height > 0px && !root.editor-open && !root.compact-queue-open;
-                    edit-playlist-order := Action {
-                        x: parent.width - self.width; y: 8px; width: self.min-width;
-                        text: "Edit order";
-                        quiet: true; secondary-ink: Theme.muted;
-                        visible: sticky-order-lane.visible && main.sticky-order && !shell.playlist-order-edit;
-                        enabled: self.visible;
-                        click-scope: root.playlist-order-scope;
-                        clicked => { main.begin-playlist-order(); }
-                    }
-                }
                 history-pane := FocusScope {
-                    x: 0px; y: root.toolbar-height + sticky-order-lane.height; width: parent.width; height: parent.height - self.y;
+                    x: 0px; y: root.toolbar-height; width: parent.width; height: parent.height - self.y;
                     visible: !root.editor-open && !root.compact-queue-open;
                     focus-on-click: false; focus-on-tab-navigation: false;
                     if root.is-now: now := NowPlaying {
@@ -1032,16 +1029,18 @@ export component AppWindow inherits Window {
                         function set-scroll(y: length) {
                             self.content-y = clamp(y, min(0px, self.visible-height - self.content-height), 0px);
                         }
+                        property <length> pinned: root.playlist-detail ? playlist-header.pinned-height : 0px;
                         function reveal(y: length, h: length) {
-                            if y < -self.content-y { self.set-scroll(-y); }
+                            if y < self.pinned - self.content-y { self.set-scroll(self.pinned - y); }
                             else if y + h > -self.content-y + self.visible-height { self.set-scroll(self.visible-height - y - h); }
                         }
                         catalog := VerticalLayout {
                             x: 0px; y: 0px; width: catalog-scroll.visible-width;
                             padding-left: main.inset; padding-right: main.inset;
-                            padding-top: root.is-history ? 10px : main.narrow ? 14px : 23px; padding-bottom: 24px;
+                            padding-top: root.playlist-detail ? 0px : root.is-history ? 10px : main.narrow ? 14px : 23px; padding-bottom: 24px;
                             spacing: root.is-history ? 5px : 8px; alignment: start;
                             header-slot := Rectangle {
+                                z: root.playlist-detail ? 1 : 0;
                                 visible: !root.is-history;
                                 min-height: root.is-history ? 0px : root.playlist-detail ? playlist-header.min-height : hero-layout.preferred-height;
                                 preferred-height: self.min-height;
@@ -1070,17 +1069,27 @@ export component AppWindow inherits Window {
                                 playlist-header := PlaylistDetailHeader {
                                     visible: root.playlist-detail;
                                     active: self.visible && !root.editor-open && !shell.playlist-order-edit && !root.compact-queue-open;
-                                    compact: main.narrow;
+                                    x: -main.inset; y: 0px; width: catalog-scroll.visible-width; height: parent.height;
+                                    inset: main.inset; scroll: -catalog-scroll.content-y;
+                                    window-height: root.height; viewport-height: catalog-scroll.visible-height;
                                     title: root.catalog-title; metadata: root.playlist-metadata; description: root.playlist-description;
-                                    artwork: root.page-artwork.width > 0 ? root.page-artwork
-                                        : PlaylistArt.placeholder(root.is-playlist ? root.active-playlist : root.saved-playlist-id);
+                                    artwork: root.page-artwork;
+                                    banner: root.page-artwork.width > 0 ? root.no-artwork
+                                        : PlaylistArt.panorama(root.is-playlist ? root.active-playlist : root.saved-playlist-id);
                                     play: self.visible && root.playlist-actions.play;
                                     queue: self.visible && root.playlist-actions.queue;
                                     queue-enabled: !root.saved-view || root.saved-queue-enabled;
                                     add-songs: self.visible && root.playlist-add-songs;
-                                    rename: self.visible && root.playlist-actions.rename;
-                                    rules: self.visible && root.playlist-actions.rules;
-                                    edit-order: main.can-edit-order; sticky-order: main.sticky-order;
+                                    management: self.visible ? root.playlist-management(root.playlist-actions, main.can-edit-order) : [];
+                                    searchable: self.visible && root.browse-rows.length > 0;
+                                    finding <=> root.finding; query <=> root.find-query;
+                                    matches: root.playlist-size;
+                                    find-changed => {
+                                        catalog-list.focus-request = -1;
+                                        root.artwork-first = 0;
+                                        catalog-scroll.set-scroll(max(-self.hero-height, catalog-scroll.content-y));
+                                    }
+                                    find-accepted => { catalog-list.focus-row(0, true, "", "", false); }
                                     offline-action: self.visible ? root.playlist-actions.offline-action : "";
                                     remove-action: self.visible ? root.playlist-actions.remove-action : "";
                                     saved: root.playlist-offline-state.saved; offline-feedback: root.playlist-offline-state.feedback;
@@ -1088,7 +1097,6 @@ export component AppWindow inherits Window {
                                     click-scope: root.page-key + "|" + root.browse-model-key;
                                     order-scope: root.playlist-order-scope;
                                     form-return: root.form-return; form-resume: root.form-focus-serial;
-                                    focused(y, h) => { catalog-scroll.reveal(catalog.y + header-slot.y + y, h); }
                                     command(op) => {
                                         if op == "order" { main.begin-playlist-order(); }
                                         else if op == "add-songs" { shell.open-add-songs(); }
@@ -1246,23 +1254,26 @@ export component AppWindow inherits Window {
                             }
                             catalog-list := FocusScope {
                                 visible: !root.history-show-top && !catalog-scroll.catalog-results-route;
-                                min-height: root.playlist-detail ? root.browse-rows.length * self.pitch : other-rows.preferred-height;
+                                min-height: root.playlist-detail ? root.playlist-size * self.pitch : other-rows.preferred-height;
                                 focus-on-click: false;
-                                focus-on-tab-navigation: root.playlist-detail && root.browse-rows.length > 0;
+                                focus-on-tab-navigation: root.playlist-detail && root.playlist-size > 0;
                                 accessible-role: list;
                                 accessible-label: root.playlist-detail ? "Tracks" : root.catalog-title;
-                                accessible-item-count: root.browse-rows.length;
+                                accessible-item-count: root.playlist-size;
                                 accessible-orientation: vertical;
-                                property <length> pitch: ceil(Copy.row-height(true, false) / 1px) * 1px + 2px;
+                                property <length> pitch: Copy.playlist-row-height + 4px;
                                 property <length> top: catalog.y + self.y;
                                 property <length> viewport-offset: -catalog-scroll.content-y - self.top;
-                                property <int> first-visible: clamp(floor(self.viewport-offset / self.pitch), 0, max(0, root.browse-rows.length - 1));
+                                property <int> first-visible: clamp(floor((self.viewport-offset + catalog-scroll.pinned) / self.pitch), 0, max(0, root.playlist-size - 1));
+                                // Artwork follows display positions, even when the first match
+                                // is thousands of occurrences into the source playlist.
+                                changed first-visible => { if root.playlist-detail { root.artwork-first = self.first-visible; } }
                                 // Mount neighboring rows for natural Tab and arrow navigation.
                                 // Their positions are absolute in the one catalog ScrollView.
                                 property <RowRange> mount-range: root.playlist-detail ? {
                                     start: max(0, self.first-visible - 2),
                                     end: clamp(ceil((self.viewport-offset + catalog-scroll.visible-height) / self.pitch) + 2,
-                                        self.first-visible, root.browse-rows.length),
+                                        self.first-visible, root.playlist-size),
                                 } : { start: 0, end: 0 };
                                 changed mount-range => {
                                     let range = self.mount-range;
@@ -1271,8 +1282,8 @@ export component AppWindow inherits Window {
                                         self.focus-owner = -1;
                                         // Handoff before removing the row. focused-row is just a
                                         // navigation anchor, not evidence of live control focus.
-                                        let body-survives = self.focus-owner-on-body && owner < root.browse-rows.length
-                                            && root.browse-rows[owner].kind == "track";
+                                        let body-survives = self.focus-owner-on-body && owner < root.playlist-size
+                                            && root.browse-rows[root.source-index(owner)].kind == "track";
                                         if self.focus-owner-page == catalog-scroll.scroll-key
                                             && (self.focus-owner-on-body ? body-survives : self.focus-owner-context == self.focus-context)
                                             && root.playlist-detail && history-pane.visible && catalog-scroll.visible && self.focus-request < 0 {
@@ -1309,9 +1320,9 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 pure function matches-focus-row(index: int, control: string, occurrence: string, title: bool) -> bool {
-                                    return index >= 0 && index < root.browse-rows.length
-                                        && (occurrence == "" || occurrence == root.browse-rows[index].occurrence-key)
-                                        && (!title || control == "album:" + root.browse-rows[index].album-id);
+                                    return index >= 0 && index < root.playlist-size
+                                        && (occurrence == "" || occurrence == root.browse-rows[root.source-index(index)].occurrence-key)
+                                        && (!title || control == "album:" + root.browse-rows[root.source-index(index)].album-id);
                                 }
                                 function focus-row(index: int, reveal: bool, control: string, occurrence: string, title: bool) {
                                     if !self.matches-focus-row(index, control, occurrence, title) {
@@ -1325,42 +1336,41 @@ export component AppWindow inherits Window {
                                     self.focus-request = index;
                                 }
                                 key-pressed(event) => {
-                                    if !root.playlist-detail || root.browse-rows.length == 0 || event.modifiers.alt
+                                    if !root.playlist-detail || root.playlist-size == 0 || event.modifiers.alt
                                         || event.modifiers.control || event.modifiers.meta { return reject; }
                                     let focused = self.focus-request >= 0 ? self.focus-request : self.focused-row;
                                     let base = !self.has-focus && focused >= 0 ? focused : self.first-visible;
-                                    let page = max(1, floor(catalog-scroll.visible-height / self.pitch) - 1);
+                                    let page = max(1, floor((catalog-scroll.visible-height - catalog-scroll.pinned) / self.pitch) - 1);
                                     let key = event.text;
                                     if key == Key.UpArrow || key == Key.DownArrow || key == Key.PageUp || key == Key.PageDown
                                         || key == Key.Home || key == Key.End {
                                         let next = key == Key.UpArrow ? base - 1 : key == Key.DownArrow ? base + 1
                                             : key == Key.PageUp ? base - page : key == Key.PageDown ? base + page
-                                            : key == Key.Home ? 0 : root.browse-rows.length - 1;
-                                        self.focus-row(clamp(next, 0, root.browse-rows.length - 1), true, "", "", false);
+                                            : key == Key.Home ? 0 : root.playlist-size - 1;
+                                        self.focus-row(clamp(next, 0, root.playlist-size - 1), true, "", "", false);
                                         return accept;
                                     }
                                     return reject;
                                 }
                                 for i in root.visible-playlist-indices: Rectangle {
                                     x: 0px; y: i * catalog-list.pitch; width: parent.width; height: catalog-list.pitch;
-                                    visible: root.playlist-detail && i < root.browse-rows.length;
+                                    visible: root.playlist-detail && i < root.playlist-size;
                                     accessible-role: list-item; accessible-item-index: i;
                                     row := BrowseLine {
-                                        x: 0px; y: 0px; width: parent.width; height: parent.height - 2px;
-                                        entry: root.browse-rows[i]; index: i;
+                                        x: 0px; y: 0px; width: parent.width; height: Copy.playlist-row-height;
+                                        entry: root.browse-rows[self.index]; index: root.source-index(i);
                                         show-offline-status: root.show-offline-status;
                                         page-kind: root.page-kind; is-playlist: root.is-playlist;
                                         paint-left: main.inset; paint-right: main.inset;
                                         artwork: root.row-cover(i, false);
-                                        first-artwork-row(index) => { root.artwork-first = index; }
                                         compact: main.width < 435px; window-height: root.height;
-                                        menu-key: root.page-key + "|" + root.browse-model-key + "|" + i;
+                                        menu-key: root.page-key + "|" + root.browse-model-key + "|" + self.index;
                                         playlist-track-row: true;
                                         title-focus-key: root.page-key + "/" + self.entry.occurrence-key;
                                         property <length> row-y: catalog-list.top + i * catalog-list.pitch;
-                                        row-viewport-y: self.row-y + catalog-scroll.content-y;
+                                        row-viewport-y: self.row-y + catalog-scroll.content-y - catalog-scroll.pinned;
                                         play-viewport-height: catalog-list.visible && history-pane.visible
-                                            && catalog-scroll.visible && catalog-list.focus-request < 0 ? catalog-scroll.visible-height : 0px;
+                                            && catalog-scroll.visible && catalog-list.focus-request < 0 ? catalog-scroll.visible-height - catalog-scroll.pinned : 0px;
                                         play-focus-evicted => {
                                             catalog-list.focus(); catalog-list.focused-row = -1;
                                             root.playlist-focus-index = -1;
@@ -1389,7 +1399,7 @@ export component AppWindow inherits Window {
                                         }
                                         keyboard-focus-changed(owns, body) => {
                                             if owns {
-                                                root.playlist-focus-index = body || self.title-focused ? i : -1;
+                                                root.playlist-focus-index = body || self.title-focused ? self.index : -1;
                                                 root.playlist-focus-control = self.title-focused ? "album:" + self.album-id : "";
                                                 root.playlist-focus-occurrence = body || self.title-focused ? self.entry.occurrence-key : "";
                                                 catalog-list.focus-owner = i;
@@ -1408,10 +1418,9 @@ export component AppWindow inherits Window {
                                             if self.focus-requested { catalog-list.focus-request = -1; }
                                             else { catalog-scroll.reveal(self.row-y, self.height); }
                                         }
-                                        action(op) => { shell.browse(op, i); }
+                                        action(op) => { shell.browse(op, self.index); }
                                         page-action(op, id) => {
-                                            if root.is-playlist { shell.title-entity(op, id, "playlist", self.entry.occurrence-key, i); }
-                                            else { shell.entity(op, id, i); }
+                                            shell.title-entity(op, id, "playlist", self.entry.occurrence-key, self.index);
                                         }
                                     }
                                 }
@@ -1607,8 +1616,7 @@ export component AppWindow inherits Window {
                                 clicked => {
                                     playlist-order.cancel-grab();
                                     shell.playlist-order-edit = false;
-                                    if edit-playlist-order.enabled { edit-playlist-order.take-focus(); }
-                                    else { playlist-header.focus-order(); }
+                                    playlist-header.focus-order();
                                 }
                             }
                         }
