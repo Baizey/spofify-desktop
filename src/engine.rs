@@ -2019,16 +2019,19 @@ impl Engine {
                 .entries
                 .iter()
                 .enumerate()
-                .map(|(i, e)| QueueEntryView {
-                    key: e.key.to_string(),
-                    track_id: e.track.id.clone(),
-                    title: e.track.title.clone(),
-                    subtitle: e.track.subtitle.clone(),
-                    album_name: e.track.album_name.clone(),
-                    album_id: local_album(&e.track),
-                    credits: local_credit_views(&e.track),
-                    current: self.local.position == Some(i),
-                    upcoming: i >= self.local.upcoming_start(),
+                .map(|(i, e)| {
+                    let credits = local_credit_views(&e.track);
+                    QueueEntryView {
+                        key: e.key.to_string(),
+                        track_id: e.track.id.clone(),
+                        title: e.track.title.clone(),
+                        subtitle: artist_subtitle(&credits),
+                        album_name: e.track.album_name.clone(),
+                        album_id: local_album(&e.track),
+                        credits,
+                        current: self.local.position == Some(i),
+                        upcoming: i >= self.local.upcoming_start(),
+                    }
                 })
                 .collect();
         }
@@ -2073,33 +2076,6 @@ fn queue_destination(keys: impl Iterator<Item = u64>, key: u64, after: Option<u6
         previous = Some(entry);
     }
     anchor_exists && moving.is_some_and(|original| original != after)
-}
-
-fn queue_order_rows(queue: &[QueueEntryView]) -> Vec<crate::ReorderRow> {
-    let mut rows = Vec::with_capacity(queue.len());
-    for (phase, section) in [(0, "NOW PLAYING"), (1, "UP NEXT"), (2, "PLAYED")] {
-        let mut first = true;
-        for row in queue.iter().filter(|r| {
-            (if r.current {
-                0
-            } else if r.upcoming {
-                1
-            } else {
-                2
-            }) == phase
-        }) {
-            rows.push(crate::ReorderRow {
-                key: row.key.as_str().into(),
-                track_id: row.track_id.as_str().into(),
-                title: row.title.as_str().into(),
-                subtitle: artist_subtitle(&row.credits).into(),
-                reorderable: phase == 1,
-                section: if first { section.into() } else { "".into() },
-            });
-            first = false;
-        }
-    }
-    rows
 }
 
 fn local_credit_views(track: &LocalTrack) -> Vec<CreditView> {
@@ -2320,9 +2296,6 @@ impl PlayerView {
                     .zip(queue.iter())
                     .all(|(entry, row)| entry.matches(&row))
             {
-                ui.set_queue_order_rows(ModelRc::new(VecModel::from(queue_order_rows(
-                    &self.queue,
-                ))));
                 ui.set_queue_rows(ModelRc::new(VecModel::from(
                     self.queue
                         .into_iter()

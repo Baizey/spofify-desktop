@@ -35,6 +35,7 @@ mod playlist_pins;
 mod playlist_view;
 use api::preferences;
 mod presentation;
+mod queue_view;
 mod quick_add;
 mod replica;
 mod rule_editor;
@@ -76,7 +77,6 @@ fn clear(ui: &AppWindow) {
     ui.set_browse_rows(Default::default());
     ui.set_queue_order_token("".into());
     ui.set_queue_order_writable(false);
-    ui.set_queue_order_rows(Default::default());
     ui.set_queue_rows(Default::default());
     ui.set_device_rows(Default::default());
     ui.set_account_label("".into());
@@ -118,6 +118,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.global::<AccountProfile>()
         .on_initials(|name| artwork::monogram(&name).into());
     playlist_view::install(&ui);
+    queue_view::install(&ui);
     motion::install(&ui);
     if cfg!(debug_assertions) && std::env::var_os("SLINT_MCP_PORT").is_some() {
         ui.set_inspection_reorder_line(std::env::var_os("SPOFIFY_INSPECT_REORDER_LINE").is_some());

@@ -426,6 +426,14 @@ def lifecycle(window, update, expect):
     check(dock_identity(window) == dock, "opening a playlist editor moved or replaced the dock")
     locked = window.find(TRIGGER, roles=BUTTON, within=player_bar(window))
     check(not locked.get("accessibleEnabled"), "playlist editor leaves the dock's Devices trigger enabled")
+    pane = element_id(window.elements(), "queue-pane")
+    check(pane, "playlist editor closed the wide queue pane")
+    controls = window.subtree(pane, max_elements=1000)
+    for label in ("Close play queue", "Shuffle", "Repeat", "Up next", "Played", "Clear upcoming"):
+        control = named(window, controls, label)
+        check(control and not control.get("accessibleEnabled"), f"playlist editor did not lock queue {label}")
+    check(not named(window, controls, r"Play (track: )?Queue recording .*|Open album for Queue recording .*"),
+          "playlist editor left a queue row actionable")
     field = window.find(search, roles=("TextInput",))
     check(not field.get("accessibleEnabled") and field.get("accessibleValue") == query,
           "opening the playlist editor did not lock Search while preserving its query")

@@ -17,9 +17,9 @@ from PIL import Image, ImageChops
 
 sys.dont_write_bytecode = True
 from fixture import Failure, check, private_env
-from native import (COMPACT, DESKTOP, ESCAPE, MINIMUM, RETURN, ULTRAWIDE, WIDE,
+from native import (COMPACT, DESKTOP, ESCAPE, MINIMUM, RETURN, SHIFT, ULTRAWIDE, WIDE,
                     assert_dock_layout, assert_queue_columns, assert_transport, bounds,
-                    contains, desktop, dock_identity, element_id, element_type, named, player_bar, wait)
+                    contains, desktop, dock_identity, element_id, element_type, named, player_bar, queue_tabs, wait)
 
 
 TAB = "\t"
@@ -75,10 +75,13 @@ def focus_checks(window):
     ring(window, "Close play queue", False)
     window.key(TAB)
     pane = element_id(window.elements(), "queue-pane")
-    shuffle = named(window, window.subtree(pane, max_elements=1000), "Shuffle")
+    title = button(window, "Open album for Queue recording 1", within=pane)
     image = frame(window)
-    check(shuffle and has_ring(image, shuffle), "Tab from the pointer-opened queue did not show keyboard focus")
+    check(has_ring(image, title), "Tab from Close did not show focus on the pinned current title")
     check(not has_ring(image, button(window, "Close play queue")), "old queue ring remained after Tab")
+    for label in ("Close play queue", "Repeat", "Shuffle"):
+        window.shortcut(SHIFT, TAB)
+        ring(window, label, True, within=pane)
 
     window.key(ESCAPE)
     window.absent("Close play queue", roles=("Button",))
@@ -120,40 +123,56 @@ def painted_transport(window, transport, surface):
 def queue_pixels(window):
     assert_queue_columns(window)
     pane = element_id(window.elements(), "queue-pane")
-    elements = window.subtree(pane, max_elements=1000)
-    scroll = element_id(elements, "queue-scroll")
-    image = frame(window)
     columns = {}
-    for row in elements:
-        if not element_type([row], "MediaLine") or not contains(scroll, row):
-            continue
+
+    def metadata(image, row, number):
         content = window.subtree(row)
-        label = next((e["accessibleLabel"].removeprefix("Play track: ").removeprefix("Open album for ")
-                      for e in content if window.matches(e, r"(?:Play track: |Open album for )?Queue recording [012]")), None)
-        check(label, "missing accessible queue row label")
-        if label == "Queue recording 1":
-            cover = element_type(content, "Cover")
-            check(cover and any(rgb == (75, 53, 94) for _, _, rgb in rect_pixels(image, cover)),
-                  "fixture's current queue row did not paint artwork")
-        words = element_id(content, "words")
-        text = window.subtree(words)
-        lines = [element_type(text, "TrackTitle"), element_type(text, "CreditLine")]
-        check(all(lines) and not element_type(text, "AlbumLink"),
-              f"expected only title and artist in a visible queue row: {bounds(words)}")
+        label = f"Queue recording {number}"
+        check(named(window, content, "Open album for " + label), f"missing album link for {label}")
+        lines = [element_type(content, "TrackTitle"), element_type(content, "CreditLine")]
+        check(all(lines) and not element_type(content, "AlbumLink"),
+              f"expected only title and artist in a visible queue row: {bounds(row)}")
         starts = []
         for line in lines:
             ink = [x for x, _, color in rect_pixels(image, line) if max(color) >= 170]
             check(ink, f"no legible queue text at {bounds(line)}")
             starts.append(min(ink))
         check(max(starts) - min(starts) <= 1, f"queue title and artist paint misaligned: {starts}")
-        columns[label] = starts
-    expected = {"Queue recording 1", "Queue recording 2"}
-    if window.dimensions()[0] == ULTRAWIDE[0]:
-        expected.add("Queue recording 0")
-    check(expected <= columns.keys(), f"expected visible Queue rows, got {columns}")
-    artless = [starts[0] for label, starts in columns.items() if label != "Queue recording 1"]
-    check(max(artless) - min(artless) <= 1 and columns["Queue recording 1"][0] > max(artless),
-          f"expected a shared text edge for artless rows, with only current artwork inset: {columns}")
+        columns[number] = starts
+        return content
+
+    for tab, number in (("Up next", 2), ("Played", 0)):
+        if tab == "Played":
+            window.click(tab, within=pane)
+        move_off(window)
+        elements = window.subtree(pane, max_elements=1000)
+        check(queue_tabs(window, elements, tab) == {"Up next": 1, "Played": 1}, "incorrect queue tab counts")
+        image = frame(window)
+        card = element_type(elements, "CurrentCard")
+        cover = element_type(metadata(image, card, 1), "Cover")
+        check(cover and any(rgb == (75, 53, 94) for _, _, rgb in rect_pixels(image, cover)),
+              "fixture's pinned current track did not paint artwork")
+        scroll = element_id(elements, "queue-scroll")
+        rows = [e for e in window.subtree(scroll) if element_type([e], "MediaLine") and contains(scroll, e)]
+        check(len(rows) == 1, f"{tab} must show only its own occurrence")
+        row = metadata(image, rows[0], number)
+        check(not named(window, elements, "Edit order"), "single upcoming track exposes Edit order")
+        if tab == "Up next":
+            button(window, "Clear upcoming", within=pane)
+            play = named(window, row, "Play Queue recording 2")
+            check(play and named(window, row, "1", "Text"), "missing numbered queue Play slot")
+            window.mcp.call("hover_element", {"elementHandle": play["handle"]})
+            hovered = frame(window)
+            check(sum(min(rgb) > 220 for _, _, rgb in rect_pixels(hovered, play)) > 10
+                  and not any(min(rgb) > 220 for _, _, rgb in rect_pixels(image, play)),
+                  "hover did not replace the number with a Play glyph")
+        else:
+            check(not named(window, elements, "Clear upcoming") and not named(window, row, "Play.*"),
+                  "Played exposes upcoming actions")
+    window.click("Up next", within=pane)
+    move_off(window)
+    check(abs(columns[0][0] - columns[2][0]) <= 1 and columns[1][0] > columns[2][0],
+          f"expected a shared list text edge, with only current artwork inset: {columns}")
     print(f"PASS queue painted title and artist starts: {columns} at {window.dimensions()[0]:g}px", flush=True)
 
 

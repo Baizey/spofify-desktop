@@ -7,6 +7,8 @@ import { Copy, EmptyState, Hero, MediaLine, TrackPlayback } from "catalog.slint"
 import { PlaylistDetailHeader } from "playlist-detail.slint";
 import { PlaylistListOffline, PlaylistOfflineMark } from "playlist-list-offline.slint";
 import { ReorderList, ReorderRow } from "reorder.slint";
+import { QueuePane, QueueRow, QueueSections } from "queue.slint";
+export { QueueRow, QueueSections }
 import { ArtistCredit } from "credits.slint";
 import { Editor, SignInView } from "forms.slint";
 import { DockLayout, PlayerBar } from "playback.slint";
@@ -35,10 +37,6 @@ export struct BrowseRow {
     kind: string, title: string, subtitle: string, detail: string, playable: bool, can-open: bool, actions: [string], section: string,
     track-unavailable: bool, download-missing: bool,
     credits: [ArtistCredit], album-id: string, album-name: string, track-id: string, occurrence-key: string, playlist-pinned: bool,
-}
-export struct QueueRow {
-    key: string, track-id: string, title: string, subtitle: string, current: bool, upcoming: bool,
-    credits: [ArtistCredit], album-id: string, album-name: string,
 }
 
 export struct DockWaveform { track-id: string, binding: string, unavailable: bool, min-seconds: float, max-seconds: float, samples: [float] }
@@ -347,7 +345,10 @@ export component AppWindow inherits Window {
     in property <string> room-token;
     in property <string> media-track-token;
     in property <[QueueRow]> queue-rows;
-    in property <[ReorderRow]> queue-order-rows;
+    pure callback queue-sections([QueueRow]) -> QueueSections;
+    pure callback queue-return-played([QueueRow], string, string, string) -> bool;
+    private property <QueueSections> queue-view: root.queue-sections(root.queue-rows);
+    out property <[ReorderRow]> queue-order-rows: root.queue-view.order;
     in property <string> queue-order-token;
     in property <bool> queue-order-writable;
     in property <bool> queue-order-awaiting-echo;
@@ -421,7 +422,6 @@ export component AppWindow inherits Window {
     out property <bool> can-seek-lyrics: signed-in && can-seek && !local-mode
         && !editor-open && !compact-queue-open && is-now && lyric-seek-before-ms > 0;
     property <bool> queue-controls: local-playback ? queue-rows.length > 0 : !local-mode && remote-controls;
-    property <bool> queue-has-upcoming: queue-rows.length > 0 && queue-rows[queue-rows.length - 1].upcoming;
     property <string> catalog-title: page-kind == "offline" ? "Saved offline" : page-title != "" ? page-title : Copy.title(page-kind);
     in-out property <string> form-return;
     property <string> saved-removal-key;
@@ -543,6 +543,8 @@ export component AppWindow inherits Window {
         property <int> dock-title-focus-serial;
         changed title-return => {
             if root.title-return-source == "queue" && root.title-return-room == root.queue-room-key {
+                self.queue-order-edit = false;
+                queue-pane.select-tab(root.queue-return-played(root.queue-rows, root.title-return-key, root.title-return-track, root.title-return-album));
                 if root.wide { root.wide-queue-open = true; }
                 else { root.compact-queue-open = true; }
             }
@@ -554,7 +556,7 @@ export component AppWindow inherits Window {
             triggered => {
                 shell.restore-title-focus = false;
                 if root.title-return-source == "queue" && root.queue-shown && root.title-return-room == root.queue-room-key {
-                    queue-close.take-focus();
+                    queue-pane.focus-close(false);
                     shell.queue-title-focus-serial += 1;
                 } else if root.title-return-source == "dock" {
                     if root.now-track-id == root.title-return-key && root.now-album-id == root.title-return-album
@@ -576,13 +578,13 @@ export component AppWindow inherits Window {
         property <bool> local-playback: root.local-playback;
         property <string> order-route: root.page-kind + "|" + root.page-key;
         changed queue-visible => {
-            if !self.queue-visible { queue-order.cancel-grab(); self.queue-order-edit = false; }
+            if !self.queue-visible { queue-pane.cancel-grab(); self.queue-order-edit = false; }
         }
         changed local-mode => { self.leave-orders(); }
-        changed local-playback => { queue-order.cancel-grab(); self.queue-order-edit = false; }
+        changed local-playback => { queue-pane.cancel-grab(); self.queue-order-edit = false; }
         changed order-route => { self.leave-orders(); }
         function leave-orders() {
-            queue-order.cancel-grab(); playlist-order.cancel-grab();
+            queue-pane.cancel-grab(); playlist-order.cancel-grab();
             self.queue-order-edit = false; self.playlist-order-edit = false;
         }
         init => { self.focus(); }
@@ -750,12 +752,11 @@ export component AppWindow inherits Window {
             else {
                 if root.wide { root.wide-queue-open = true; }
                 else { root.compact-queue-open = true; }
-                if by-pointer { queue-close.take-pointer-focus(); }
-                else { queue-close.take-focus(); }
+                queue-pane.focus-close(by-pointer);
             }
         }
         function hide-queue(by-pointer: bool) {
-            queue-order.cancel-grab();
+            queue-pane.cancel-grab();
             self.queue-order-edit = false;
             if root.wide { root.wide-queue-open = false; }
             else { root.compact-queue-open = false; }
@@ -811,7 +812,7 @@ export component AppWindow inherits Window {
                 search.select-all(); return accept;
             }
             if event.text == Key.Escape {
-                if rail.cancel-grab() || queue-order.cancel-grab() || playlist-order.cancel-grab() { return accept; }
+                if rail.cancel-grab() || queue-pane.cancel-grab() || playlist-order.cancel-grab() { return accept; }
                 if playlist-header.active && playlist-header.close-find() { return accept; }
             }
             if event.text == Key.Escape || (event.modifiers.alt && event.text == Key.LeftArrow) {
@@ -926,7 +927,7 @@ export component AppWindow inherits Window {
                 property <bool> can-edit-order: root.is-playlist && root.playlist-order-scope != "";
                 function begin-playlist-order() {
                     if !self.can-edit-order || root.editor-open { return; }
-                    queue-order.cancel-grab();
+                    queue-pane.cancel-grab();
                     shell.queue-order-edit = false;
                     shell.playlist-order-start = root.playlist-size > 0 ? root.source-index(catalog-list.first-visible) : 0;
                     shell.playlist-order-edit = true;
@@ -1652,183 +1653,31 @@ export component AppWindow inherits Window {
                     cancel => { root.cancel-form(); } save => { root.submit-form(); }
                 }
             }
-            queue-pane := Rectangle {
+            queue-pane := QueuePane {
                 visible: root.queue-shown && !root.rule-editing;
                 x: root.wide ? work.width - root.queue-width : root.rail-width;
                 y: root.wide ? 0px : root.toolbar-height;
                 width: root.wide ? root.queue-width : work.width - root.rail-width;
                 height: work.height - self.y;
-                background: Theme.rail;
-                property <length> inset-left: root.compact ? 12px : 17px;
-                // Fluent's overlay scrollbar is 14px wide. Keep its hit area in the margin.
-                property <length> inset-right: root.compact ? 14px : 16px;
-                Divider { x: 0px; y: 0px; width: 1px; height: parent.height; }
-                VerticalLayout {
-                    padding-left: queue-pane.inset-left; padding-right: queue-pane.inset-right;
-                    padding-top: 10px; padding-bottom: 5px; spacing: 8px;
-                    HorizontalLayout {
-                        height: 41px; spacing: 8px; padding-left: 4px;
-                        Text { text: "Queue"; color: Theme.text; font-size: 22px; font-weight: 750; vertical-alignment: center; horizontal-stretch: 1; }
-                        Action {
-                            text: shell.queue-order-edit ? "Done" : "Edit order";
-                            visible: root.queue-order-token != "" || shell.queue-order-edit;
-                            enabled: root.queue-shown && !root.editor-open && self.visible && (shell.queue-order-edit || root.queue-order-writable);
-                            selected: shell.queue-order-edit;
-                            clicked => {
-                                if shell.queue-order-edit {
-                                    queue-order.cancel-grab();
-                                    shell.queue-order-edit = false;
-                                    self.take-focus();
-                                } else if root.queue-order-writable {
-                                    playlist-order.cancel-grab();
-                                    shell.playlist-order-edit = false;
-                                    shell.queue-order-edit = true;
-                                    queue-order.focus-list();
-                                }
-                            }
-                        }
-                        queue-close := Action {
-                            width: 36px; quiet: true; icon: "×"; enabled: root.queue-shown && !root.editor-open;
-                            pointer-focus-visible: false;
-                            accessible-label: "Close play queue"; clicked => { shell.hide-queue(self.pointer-focused); }
-                        }
-                    }
-                    if root.queue-rows.length > 0 && !shell.queue-order-edit: FlexboxLayout {
-                        flex-wrap: wrap; spacing: 6px;
-                        Action {
-                            height: 32px; text: "Shuffle"; icon: "shuffle"; quiet: true; selected: root.shuffle;
-                            selected-icon-only: true; enabled: root.queue-controls && !root.editor-open;
-                            accessible-label: "Shuffle"; accessible-description: root.shuffle ? "On" : "Off";
-                            clicked => { root.queue-action("shuffle", ""); }
-                        }
-                        Action {
-                            height: 32px; text: "Repeat";
-                            icon: root.repeat-mode == "one" ? "repeat-one" : "repeat";
-                            quiet: true; selected: root.repeat-mode == "one" || root.repeat-mode == "all";
-                            selected-icon-only: true; enabled: root.queue-controls && !root.editor-open;
-                            accessible-label: "Repeat";
-                            accessible-description: root.repeat-mode == "one" ? "Repeat track" : root.repeat-mode == "all" ? "Repeat queue" : "Off";
-                            clicked => { root.queue-action("repeat", ""); }
-                        }
-                        if root.queue-has-upcoming: Action { text: "Clear upcoming"; height: 32px; quiet: true; enabled: root.queue-controls && !root.editor-open; clicked => { root.queue-action("clear", ""); } }
-                    }
-                    Divider { }
-                    Rectangle {
-                        visible: shell.queue-order-edit;
-                        vertical-stretch: self.visible ? 1 : 0;
-                        min-height: 0px;
-                        max-height: self.visible ? 65535px : 0px;
-                        queue-order := ReorderList {
-                            // Use the same overlay-scrollbar margin as normal Queue.
-                            x: 0px; y: 0px; width: parent.width + queue-pane.inset-right; height: parent.height;
-                            visible: parent.visible;
-                            rows: root.queue-order-rows;
-                            queue-style: true;
-                            scrollbar-margin: queue-pane.inset-right;
-                            initial-index: 1;
-                            writable: root.queue-order-writable;
-                            commit-pending: root.queue-order-awaiting-echo;
-                            scope-key: self.visible && root.queue-shown ? root.queue-order-token : "";
-                            line-variant: root.inspection-reorder-line;
-                            reduced-motion: root.reduced-motion;
-                            placed(key, after) => {
-                                if self.scope-key != "" { root.queue-order-drop(self.scope-key, key, after); }
-                            }
-                        }
-                    }
-                    queue-lane := FocusScope {
-                        visible: !shell.queue-order-edit;
-                        focus-on-click: false;
-                        focus-on-tab-navigation: false;
-                        max-height: self.visible ? 65535px : 0px;
-                        min-width: queue-scroll.min-width;
-                        min-height: 0px; vertical-stretch: self.visible ? 1 : 0;
-                        // Paint row focus to the pane edges without putting row controls
-                        // under the overlay scrollbar in the right margin.
-                        Rectangle {
-                            x: -queue-pane.inset-left; y: 0px;
-                            width: parent.width + queue-pane.inset-left + queue-pane.inset-right;
-                            height: parent.height;
-                            clip: true;
-                            queue-list := VerticalLayout {
-                                x: queue-pane.inset-left; y: queue-scroll.content-y;
-                                width: queue-lane.width; height: self.preferred-height;
-                                spacing: 3px; alignment: start; padding-bottom: 8px;
-                                if root.queue-rows.length > 0 && root.queue-status != "": Notice { text: root.queue-status; }
-                                if root.queue-rows.length == 0: Caption {
-                                    text: "The queue is empty. Play a track or choose Add to queue.";
-                                    wrap: word-wrap;
-                                }
-                                for phase in ["current", "upcoming", "played"]: phase-list := VerticalLayout {
-                                    spacing: 0px;
-                                    for row[i] in root.queue-rows: queue-group := VerticalLayout {
-                                        property <bool> member: phase == "current" ? row.current : phase == "upcoming" ? row.upcoming && !row.current : !row.current && !row.upcoming;
-                                        property <bool> first-upcoming: i == 0 || !root.queue-rows[i - 1].upcoming;
-                                        property <bool> first-played: i == 0 || root.queue-rows[i - 1].current || root.queue-rows[i - 1].upcoming;
-                                        if self.member && (row.current || (row.upcoming ? self.first-upcoming : self.first-played)): HorizontalLayout {
-                                            height: 27px; padding-left: 4px;
-                                            Eyebrow {
-                                                text: phase == "current" ? "NOW PLAYING" : phase == "upcoming" ? "UP NEXT" : "PLAYED";
-                                                color: phase == "current" ? Theme.primary : Theme.muted;
-                                            }
-                                        }
-                                        if self.member: queued := MediaSlot {
-                                            row-y: phase-list.y + queue-group.y + self.y;
-                                            scroll-y: queue-scroll.content-y;
-                                            viewport: root.queue-shown && queue-lane.visible ? queue-scroll.visible-height : 0px;
-                                            credits: row.credits.length > 0 || row.subtitle != "";
-                                            // Back may restore the title of a moved occurrence beyond the viewport.
-                                            property <bool> returning: root.queue-shown && root.queue-room-key == root.title-return-room
-                                                && row.key == root.title-return-key && row.track-id == root.title-return-track
-                                                && row.album-id == root.title-return-album && row.album-id != root.page-album-id;
-                                            if self.near-viewport || self.returning: MediaLine {
-                                                width: parent.width; height: parent.height;
-                                                title: row.title; subtitle: row.subtitle; kind: "track";
-                                                track-id: row.track-id;
-                                                show-playback-marker: row.current;
-                                                credits: row.credits; metadata-enabled: !root.editor-open;
-                                                title-opens-album: true;
-                                                album-id: row.album-id; album-name: row.album-name; current-album-id: root.page-album-id;
-                                                artwork: row.current && TrackPlayback.matches(row.track-id) ? root.cover-art : root.no-artwork;
-                                                can-open: false; compact: true; queue-row: true;
-                                                occurrence-description: row.current ? "" : row.upcoming ? "Up next" : "Played";
-                                                paint-left: queue-pane.inset-left; paint-right: queue-pane.inset-right;
-                                                paint-surface: Theme.rail;
-                                                playable: !row.current && row.upcoming && root.queue-shown && queue-lane.visible && root.queue-controls && !root.editor-open;
-                                                selectable: self.playable;
-                                                actions: self.playable ? ["play", "remove"] : [];
-                                                window-height: root.height; menu-key: row.key;
-                                                title-focus-key: root.queue-room-key + "/" + row.key;
-                                                row-viewport-y: queued.visible-y;
-                                                play-viewport-height: root.queue-shown && queue-lane.visible && !root.editor-open
-                                                    ? queue-scroll.visible-height : 0px;
-                                                play-focus-evicted => { queue-lane.focus(); }
-                                                property <int> return-focus: shell.queue-title-focus-serial;
-                                                changed return-focus => {
-                                                    if queued.returning { self.restore-focus("album", root.title-return-album); }
-                                                }
-                                                focused => { queue-scroll.reveal(queued.row-y, self.height); }
-                                                action(op) => { if op != "open" { root.queue-action(op, row.key); } }
-                                                page-action(op, id) => { shell.title-entity(op, id, "queue", row.key, -1); }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        queue-scroll := ScrollView {
-                            // The scrollbar and wheel also cover the pane insets.
-                            x: -queue-pane.inset-left; y: 0px;
-                            width: parent.width + queue-pane.inset-left + queue-pane.inset-right; height: parent.height;
-                            content-height: queue-list.height;
-                            horizontal-scrollbar-policy: always-off; content-width: self.visible-width;
-                            function reveal(y: length, h: length) {
-                                if y < -self.content-y { self.content-y = -y; }
-                                else if y + h > -self.content-y + self.visible-height { self.content-y = min(0px, self.visible-height - y - h); }
-                            }
-                        }
-                    }
+                window-height: root.height;
+                sections: root.queue-view; room: root.queue-room-key; status: root.queue-status;
+                artwork: TrackPlayback.matches(root.queue-view.current.track-id) ? root.cover-art : root.no-artwork;
+                album-id: root.page-album-id; blocked: root.editor-open;
+                controls: root.queue-controls; shuffle: root.shuffle; repeat-mode: root.repeat-mode;
+                editing: shell.queue-order-edit; writable: root.queue-order-writable;
+                order-token: root.queue-order-token; pending: root.queue-order-awaiting-echo;
+                reduced-motion: root.reduced-motion; line-variant: root.inspection-reorder-line;
+                return-key: root.queue-room-key == root.title-return-room && root.title-return-source == "queue" ? root.title-return-key : "";
+                return-track: root.title-return-track; return-album: root.title-return-album;
+                return-serial: shell.queue-title-focus-serial;
+                edit(enabled) => {
+                    if enabled { playlist-order.cancel-grab(); shell.playlist-order-edit = false; }
+                    shell.queue-order-edit = enabled;
                 }
+                close(by-pointer) => { shell.hide-queue(by-pointer); }
+                command(op, key) => { root.queue-action(op, key); }
+                entity(op, id, key) => { shell.title-entity(op, id, "queue", key, -1); }
+                placed(scope, key, after) => { root.queue-order-drop(scope, key, after); }
             }
             if root.rule-editing: RuleEditor {
                 x: 0px; y: 0px; width: parent.width; height: parent.height;

@@ -8,6 +8,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "../src/queue_view.rs"]
+mod queue_view;
+
 slint::include_modules!();
 
 fn picker_fixture(ui: &AppWindow) -> Option<(Rc<File>, Timer)> {
@@ -190,6 +193,7 @@ fn load_roster(ui: &AppWindow, rows: &[DeviceRow]) {
 
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
+    queue_view::install(&ui);
     ui.set_page_kind("history".into());
     ui.set_signed_in(true);
     ui.set_can_control(true);

@@ -24,6 +24,8 @@ mod lyrics_reader_checks;
 mod now_playing_checks;
 #[path = "support/now_playing_sleeve.rs"]
 mod now_playing_sleeve;
+#[path = "../src/queue_view.rs"]
+mod queue_view;
 
 use std::{
     cell::RefCell,
@@ -228,6 +230,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     overflow |= checks || lyrics_checks;
     let ui = AppWindow::new()?;
+    queue_view::install(&ui);
     let (width, height) = if narrow { (480., 440.) } else { (1660., 1180.) };
     ui.set_inspection_width(width);
     ui.set_inspection_height(height);

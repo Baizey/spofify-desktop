@@ -10,6 +10,7 @@
 //!
 //! Supply a new output directory for each run. Frames are native RGBA snapshots
 //! of the same 1280×720 layout; use matching PNG names for design comparisons.
+//! Use `--queue` for the standalone Queue interaction journey.
 //! Add `--capture-only` to skip the callbacks, or `--compact` for a short
 //! artless dock/Queue journey on a headless output set to 640×640.
 
@@ -33,6 +34,8 @@ slint::include_modules!();
 
 #[path = "../src/playlist_view.rs"]
 mod playlist_view;
+#[path = "../src/queue_view.rs"]
+mod queue_view;
 
 const WIDTH: f32 = 1280.;
 const HEIGHT: f32 = 720.;
@@ -48,11 +51,18 @@ const SEARCH_PLAY: Point = (244., SEARCH_CENTER);
 const SEARCH_FALLBACK: Point = (244., SEARCH_CENTER + 2. * SEARCH_PITCH);
 const SEARCH_MENU: Point = (928., SEARCH_CENTER);
 const SEARCH_TITLE: Point = (310., SEARCH_CENTER - 10.);
-const UPCOMING_HOVER: Point = (1120., 295.);
-const QUEUE_BODY: Point = (1120., 295.);
-const QUEUE_TITLE: Point = (1035., 285.);
-const QUEUE_MENU: Point = (1245., 295.);
-const QUEUE_SECOND_BODY: Point = (1120., 351.);
+const QUEUE_UP_NEXT: Point = (1058., 172.);
+const QUEUE_PLAYED: Point = (1198., 172.);
+const QUEUE_TOP: usize = 200;
+const QUEUE_CENTER: f32 = QUEUE_TOP as f32 + 27.5;
+const QUEUE_PITCH: f32 = 59.;
+const QUEUE_BODY: Point = (1160., QUEUE_CENTER);
+const QUEUE_PLAY: Point = (1006., QUEUE_CENTER);
+const QUEUE_TITLE: Point = (1055., QUEUE_CENTER - 10.);
+const QUEUE_MENU: Point = (1243., QUEUE_CENTER);
+const QUEUE_SECOND_BODY: Point = (QUEUE_BODY.0, QUEUE_CENTER + QUEUE_PITCH);
+const QUEUE_EDIT: Point = (1046., 595.);
+const QUEUE_DONE: Point = (1195., 30.);
 const RULES_BODY: Point = (400., 365.);
 const RULES_PLAY: Point = (240., 373.);
 const RULES_TITLE: Point = (310., 364.);
@@ -516,7 +526,14 @@ impl Fixture {
                     ui.set_catalog_return_serial(ui.get_catalog_return_serial() + 1);
                 } else {
                     if source == "queue" {
-                        ui.set_title_return_track("night-ferry".into());
+                        ui.set_title_return_track(
+                            if key == "q-current" {
+                                "amber-lines"
+                            } else {
+                                "night-ferry"
+                            }
+                            .into(),
+                        );
                         ui.set_title_return_room("fixture-room".into());
                     }
                     ui.set_title_return_source(source);
@@ -684,8 +701,12 @@ fn captures(script: &mut Script) {
     script.hover((400., SEARCH_CENTER + 3. * SEARCH_PITCH));
     script.shot("03b-search-artist-hover");
     script.hover(OUTSIDE);
+    script.shot("05-queue-current-art-and-up-next");
+    script.click(QUEUE_PLAYED);
+    script.hover(OUTSIDE);
     script.shot("05-queue-current-art-and-played");
-    script.hover(UPCOMING_HOVER);
+    script.click(QUEUE_UP_NEXT);
+    script.hover(QUEUE_BODY);
     script.shot("06-queue-upcoming-hover");
     script.hover(OUTSIDE);
     script.step("show current without an active output", |_, ui| {
@@ -708,7 +729,7 @@ fn captures(script: &mut Script) {
         Ok(())
     });
     script.shot("08a-queue-long-metadata-rest");
-    script.hover(UPCOMING_HOVER);
+    script.hover(QUEUE_BODY);
     script.shot("08b-queue-long-metadata-hover");
     script.step("restore regular metadata", |_, ui| {
         ui.set_queue_rows(queue());
@@ -719,8 +740,8 @@ fn captures(script: &mut Script) {
     script.key(Key::Escape);
     script.hover(OUTSIDE);
     script.shot("07b-queue-menu-escape");
-    // The whole face precedes the title and artist credit, then overflow.
-    for _ in 0..3 {
+    // Reverse from overflow through Play, artist and title to the row face.
+    for _ in 0..4 {
         script.key(Key::Backtab);
     }
     script.shot("07c-queue-keyboard");
@@ -802,7 +823,7 @@ impl Script {
 
 fn queue_body_ring(frame: &Frame) -> bool {
     let stride = frame.width() as usize * 4;
-    (266..272)
+    (QUEUE_TOP..QUEUE_TOP + 5)
         .flat_map(|y| {
             frame.as_bytes()[y * stride + 1000 * 4..y * stride + 1240 * 4].chunks_exact(4)
         })
@@ -813,8 +834,8 @@ fn queue_body_ring(frame: &Frame) -> bool {
 
 fn queue_upcoming_ink(frame: &Frame) -> Vec<(usize, usize)> {
     let stride = frame.width() as usize * 4;
-    (275..293)
-        .flat_map(|y| (996..1140).map(move |x| (x, y)))
+    (QUEUE_TOP + 7..QUEUE_TOP + 25)
+        .flat_map(|y| (1024..1140).map(move |x| (x, y)))
         .filter(|&(x, y)| {
             frame.as_bytes()[y * stride + x * 4..y * stride + x * 4 + 3] == [0xf4, 0xf6, 0xfa]
         })
@@ -828,7 +849,7 @@ fn assertions(s: &mut Script) {
         "ordinary Queue hover keeps text fixed and clears on exit",
         |f, ui| {
             let normal = f.snapshot(ui)?;
-            move_to(ui, UPCOMING_HOVER);
+            move_to(ui, QUEUE_BODY);
             let hovered = f.snapshot(ui)?;
             move_to(ui, OUTSIDE);
             let after = f.snapshot(ui)?;
@@ -839,9 +860,17 @@ fn assertions(s: &mut Script) {
                 !ink.is_empty() && ink == queue_upcoming_ink(&hovered),
                 "Queue hover moved upcoming title ink",
             )?;
+            let play = (QUEUE_CENTER as usize * WIDTH as usize + QUEUE_PLAY.0 as usize) * 4;
             check(
-                (267..323).all(|y| normal.as_bytes()[row(y)] == after.as_bytes()[row(y)])
-                    && (267..323).any(|y| normal.as_bytes()[row(y)] != hovered.as_bytes()[row(y)]),
+                normal.as_bytes()[play..play + 3] != [0xf4, 0xf6, 0xfa]
+                    && hovered.as_bytes()[play..play + 3] == [0xf4, 0xf6, 0xfa],
+                "Queue hover did not replace the number with the Play glyph",
+            )?;
+            check(
+                (QUEUE_TOP..QUEUE_TOP + 55)
+                    .all(|y| normal.as_bytes()[row(y)] == after.as_bytes()[row(y)])
+                    && (QUEUE_TOP..QUEUE_TOP + 55)
+                        .any(|y| normal.as_bytes()[row(y)] != hovered.as_bytes()[row(y)]),
                 "Queue hover did not reveal paint and then restore the unchanged row",
             )
         },
@@ -946,15 +975,36 @@ fn assertions(s: &mut Script) {
         "unavailable track cannot play by pointer, Enter or Space",
         vec![],
     );
-    s.click((986., 218.));
-    s.click((1244., 219.));
-    s.click((986., 500.));
+    queue_assertions(s);
+    catalog_transitions(s);
+}
+
+fn queue_assertions(s: &mut Script) {
+    s.click((1024., 104.));
+    s.click((1244., 104.));
+    s.click(QUEUE_PLAYED);
+    s.click(QUEUE_PLAY);
+    s.click(QUEUE_MENU);
     s.expect(
         "current and Played queue occurrences have no Play slot",
         vec![],
     );
-    s.click((977.5, 302.));
+    s.click(QUEUE_TITLE);
+    s.expect("Played retains its album link", vec![album_receipt()]);
+    s.click(QUEUE_UP_NEXT);
+    s.click((977.5, QUEUE_CENTER));
     s.expect("pane inset has no Queue Play strip", vec![]);
+    s.click(QUEUE_PLAY);
+    s.expect(
+        "leading Queue Play selects the first occurrence",
+        vec![queue_receipt("play", "q-next-1")],
+    );
+    s.click((QUEUE_PLAY.0, QUEUE_SECOND_BODY.1));
+    s.click((QUEUE_PLAY.0, QUEUE_SECOND_BODY.1));
+    s.expect(
+        "leading Queue Play double-click plays the second duplicate once",
+        vec![queue_receipt("play", "q-next-2")],
+    );
     s.click(QUEUE_MENU);
     s.key(Key::Escape);
     s.hover(OUTSIDE);
@@ -979,12 +1029,27 @@ fn assertions(s: &mut Script) {
     );
     s.click(QUEUE_MENU);
     s.key(Key::Escape);
+    s.hover(OUTSIDE);
+    s.key(Key::Backtab);
+    s.step("Queue Play is independently keyboard focusable", |f, ui| {
+        check(
+            play_ring(&f.snapshot(ui)?, QUEUE_PLAY),
+            "Queue Play focus ring missing",
+        )
+    });
+    s.shot("16a-queue-keyboard-overlay");
+    s.key(Key::Space);
+    s.key(Key::Return);
+    s.expect(
+        "Space and Enter on Queue Play target the exact duplicate",
+        vec![queue_receipt("play", "q-next-1"); 2],
+    );
     for _ in 0..4 {
         s.key(Key::Backtab);
     }
     s.key(Key::Tab);
     s.step(
-        "a single Tab from the preceding link focuses the entire upcoming row",
+        "a single Tab from the Played tab focuses the entire upcoming row",
         |f, ui| {
             check(
                 queue_body_ring(&f.snapshot(ui)?),
@@ -1011,7 +1076,7 @@ fn assertions(s: &mut Script) {
         "Queue artist link retains its own keyboard action",
         vec![Receipt::Entity("artist".into(), "vera".into())],
     );
-    s.click((1012., 307.));
+    s.click((1055., QUEUE_CENTER + 11.));
     s.expect(
         "pointer opens artist link without Play",
         vec![Receipt::Entity("artist".into(), "vera".into())],
@@ -1028,7 +1093,8 @@ fn assertions(s: &mut Script) {
     s.click(QUEUE_MENU);
     s.key(Key::Escape);
     s.hover(OUTSIDE);
-    s.key(Key::Backtab);
+    s.key(Key::Backtab); // Play
+    s.key(Key::Backtab); // Last artist
     s.shot("16f-queue-overflowed-credit-focus");
     s.key(Key::Return);
     s.expect(
@@ -1051,10 +1117,11 @@ fn assertions(s: &mut Script) {
         vec![queue_receipt("play", "q-next-2")],
     );
     s.step("replace focused Queue key in place", |_, ui| {
-        let rows = ui.get_queue_rows();
+        let rows = model(ui.get_queue_rows().iter().collect());
         let mut next = rows.row_data(3).ok_or("missing focused upcoming row")?;
         next.key = "q-next-replacement".into();
         rows.set_row_data(3, next);
+        ui.set_queue_rows(rows);
         Ok(())
     });
     s.key(Key::Space);
@@ -1123,6 +1190,7 @@ fn assertions(s: &mut Script) {
         ui.set_manual_offline(true);
         Ok(())
     });
+    s.click(QUEUE_PLAY);
     s.click(QUEUE_BODY);
     s.click(QUEUE_BODY);
     s.key(Key::Space);
@@ -1139,7 +1207,7 @@ fn assertions(s: &mut Script) {
         Ok(())
     });
     s.shot("16g-queue-idle-local");
-    let idle_menu = (QUEUE_MENU.0, 209.);
+    let idle_menu = (QUEUE_MENU.0, QUEUE_CENTER - 86.); // No current card or card gap.
     s.click(idle_menu);
     s.key(Key::Return);
     s.expect(
@@ -1200,7 +1268,7 @@ fn assertions(s: &mut Script) {
     );
     s.shot("16c-queue-scrolled-from-pane-inset");
     s.step("restore Queue top", |_, ui| {
-        wheel(ui, UPCOMING_HOVER, 40_000.);
+        wheel(ui, QUEUE_BODY, 40_000.);
         Ok(())
     });
     s.click(QUEUE_BODY);
@@ -1210,7 +1278,7 @@ fn assertions(s: &mut Script) {
         vec![queue_receipt("play", "q-next-1")],
     );
     s.step("partially clip the focused Queue row", |_, ui| {
-        wheel(ui, UPCOMING_HOVER, -156.);
+        wheel(ui, QUEUE_BODY, -24.);
         Ok(())
     });
     s.shot("16e-queue-partly-clipped");
@@ -1221,7 +1289,7 @@ fn assertions(s: &mut Script) {
         vec![],
     );
     s.step("restore original Queue", |_, ui| {
-        wheel(ui, UPCOMING_HOVER, 40_000.);
+        wheel(ui, QUEUE_BODY, 40_000.);
         ui.set_queue_rows(queue());
         Ok(())
     });
@@ -1229,29 +1297,39 @@ fn assertions(s: &mut Script) {
     s.step("prepare reorder view", |_, ui| {
         ui.set_queue_order_token("queue-order-1".into());
         ui.set_queue_order_writable(true);
-        ui.set_queue_order_rows(model(vec![
-            ReorderRow {
-                key: "q-current".into(),
-                title: "Amber Lines".into(),
-                section: "Now playing".into(),
-                ..Default::default()
-            },
-            ReorderRow {
-                key: "q-next-1".into(),
-                title: "Night Ferry".into(),
-                reorderable: true,
-                ..Default::default()
-            },
-            ReorderRow {
-                key: "q-next-2".into(),
-                title: "Night Ferry".into(),
-                reorderable: true,
-                ..Default::default()
-            },
-        ]));
         Ok(())
     });
-    s.click((1180., 30.));
+    s.click((QUEUE_MENU.0 - 30., QUEUE_CENTER));
+    s.key(Key::Escape);
+    s.key(Key::Tab);
+    s.key(Key::Space);
+    s.key(Key::End);
+    s.step("invalidate a lifted grip before placement", |_, ui| {
+        ui.set_queue_order_token("queue-order-2".into());
+        Ok(())
+    });
+    s.key(Key::Return);
+    s.key(Key::Escape);
+    s.expect("stale lift cannot write a new snapshot", vec![]);
+    s.click((QUEUE_MENU.0 - 30., QUEUE_CENTER));
+    s.key(Key::Escape);
+    s.key(Key::Tab);
+    s.key(Key::Return);
+    s.key(Key::End);
+    s.key(Key::Space);
+    s.expect(
+        "Tab to a grip places the exact occurrence",
+        vec![Receipt::QueueOrder(
+            "queue-order-2".into(),
+            "q-next-1".into(),
+            "q-next-2".into(),
+        )],
+    );
+    s.step("refresh before full editor", |_, ui| {
+        ui.set_queue_order_token("queue-order-1".into());
+        Ok(())
+    });
+    s.click(QUEUE_EDIT);
     s.key(Key::Space);
     s.key(Key::DownArrow);
     s.key(Key::Space);
@@ -1264,13 +1342,19 @@ fn assertions(s: &mut Script) {
         )],
     );
     s.shot("16d-queue-reorder");
-    s.click((1180., 30.));
+    s.click(QUEUE_DONE);
+    s.click(QUEUE_PLAY);
+    s.expect(
+        "Done returns to playable Up next rows",
+        vec![queue_receipt("play", "q-next-1")],
+    );
     s.step("leave reorder fixture", |_, ui| {
         ui.set_queue_order_token("".into());
-        ui.set_queue_order_rows(ModelRc::default());
         Ok(())
     });
+}
 
+fn catalog_transitions(s: &mut Script) {
     s.step("press Play before model change", |_, ui| {
         move_to(ui, SEARCH_PLAY);
         button(ui, SEARCH_PLAY, true);
@@ -1486,6 +1570,49 @@ fn assertions(s: &mut Script) {
     title_routes(s);
 }
 
+fn check_title_route(
+    s: &mut Script,
+    page: Page,
+    point: Point,
+    source: &'static str,
+    key: &'static str,
+    frame: &'static str,
+) {
+    s.step("enable title route", move |f, ui| {
+        f.follow_title.set(Some(page));
+        f.show(ui, page);
+        Ok(())
+    });
+    s.click(point);
+    for attempt in 0..2 {
+        s.expect(
+            "title opens album without Play or row Open",
+            vec![album_receipt()],
+        );
+        s.step("verify exact album and title source", move |f, ui| {
+            check(
+                ui.get_page_album_id() == "release:glass-42",
+                "title chose the wrong album",
+            )?;
+            let visit = f.title_visit.borrow();
+            let (actual_source, actual_key, _, _) = visit.as_ref().ok_or("missing title visit")?;
+            check(
+                actual_source == source && actual_key == key,
+                format!("wrong title origin: ({actual_source}, {actual_key}) vs ({source}, {key})"),
+            )
+        });
+        s.key(Key::Escape);
+        s.expect(
+            "Back returns from title album",
+            vec![Receipt::Navigate("back".into())],
+        );
+        if attempt == 0 {
+            s.shot(frame);
+            s.key(Key::Return);
+        }
+    }
+}
+
 fn title_routes(s: &mut Script) {
     for (page, point, source, key, frame) in [
         (
@@ -1517,42 +1644,7 @@ fn title_routes(s: &mut Script) {
             "27-dock-title-restored",
         ),
     ] {
-        s.step("enable title route", move |f, ui| {
-            f.follow_title.set(Some(page));
-            f.show(ui, page);
-            Ok(())
-        });
-        s.click(point);
-        for attempt in 0..2 {
-            s.expect(
-                "title opens album without Play or row Open",
-                vec![album_receipt()],
-            );
-            s.step("verify exact album and title source", move |f, ui| {
-                check(
-                    ui.get_page_album_id() == "release:glass-42",
-                    "title chose the wrong album",
-                )?;
-                let visit = f.title_visit.borrow();
-                let (actual_source, actual_key, _, _) =
-                    visit.as_ref().ok_or("missing title visit")?;
-                check(
-                    actual_source == source && actual_key == key,
-                    format!(
-                        "wrong title origin: ({actual_source}, {actual_key}) vs ({source}, {key})"
-                    ),
-                )
-            });
-            s.key(Key::Escape);
-            s.expect(
-                "Back returns from title album",
-                vec![Receipt::Navigate("back".into())],
-            );
-            if attempt == 0 {
-                s.shot(frame);
-                s.key(Key::Return);
-            }
-        }
+        check_title_route(s, page, point, source, key, frame);
     }
     s.step(
         "keep the mounted playlist title focused during a same-route refresh",
@@ -1589,7 +1681,7 @@ fn title_routes(s: &mut Script) {
         Ok(())
     });
     s.click((330., SEARCH_CENTER + 5. * SEARCH_PITCH - 10.));
-    s.click((1025., 340.));
+    s.click((QUEUE_TITLE.0, QUEUE_TITLE.1 + QUEUE_PITCH));
     s.step("artless dock with an unknown album", |_, ui| {
         ui.set_now_album_id("".into());
         ui.set_cover_art(Image::default());
@@ -1672,14 +1764,16 @@ fn main() -> Outcome {
     let output = PathBuf::from(args.next().ok_or("provide a new output directory")?);
     let mode = args.next();
     check(
-        mode.as_ref()
-            .is_none_or(|flag| flag == "--capture-only" || flag == "--compact"),
-        "expected optional --capture-only or --compact after the output directory",
+        mode.as_ref().is_none_or(|flag| {
+            flag == "--capture-only" || flag == "--compact" || flag == "--queue"
+        }),
+        "expected optional --capture-only, --compact or --queue after the output directory",
     )?;
     let compact = mode.as_ref().is_some_and(|flag| flag == "--compact");
     check(args.next().is_none(), "too many arguments")?;
     fs::DirBuilder::new().mode(0o700).create(&output)?;
     let ui = AppWindow::new()?;
+    queue_view::install(&ui);
     let dimensions = if compact {
         (640., 640.)
     } else {
@@ -1727,6 +1821,18 @@ fn main() -> Outcome {
     let mut script = Script::new();
     if compact {
         compact_captures(&mut script);
+    } else if mode.as_ref().is_some_and(|flag| flag == "--queue") {
+        queue_assertions(&mut script);
+        for (point, key, frame) in [
+            (QUEUE_TITLE, "q-next-1", "upcoming-back"),
+            ((1100., 103.), "q-current", "card-back"),
+            (QUEUE_TITLE, "q-played", "played-back"),
+        ] {
+            if key == "q-played" {
+                script.click(QUEUE_PLAYED);
+            }
+            check_title_route(&mut script, Page::Search, point, "queue", key, frame);
+        }
     } else {
         captures(&mut script);
         if mode.is_none() {

@@ -501,18 +501,18 @@ class Review(View):
 
     def queue_viewport(self):
         handles = self.native_call("find_elements_by_id", {"windowHandle": self.window.handle,
-                                   "elementsId": "AppWindow::queue-scroll"}).get("elementHandles", [])
+                                   "elementsId": "QueuePane::queue-scroll"}).get("elementHandles", [])
         check(len(handles) <= 1, "ambiguous native queue viewport")
-        return self.native_call("get_element_properties", {"elementHandle": handles[0]}) if handles else None
+        if handles:
+            return dict(self.native_call("get_element_properties", {"elementHandle": handles[0]}), handle=handles[0])
 
     def queue_rows(self):
         def read_rows():
             scroll = self.queue_viewport()
-            pane = element_id(self.window.elements(), "queue-pane")
-            if not pane or not scroll or bounds(scroll)[2] <= bounds(scroll)[0]:
+            if not scroll or bounds(scroll)[2] <= bounds(scroll)[0]:
                 return []
             result = self.native_call("query_element_descendants", {
-                "elementHandle": pane["handle"], "findAll": True,
+                "elementHandle": scroll["handle"], "findAll": True,
                 "queryStack": [{"matchElementTypeNameOrBase": "MediaLine"}],
             })
             identities = []
@@ -535,11 +535,25 @@ class Review(View):
             return sorted(identities, key=lambda row: row[1][1])
         return self.stale_only("visible queue rows", read_rows)
 
-    def queue(self, expected):
+    def queue(self, expected, *, playing=False):
         observed = []
+        # The current title is pinned above the tabs, outside the scrolling list.
+        prefix = []
+        if playing:
+            pane = element_id(self.window.elements(), "queue-pane")
+            check(pane, "missing queue pane")
+            cards = self.native_call("query_element_descendants", {
+                "elementHandle": pane["handle"], "findAll": True,
+                "queryStack": [{"matchElementTypeNameOrBase": "CurrentCard"}],
+            }).get("elementHandles", [])
+            check(len(cards) == 1, "expected one pinned current occurrence")
+            title = self.window.find("Open album for " + name_filter(expected[0]), roles=("Button",),
+                                     within={"handle": cards[0]})
+            prefix.append(title["accessibleLabel"].removeprefix("Open album for "))
+
         def visible_prefix():
             nonlocal observed
-            observed = [label for label, _, _ in self.queue_rows()]
+            observed = prefix + [label for label, _, _ in self.queue_rows()]
             return observed[:len(expected)] == list(expected)
         try:
             wait("visible first occurrences in native queue", visible_prefix, 6)
@@ -593,7 +607,7 @@ class Review(View):
                 wait("offline PCM matches the 330 Hz second Refrain", lambda: heard_tone(pcm, hz=hz, start=baseline), 6)
                 self.event(pcm_witness_hz=hz, sample_bytes_from=baseline, sample_bytes_through=pcm.stat().st_size)
         self.window.click("Play queue")
-        self.queue([ROW_TITLE, TITLES[3], TITLES[2]])
+        self.queue([ROW_TITLE, TITLES[3], TITLES[2]], playing=True)
         self.frame("offline-row-play-second-duplicate")
         self.window.click("Close play queue")
         self.scroll(20000)
@@ -601,7 +615,7 @@ class Review(View):
         self.clicked("header Play", lambda: self.header_button("Play"))
         self.window.find("Open album for " + name_filter(TITLES[0]), roles=("Button",), within=dock)
         self.window.click("Play queue")
-        self.queue([TITLES[i] for i in ORDER[:5]])
+        self.queue([TITLES[i] for i in ORDER[:5]], playing=True)
         self.frame("offline-header-play-ordered-duplicates")
         self.window.click("Close play queue")
 
@@ -610,7 +624,7 @@ class Review(View):
         self.find("Add to queue")
         self.clicked("Play partial Rules from detail", lambda: self.header_button("Play"))
         self.window.click("Play queue")
-        self.queue([TITLES[i] for i in [*ORDER[:4], ORDER[5]]])
+        self.queue([TITLES[i] for i in [*ORDER[:4], ORDER[5]]], playing=True)
         self.frame("offline-rules-detail-play")
         self.window.click("Close play queue")
 

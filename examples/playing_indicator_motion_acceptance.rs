@@ -21,6 +21,8 @@ slint::include_modules!();
 
 #[path = "../src/motion.rs"]
 mod motion;
+#[path = "../src/queue_view.rs"]
+mod queue_view;
 
 type Point = (u32, u32);
 const MINT: Rgba<u8> = Rgba([0x66, 0xe3, 0xb4, 255]);
@@ -116,7 +118,7 @@ const PHASES: [(&str, bool); 8] = [
     ("05-artless-reduced", false),
     ("06-artless-inactive", false),
     ("07-artless-reactivated", true),
-    ("08-queue-scrolled-out", true),
+    ("08-queue-pinned", true),
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -124,6 +126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::path::PathBuf::from(std::env::args_os().nth(1).expect("new output directory"));
     std::fs::DirBuilder::new().mode(0o700).create(&output)?;
     let ui = AppWindow::new()?;
+    queue_view::install(&ui);
     ui.set_inspection_width(1280.);
     ui.set_inspection_height(720.);
     ui.set_signed_in(true);
@@ -204,17 +207,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if matches!(*phase, 0 | 2) {
                 *slots = vec![
-                    footprint(&frames[0], 243..265, 190..281),
-                    footprint(&frames[0], 1008..1027, 138..263),
+                    footprint(&frames[0], 243..292, 190..281),
+                    footprint(&frames[0], 1056..1075, 68..100),
                 ];
             }
-            let allowed = if !moving {
-                &[]
-            } else if *phase == 7 {
-                &slots[..1]
-            } else {
-                &slots[..]
-            };
+            let allowed = if moving { &slots[..] } else { &[] };
             let mut variation = vec![0; allowed.len()];
             for frame in &frames[1..] {
                 for (total, count) in variation
@@ -240,10 +237,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if *phase == 7 {
                 let prior = preceding.as_ref().unwrap();
-                let (x, y) = slots[1];
-                assert!(
-                    (y..y + 16)
-                        .all(|py| (x..x + 16).all(|px| *frames[0].get_pixel(px, py) != MINT))
+                // The card stays pinned and active while the numbered rows scroll.
+                compare(
+                    &image::imageops::crop_imm(prior, 0, 0, 1280, 150).to_image(),
+                    &image::imageops::crop_imm(&frames[0], 0, 0, 1280, 150).to_image(),
+                    slots,
+                    label,
                 );
                 assert!(
                     (420..500).any(|py| (980..1260)

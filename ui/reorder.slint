@@ -1,5 +1,5 @@
 import { ListView, ScrollView } from "std-widgets.slint";
-import { TrackPlayback } from "catalog.slint";
+import { Copy, TrackPlayback } from "catalog.slint";
 import { Eyebrow, Theme } from "theme.slint";
 
 export struct ReorderRow {
@@ -85,6 +85,25 @@ export component ReorderList inherits Rectangle {
     in property <bool> align-initial-top;
     in property <bool> queue-style;
     in property <length> scrollbar-margin;
+    // Inline Queue keeps the actual media controls mounted in the scroll view.
+    // Only the grip strip captures a drag. Keep metadata and controls anchored
+    // while indicating the final slot in the original order.
+    in property <int> inline-count: -1;
+    private property <bool> inline: root.inline-count >= 0;
+    in property <length> grip-width;
+    out property <length> scroll-y: scroll.content-y;
+    out property <length> viewport: scroll.visible-height;
+    out property <length> row-pitch: root.pitch;
+    out property <length> row-width: root.lane-width;
+    out property <int> hover-grip: pointer.has-hover && root.inline ? root.index-at(pointer.mouse-y) : -1;
+    out property <int> focused-grip: keys.has-focus && root.inline ? root.selection : -1;
+    out property <int> lifted-grip: root.inline && root.preview ? root.source : -1;
+    out property <string> placement: root.lifted-grip < 0 ? ""
+        : root.carried.title + (root.preceding-index() < 0 ? ", at start" : ", after " + root.rows[root.preceding-index()].title);
+    public function activate-grip(index: int) { root.activate-row(index); }
+    public function reveal-row(index: int) { root.reveal(index); }
+    public function scroll-by(delta: length) { root.scroll-to(scroll.content-y + delta); }
+    public function reset-scroll() { root.cancel-grab(); root.scroll-to(0px); }
     out property <int> focused-index: root.selection;
     callback placed(string, string);
 
@@ -97,10 +116,10 @@ export component ReorderList inherits Rectangle {
     accessible-role: AccessibleRole.list;
     accessible-label: "Reorder list";
     accessible-orientation: vertical;
-    accessible-item-count: root.rows.length;
+    accessible-item-count: root.inline ? root.inline-count : root.rows.length;
     // AccessKit resolves the index among instantiated descendants, not rows
     // preceding the current virtualized window.
-    accessible-delegate-focus: root.accessible-index >= root.index-at-or-after(0px)
+    accessible-delegate-focus: !root.inline && root.accessible-index >= root.index-at-or-after(0px)
             && root.row-top(root.accessible-index) + scroll.content-y < scroll.visible-height
         ? root.accessible-index - root.index-at-or-after(0px) : -1;
 
@@ -133,19 +152,19 @@ export component ReorderList inherits Rectangle {
     private property <bool> can-write: root.writable && root.scope-key != "";
     private property <bool> lifted: root.grab == Grab.pointer || root.grab == Grab.keyboard;
     private property <bool> preview: (root.lifted || root.grab == Grab.settling) && root.source-is-current();
-    private property <length> pitch: 52px;
+    private property <length> pitch: root.inline ? Copy.numbered-row-height + Copy.numbered-row-gap : 52px;
     private property <length> heading-height: 27px;
     // Queue rows arrive grouped: at most one current row, one contiguous movable
     // block, then played rows. Derive the bands without scanning a deep queue.
     private property <int> upcoming-start: root.queue-style && root.has-row(0) && root.rows[0].section == "NOW PLAYING" ? 1 : 0;
     private property <int> played-start: root.queue-style && root.can-lift(root.upcoming-start)
         ? root.block-edge(root.upcoming-start, root.rows.length) + 1 : root.upcoming-start;
-    private property <[Band]> bands: root.queue-style ? [
+    private property <[Band]> bands: root.queue-style && !root.inline ? [
         { first: 0, end: root.upcoming-start, heading: "NOW PLAYING" },
         { first: root.upcoming-start, end: root.played-start, heading: "UP NEXT" },
         { first: root.played-start, end: root.rows.length, heading: "PLAYED" },
     ] : [{ first: 0, end: root.rows.length, heading: "" }];
-    private property <length> content-height: root.rows.length * root.pitch
+    private property <length> content-height: (root.inline ? root.inline-count : root.rows.length) * root.pitch
         + root.header-space(root.rows.length, false);
     private property <length> gutter: root.queue-style ? root.scrollbar-margin
         : root.content-height > scroll.visible-height ? 20px : 4px;
@@ -162,7 +181,7 @@ export component ReorderList inherits Rectangle {
     animate carried-top { duration: root.grab == Grab.settling && !root.reduced-motion ? 115ms : 0ms; easing: ease-out; }
     private property <length> edge-size: min(52px, scroll.visible-height / 4);
     private property <length> auto-delta: root.grab != Grab.pointer || (root.queue-style && !root.pointer-moved)
-            || pointer.mouse-x < 0px || pointer.mouse-x > root.lane-width || root.edge-size == 0px ? 0px
+            || pointer.x + pointer.mouse-x < 0px || pointer.x + pointer.mouse-x > root.lane-width || root.edge-size == 0px ? 0px
         : root.pointer-y < root.edge-size && scroll.content-y < -root.row-top(root.first-slot)
             ? min(16px, (root.edge-size - root.pointer-y) * 0.29 + 1px)
         : root.pointer-y > scroll.visible-height - root.edge-size
@@ -222,7 +241,7 @@ export component ReorderList inherits Rectangle {
         return root.has-row(index) && root.rows[index].key != "" && root.rows[index].reorderable;
     }
     pure function header-space(index: int, including: bool) -> length {
-        if !root.queue-style { return 0px; }
+        if !root.queue-style || root.inline { return 0px; }
         let last = including ? index : index - 1;
         let current = root.upcoming-start > 0 && last >= 0 ? 1 : 0;
         let upcoming = root.played-start > root.upcoming-start && last >= root.upcoming-start ? 1 : 0;
@@ -233,7 +252,7 @@ export component ReorderList inherits Rectangle {
     pure function row-bottom(index: int) -> length { return root.row-top(index) + root.pitch; }
     pure function index-at-or-after(y: length) -> int {
         let content-y = y - scroll.content-y;
-        let start = !root.queue-style ? 0
+        let start = !root.queue-style || root.inline ? 0
             : content-y >= root.row-bottom(root.played-start - 1) ? root.played-start
             : content-y >= root.row-bottom(root.upcoming-start - 1) ? root.upcoming-start : 0;
         return max(start, start + floor((content-y - root.row-top(start)) / root.pitch));
@@ -263,7 +282,7 @@ export component ReorderList inherits Rectangle {
     }
 
     function reveal(index: int) {
-        if !root.has-row(index) || scroll.visible-height <= 0px { return; }
+        if index < 0 || index >= (root.inline ? root.inline-count : root.rows.length) || scroll.visible-height <= 0px { return; }
         let top = root.row-top(index);
         if top + scroll.content-y < 0px || root.pitch > scroll.visible-height { root.scroll-to(-top); }
         else if top + root.pitch + scroll.content-y > scroll.visible-height {
@@ -472,11 +491,13 @@ export component ReorderList inherits Rectangle {
     keys := FocusScope {
         x: 0px; y: 0px; width: 100%; height: 100%;
         focus-on-click: false;
+        focus-on-tab-navigation: !root.inline;
         focus-gained(reason) => {
             if reason == FocusReason.tab-navigation { root.reveal(root.selection); }
         }
         focus-lost(_) => { if root.grab != Grab.settling { root.cancel-grab(); } }
         key-pressed(event) => {
+            if root.inline && !keys.has-focus { return reject; }
             if root.grab == Grab.settling {
                 if event.text == Key.Space || event.text == Key.Return || event.text == Key.UpArrow
                     || event.text == Key.DownArrow || event.text == Key.Home || event.text == Key.End
@@ -512,6 +533,7 @@ export component ReorderList inherits Rectangle {
         }
 
         list := Rectangle {
+            visible: !root.inline;
             x: 0px; y: 0px; width: scroll.visible-width; height: scroll.visible-height;
             clip: true;
             accessible-role: none;
@@ -531,7 +553,7 @@ export component ReorderList inherits Rectangle {
                     color: band.heading == "NOW PLAYING" ? Theme.primary : Theme.muted;
                     accessible-role: none;
                 }
-                if band.first < band.end && self.top < self.height && self.top + self.extent > 0px: ListView {
+                if !root.inline && band.first < band.end && self.top < self.height && self.top + self.extent > 0px: ListView {
                     x: 0px; y: parent.top + parent.skipped;
                     width: parent.width;
                     height: min(parent.extent - parent.skipped, parent.height - self.y);
@@ -574,7 +596,7 @@ export component ReorderList inherits Rectangle {
         }
 
         // Neither the held row nor the input surface is a recycled delegate.
-        if root.preview: Rectangle {
+        if !root.inline && root.preview: Rectangle {
             x: root.card-left;
             // A little taller than the queue card so the slot stays visible
             // even when the pointer holds the card exactly over its destination.
@@ -605,7 +627,7 @@ export component ReorderList inherits Rectangle {
                 }
             }
         }
-        if root.preview: carried-card := ReorderCard {
+        if !root.inline && root.preview: carried-card := ReorderCard {
             x: root.card-left + (root.queue-style ? 0px : root.line-variant ? 5px : 8px);
             // Queue grip and settle share one coordinate space, including at
             // a clipped viewport edge; only the viewport clips the motion.
@@ -634,8 +656,21 @@ export component ReorderList inherits Rectangle {
                 if root.grab == Grab.pointer { root.track-pointer(root.pointer-y); }
                 else if root.grab == Grab.pending { root.cancel-grab(); }
             }
+            Rectangle {
+                x: 0px; y: 0px; width: root.lane-width; height: root.content-height;
+                visible: root.inline;
+                @children
+            }
+            if root.lifted-grip >= 0 && root.slot != root.source && root.slot-in-view: Rectangle {
+                x: 14px; width: max(0px, root.lane-width - self.x); height: 3px;
+                y: clamp(root.slot-top + (root.slot > root.source ? root.pitch : 0px) - 1px,
+                    0px, max(0px, scroll.visible-height - self.height)) - scroll.content-y;
+                border-radius: 1.5px; background: Theme.primary; accessible-role: none;
+            }
             pointer := TouchArea {
-                x: 0px; y: -scroll.content-y; width: root.lane-width; height: scroll.visible-height;
+                x: root.inline ? root.lane-width - root.grip-width : 0px;
+                y: -scroll.content-y; width: root.lane-width - self.x; height: scroll.visible-height;
+                enabled: !root.inline || root.grip-width > 0px;
                 mouse-cursor: root.grab == Grab.pointer ? MouseCursor.grabbing
                     : root.can-write && root.can-lift(root.index-at(self.mouse-y)) ? MouseCursor.grab : MouseCursor.default;
                 scroll-event(event) => {
@@ -686,7 +721,7 @@ export component ReorderList inherits Rectangle {
                                 root.cancel-grab();
                             }
                         } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
-                            let inside = self.mouse-x >= 0px && self.mouse-x < self.width
+                            let inside = self.mouse-x + self.x >= 0px && self.mouse-x < self.width
                                 && self.mouse-y >= 0px && self.mouse-y < self.height;
                             if inside && root.grab == Grab.pointer {
                                 if !root.queue-style || self.mouse-y != root.pointer-y { root.track-pointer(self.mouse-y); }

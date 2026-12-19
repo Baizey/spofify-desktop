@@ -6,6 +6,8 @@ History, each sidebar playlist and Settings are independent navigation roots. Hi
 
 Device-only order, nested folders and expansion state live in `spofify-rail-v1` under the origin and immutable account ID. The local layout never supplies playlist metadata or permissions. Temporarily missing playlists keep their positions but are not rendered or counted. Folder edits are atomic, with a stale-write check and one session-local undo. The sidebar and playlist header share a bundled cover chosen by stable playlist ID, independent of title, position, download status and revision. Back retraces drill-downs within a root, including searches and Settings → Saved offline → saved collection. The bottom player is present only while there is a current track, including a paused one.
 
+Queue keeps the current recording and its linked credits above **Up next** and **Played**. The number on an upcoming row reveals Play. Drag a grip directly, or focus it and use Enter or Space to lift, arrows or Home/End to choose the destination, and Enter or Space to place. Escape cancels. **Edit order** provides a separate full-list view. Both paths use the same occurrence keys and queue revision checks; the current and played entries cannot be moved.
+
 ## Data ownership
 
 | Owner | Data / contract |
