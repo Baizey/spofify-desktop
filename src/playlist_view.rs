@@ -176,7 +176,50 @@ fn hit_row(slots: ModelRc<RailSlot>, y: f32) -> i32 {
     lo as i32 - 1
 }
 
+// Find is a projection, never a new playlist. Keep the original occurrence
+// indices for playback, context menus, links and reordering, even for repeats.
+fn playlist_matches(rows: ModelRc<crate::BrowseRow>, query: slint::SharedString) -> ModelRc<i32> {
+    let query = query.trim().to_lowercase();
+    let matches = |s: &str| s.to_lowercase().contains(&query);
+    let positions = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| {
+            (matches(&row.title)
+                || matches(&row.subtitle)
+                || matches(&row.album_name)
+                || row.credits.iter().any(|artist| matches(&artist.name)))
+            .then_some(i as i32)
+        })
+        .collect::<Vec<_>>();
+    ModelRc::new(slint::VecModel::from(positions))
+}
+
+fn playlist_management(
+    actions: crate::PlaylistActions,
+    order: bool,
+) -> ModelRc<slint::SharedString> {
+    let commands = [
+        (actions.rename, "rename"),
+        (actions.rules, "rules"),
+        (order, "order"),
+        (actions.remove_action == "delete", "delete"),
+    ]
+    .into_iter()
+    .filter_map(|(allowed, name)| allowed.then(|| name.into()))
+    .collect::<Vec<_>>();
+    ModelRc::new(slint::VecModel::from(commands))
+}
+
 pub(crate) fn install(ui: &AppWindow) {
+    ui.on_find_playlist_rows(playlist_matches);
+    ui.on_playlist_management(playlist_management);
+    ui.on_match_position(|indices, source| {
+        indices
+            .iter()
+            .position(|i| i == source)
+            .map_or(-1, |i| i as i32)
+    });
     let geometry = ui.global::<RailGeometry>();
     geometry.on_layout(rail_slots);
     geometry.on_hit_row(hit_row);
@@ -190,6 +233,33 @@ pub(crate) fn install(ui: &AppWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_keeps_occurrences_in_order_and_matches_credits_and_albums() {
+        let song = crate::BrowseRow {
+            title: "One".into(),
+            album_name: "Debut".into(),
+            credits: ModelRc::new(slint::VecModel::from(vec![crate::ArtistCredit {
+                name: "Björk".into(),
+                ..Default::default()
+            }])),
+            ..Default::default()
+        };
+        let rows = ModelRc::new(slint::VecModel::from(vec![
+            song.clone(),
+            Default::default(),
+            song,
+        ]));
+        for query in ["one", " BJÖRK ", "deb"] {
+            assert_eq!(
+                playlist_matches(rows.clone(), query.into())
+                    .iter()
+                    .collect::<Vec<_>>(),
+                [0, 2]
+            );
+        }
+        assert_eq!(playlist_matches(rows, "other".into()).row_count(), 0);
+    }
 
     #[test]
     fn keyboard_placement_skips_lifted_descendants_and_ends_after_the_root_folder() {

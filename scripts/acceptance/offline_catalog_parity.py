@@ -34,8 +34,8 @@ sys.dont_write_bytecode = True
 from audio_smoke import heard_tone, output as private_pcm
 from catalog_continuity import View, query
 from fixture import Failure, check, private_env
-from native import (ALT, DOWN, END, ESCAPE, LEFT, RETURN, bounds, contains, desktop,
-                    element_id, element_type, player_bar, verify, wait)
+from native import (ALT, DOWN, END, ESCAPE, LEFT, RETURN, assert_playlist_spacing, bounds, contains,
+                    desktop, element_id, element_type, player_bar, verify, visible_playlist_lines, wait)
 from offline_catalog_parity_wire import ALBUM, COUNT, FREQUENCIES, MANUAL, ORDER, RULES, TITLES, Wire
 from settings import resize
 
@@ -130,7 +130,7 @@ class Review(View):
         viewport = element_id(elements, "catalog-scroll")
         if viewport is None:
             return {}
-        lines = [e for e in elements if element_type([e], "MediaLine") and contains(viewport, e)]
+        lines = visible_playlist_lines(elements, viewport)
         result = {}
         for face in elements:
             match = SONG.fullmatch(face.get("accessibleDescription", ""))
@@ -351,8 +351,7 @@ class Review(View):
         last = COUNT - (tag == "offline-rules")
         rows = self.near(99, 102)
         boxes = [bounds(rows[n][0]) for n in range(99, 103)]
-        check(all(abs(a[0]-b[0]) <= 1 and 0 <= b[1]-a[3] <= 3 for a, b in zip(boxes, boxes[1:])),
-              f"{title}: old 100/101 boundary is not a single continuous list: {boxes}")
+        assert_playlist_spacing(boxes)
         self.park()
         self.frame(tag + "-boundary")
         self.event(boundary=tag, songs=list(range(99, 103)), boxes=boxes)

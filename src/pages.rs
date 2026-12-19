@@ -1184,6 +1184,26 @@ fn playlist_metadata(summary: &PlaylistSummary) -> PlaylistMetadata {
     }
 }
 
+// A partial download or a missing duration must not look like the running
+// time of the whole playlist. Count repeated occurrences separately.
+fn playlist_runtime(page: &Page) -> String {
+    if page.total != Some(page.rows.len() as u64) || page.rows.is_empty() {
+        return String::new();
+    }
+    let Some(ms) = page.rows.iter().try_fold(0u64, |sum, row| {
+        let duration = row.item.as_ref()?.duration_ms;
+        (duration > 0).then_some(())?;
+        sum.checked_add(duration)
+    }) else {
+        return String::new();
+    };
+    match ms / 60_000 {
+        0 => "<1 min".into(),
+        minutes @ 1..60 => format!("{minutes} min"),
+        minutes => format!("{} hr {} min", minutes / 60, minutes % 60),
+    }
+}
+
 /// Detail has its own compact copy; keep the Playlists row subtitles unchanged.
 pub(crate) fn playlist_detail_copy(page: &Page) -> (String, String) {
     if page.kind == "saved-collection" {
@@ -1197,7 +1217,10 @@ pub(crate) fn playlist_detail_copy(page: &Page) -> (String, String) {
         } else {
             page.subtitle.clone()
         };
-        return (metadata, String::new());
+        return (
+            join_labels(&metadata, &playlist_runtime(page)),
+            String::new(),
+        );
     }
     let kind = if page.kind == "playlist-rules" {
         "Rule playlist"
@@ -1211,6 +1234,7 @@ pub(crate) fn playlist_detail_copy(page: &Page) -> (String, String) {
     }
     .map(|n| count_label(n, "song", "songs"));
     let metadata = join_labels(kind, count.as_deref().unwrap_or(""));
+    let metadata = join_labels(&metadata, &playlist_runtime(page));
     let description = ui_text(
         &page
             .description
@@ -1664,6 +1688,22 @@ mod tests {
                 add_tracks: false,
             },
         }
+    }
+
+    #[test]
+    fn playlist_runtime_counts_repeats_but_never_reports_a_partial_sum() {
+        let mut item = track();
+        item.duration_ms = 31 * 60_000;
+        let mut page = Page {
+            total: Some(2),
+            rows: vec![catalog_row(item, None); 2],
+            ..Default::default()
+        };
+        assert_eq!(playlist_detail_copy(&page).0, "2 songs · 1 hr 2 min");
+        page.rows[1].item.as_mut().unwrap().duration_ms = 0;
+        assert_eq!(playlist_detail_copy(&page).0, "2 songs");
+        page.rows.pop();
+        assert_eq!(playlist_runtime(&page), "");
     }
 
     #[test]
