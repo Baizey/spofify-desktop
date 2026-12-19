@@ -178,8 +178,8 @@ impl Fixture {
             }
             4 => {
                 self.frame(ui, "05-playing-hidden", false)?;
-                let rail = if self.width < 820.0 { 164.0 } else { 224.0 };
-                mouse(ui, rail + 85.0, 29.0);
+                // Inside the editable text (not its search glyph) at both fixture widths.
+                mouse(ui, 360.0, 29.0);
                 key(ui, "a");
                 check(ui.get_query() == "a", "pointer did not focus search")?;
                 ui.set_update_notice(NOTICE.into());
