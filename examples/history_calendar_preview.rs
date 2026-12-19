@@ -92,21 +92,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // At 1280 the docked Queue occupies the rightmost 304px. Target the
     // ranked row's overflow button, not the empty part of the Queue.
     let menu_x = if narrow { width as f32 - 40.0 } else { 928.0 };
+    let (right, upper, lower) = if narrow {
+        (120., 89., 118.)
+    } else {
+        (160., 128., 174.)
+    };
     let ui = AppWindow::new()?;
     ui.set_inspection_width(width as f32);
     ui.set_inspection_height(height as f32);
     ui.set_signed_in(true);
     ui.set_page_kind("history".into());
     ui.set_page_title("History".into());
+    let covers = [
+        "drive", "tide", "eclipse", "forest", "waves", "shapes", "orbit", "peaks",
+    ]
+    .map(|name| {
+        slint::Image::load_from_path(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("assets/playlist-covers/{name}.png")),
+        )
+        .unwrap()
+    });
+    ui.set_browse_artwork(ModelRc::new(VecModel::from(covers.to_vec())));
     let mut recent = rows();
     for (i, row) in recent.iter_mut().enumerate() {
-        row.detail = format!("2026-12-{:02}", 6 - i % 6).into();
+        row.detail = format!("2026-12-{:02} {:02}:35", 6 - i / 2, 20 - i).into();
     }
+    recent[3].playable = false;
+    recent[3].track_unavailable = true;
+    recent[3].actions = Default::default();
     ui.set_browse_rows(ModelRc::new(VecModel::from(recent)));
     ui.set_history_top_rows(ModelRc::new(VecModel::from(rows())));
     let weak = ui.as_weak();
     ui.on_history_rank_selection(move |leaf| {
         let ui = weak.unwrap();
+        ui.set_artwork_ranked(!leaf.is_empty());
         let (period, key) = match leaf.as_str() {
             "month" => ("December 2026", "2026-12"),
             "year" => ("2026", "2026"),
@@ -137,6 +157,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.on_history_valid_period(|period, latest| {
         period.len() == latest.len() && period.as_str() <= latest.as_str()
     });
+    let recent_play = Rc::new(RefCell::new(None));
+    let played = recent_play.clone();
+    ui.on_row_action(move |op, index| *played.borrow_mut() = Some((op.to_string(), index)));
     let events = Rc::new(RefCell::new(Vec::new()));
     let received = events.clone();
     let weak = ui.as_weak();
@@ -172,7 +195,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let step = std::cell::Cell::new(0);
     timer.start(
         slint::TimerMode::Repeated,
-        Duration::from_millis(300),
+        Duration::from_millis(500),
         move || {
             let ui = weak.unwrap();
             let capture = |name| {
@@ -189,10 +212,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             match step.get() {
                 0 => {
+                    ui.set_now_track_id("track-2".into());
                     capture("recent");
-                    click(&ui, 65.0, 236.0);
+                    let x = if narrow { 194. } else { 268. };
+                    ui.window().dispatch_event(WindowEvent::PointerMoved {
+                        position: LogicalPosition::new(x, 103.),
+                    });
+                    let window = ui.as_weak();
+                    Timer::single_shot(Duration::from_millis(30), move || {
+                        click(&window.unwrap(), x, 103.);
+                    });
                 }
                 1 => {
+                    assert_eq!(recent_play.borrow_mut().take(), Some(("play".into(), 0)));
+                    click(&ui, 55., if narrow { 56. } else { 83. });
+                    click(&ui, right, lower);
+                }
+                2 => {
                     assert_eq!(ui.get_history_top_controls().period_key, "2026-12");
                     check_rank_highlight(&ui);
                     capture("month");
@@ -205,7 +241,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Some(("kind".into(), "artists".into(), "".into()))
                     );
                 }
-                2 => {
+                3 => {
                     click(&ui, if narrow { 264.0 } else { 300.0 }, 89.0);
                     capture("month-jump");
                     ui.window().dispatch_event(WindowEvent::KeyPressed {
@@ -223,9 +259,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         events.borrow_mut().pop(),
                         Some(("jump".into(), "2020-03".into(), "".into()))
                     );
-                    click(&ui, 65.0, 209.0);
+                    click(&ui, 55., lower);
                 }
-                3 => {
+                4 => {
                     assert_eq!(ui.get_history_top_controls().period_key, "2026");
                     assert_eq!(ui.get_history_top_controls().kind, "artists");
                     // Exercise the same Year layout with its track filter.
@@ -236,10 +272,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     });
                     check_rank_highlight(&ui);
                     ui.set_history_top_controls(artist_filter);
+                    let artists = rows()
+                        .into_iter()
+                        .map(|track| BrowseRow {
+                            kind: "artist".into(),
+                            title: track.subtitle,
+                            detail: track.detail,
+                            occurrence_key: track.occurrence_key,
+                            can_open: true,
+                            ..Default::default()
+                        })
+                        .collect::<Vec<_>>();
+                    ui.set_history_top_rows(ModelRc::new(VecModel::from(artists)));
                     capture("year");
-                    click(&ui, 65.0, 181.0);
+                    click(&ui, right, upper);
                 }
-                4 => {
+                5 => {
                     assert_eq!(ui.get_history_top_controls().period_key, "all");
                     capture("top");
                     click(&ui, if narrow { 229.0 } else { 265.0 }, 89.0);
@@ -249,12 +297,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         events.borrow_mut().pop(),
                         Some(("kind".into(), "tracks".into(), "".into()))
                     );
+                    ui.set_history_top_rows(ModelRc::new(VecModel::from(rows())));
                     check_rank_highlight(&ui);
                     if narrow {
                         click(&ui, width as f32 - 175.0, height as f32 - 119.0);
                         assert!(!ui.get_history_top_visible(), "compact Queue covers Top");
                         capture("compact-queue");
-                        click(&ui, 65.0, 236.0);
+                        click(&ui, right, lower);
                         assert!(
                             ui.get_history_top_visible(),
                             "sidebar Month dismisses Queue"
@@ -262,11 +311,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         assert_eq!(ui.get_history_ranked_leaf(), "month");
                         assert_eq!(ui.get_history_top_controls().period_key, "2026-12");
                         capture("month-from-queue");
-                        click(&ui, 65.0, 181.0);
+                        click(&ui, right, upper);
                         assert_eq!(ui.get_history_ranked_leaf(), "top");
                     }
                 }
-                5 => {
+                6 => {
                     let (x, y) = (if narrow { 330.0 } else { 520.0 }, 145.0);
                     click(&ui, x, y);
                     click(&ui, x, y);
@@ -293,7 +342,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     row.actions = ModelRc::default();
                     ui.get_history_top_rows().set_row_data(1, row);
                 }
-                6 => {
+                7 => {
                     ui.set_reconnecting(true);
                     ui.set_initial_connection(true);
                     capture("initial-connection");
@@ -323,7 +372,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         });
                     }
                 }
-                7 => {
+                8 => {
                     if narrow {
                         assert!(ui.get_catalog_scroll_y() < -70.0);
                         key(&ui, Key::Return.into());

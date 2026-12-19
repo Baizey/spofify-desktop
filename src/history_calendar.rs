@@ -5,7 +5,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use chrono::{DateTime, Datelike, FixedOffset, Local, Locale, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, Local, Locale, NaiveDate, NaiveDateTime, Utc};
 use chrono_tz::Tz;
 use serde::Deserialize;
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
@@ -82,18 +82,26 @@ impl Zone {
         &self.wire
     }
 
-    pub(crate) fn date(&self, now: DateTime<Utc>) -> NaiveDate {
+    fn local_time(&self, now: DateTime<Utc>) -> NaiveDateTime {
         match self.clock {
-            Clock::Iana(zone) => now.with_timezone(&zone).date_naive(),
-            Clock::Fixed(zone) => now.with_timezone(&zone).date_naive(),
+            Clock::Iana(zone) => now.with_timezone(&zone).naive_local(),
+            Clock::Fixed(zone) => now.with_timezone(&zone).naive_local(),
         }
     }
 
-    pub(crate) fn played_date(&self, value: &str) -> Option<String> {
+    pub(crate) fn date(&self, now: DateTime<Utc>) -> NaiveDate {
+        self.local_time(now).date()
+    }
+
+    pub(crate) fn played_at(&self, value: &str) -> Option<String> {
         let instant = DateTime::parse_from_rfc3339(value)
             .ok()?
             .with_timezone(&Utc);
-        Some(self.date(instant).format("%Y-%m-%d").to_string())
+        Some(
+            self.local_time(instant)
+                .format("%Y-%m-%d %H:%M")
+                .to_string(),
+        )
     }
 }
 

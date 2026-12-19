@@ -59,10 +59,11 @@ component MediaSlot inherits Rectangle {
     in property <length> viewport;
     in property <bool> credits;
     in property <bool> album;
+    in property <bool> numbered;
     out property <length> visible-y: row-y + scroll-y;
     out property <bool> near-viewport: viewport > 0px
         && visible-y + self.height >= -viewport && visible-y <= 2 * viewport;
-    height: Copy.row-height(credits, album);
+    height: numbered ? Copy.numbered-row-height : Copy.row-height(credits, album);
     min-width: 0px;
 }
 
@@ -79,14 +80,15 @@ component BrowseLine inherits MediaLine {
     changed at-viewport-start => { if self.at-viewport-start { self.first-artwork-row(self.index); } }
     init => { if self.at-viewport-start { self.first-artwork-row(self.index); } }
     track-id: entry.track-id; title: entry.title; subtitle: entry.subtitle; kind: entry.kind;
-    availability-status: page-kind == "search" && entry.kind == "track" && entry.track-unavailable;
-    property <string> download-separator: entry.detail == "" ? "" : page-kind == "history" ? "\n" : " · ";
-    detail: page-kind == "search" ? (self.availability-status ? "Unavailable" : "")
+    availability-status: entry.track-unavailable;
+    property <string> download-separator: entry.detail == "" ? "" : self.trailing-detail ? "\n" : " · ";
+    detail: self.availability-status ? (self.trailing-detail && entry.detail != "" ? entry.detail + "\n" : "") + "Unavailable"
+        : page-kind == "search" ? ""
         : self.show-offline-status && entry.download-missing ? entry.detail + self.download-separator + "Not downloaded"
         : entry.detail;
-    title-opens-album: entry.kind == "track" && (page-kind == "search" || self.playlist-track-row);
+    title-opens-album: entry.kind == "track" && (page-kind == "search" || self.numbered-row);
     type-mark: page-kind == "search" && (entry.kind == "album" || entry.kind == "artist") ? Copy.mark(entry.kind) : "";
-    sequence: page-kind == "album" || self.playlist-track-row ? index + 1 : 0;
+    sequence: page-kind == "album" || self.numbered-row ? index + 1 : 0;
     occurrence-description: is-playlist || page-kind == "saved-collection" ? "Song " + (index + 1) : "";
     credits: entry.credits; metadata-enabled: page-kind != "picker";
     album-id: entry.album-id; album-name: entry.album-name;
@@ -1113,7 +1115,7 @@ export component AppWindow inherits Window {
                                 focused(y, h) => { catalog-scroll.reveal(catalog.y + self.y + y, h); }
                             }
                             if root.history-show-top && root.history-ranking-ready && root.history-top-rows.length > 0: top-list := VerticalLayout {
-                                spacing: 2px;
+                                spacing: Copy.numbered-row-gap;
                                 accessible-role: list;
                                 accessible-label: "Ranked " + root.history-top-controls.kind;
                                 accessible-item-count: root.history-top-rows.length;
@@ -1121,17 +1123,14 @@ export component AppWindow inherits Window {
                                 for row[i] in root.history-top-rows: rank := MediaSlot {
                                     row-y: catalog.y + top-list.y + self.y;
                                     scroll-y: catalog-scroll.content-y; viewport: catalog-scroll.visible-height;
-                                    credits: row.credits.length > 0 || row.subtitle != "";
+                                    numbered: true;
                                     if self.near-viewport: BrowseLine {
                                         width: parent.width; height: parent.height;
                                         entry: row; index: i; page-kind: "history-top";
                                         show-offline-status: root.show-offline-status;
                                         artwork: root.row-cover(i, true);
                                         first-artwork-row(index) => { root.artwork-first = index; }
-                                        title-opens-album: self.entry.kind == "track";
-                                        trailing-detail: true;
-                                        trailing-detail-max: root.history-top-controls.local-audio && !self.entry.playable ? 186px : 110px;
-                                        align-credit-fallback: true;
+                                        numbered-row: rank.numbered; trailing-detail: true;
                                         selectable: self.entry.playable;
                                         paint-left: main.inset; paint-right: main.inset;
                                         compact: main.width < 435px;
@@ -1261,7 +1260,7 @@ export component AppWindow inherits Window {
                                 accessible-label: root.playlist-detail ? "Tracks" : root.catalog-title;
                                 accessible-item-count: root.playlist-size;
                                 accessible-orientation: vertical;
-                                property <length> pitch: Copy.playlist-row-height + 4px;
+                                property <length> pitch: Copy.numbered-row-height + Copy.numbered-row-gap;
                                 property <length> top: catalog.y + self.y;
                                 property <length> viewport-offset: -catalog-scroll.content-y - self.top;
                                 property <int> first-visible: clamp(floor((self.viewport-offset + catalog-scroll.pinned) / self.pitch), 0, max(0, root.playlist-size - 1));
@@ -1357,7 +1356,7 @@ export component AppWindow inherits Window {
                                     visible: root.playlist-detail && i < root.playlist-size;
                                     accessible-role: list-item; accessible-item-index: i;
                                     row := BrowseLine {
-                                        x: 0px; y: 0px; width: parent.width; height: Copy.playlist-row-height;
+                                        x: 0px; y: 0px; width: parent.width; height: Copy.numbered-row-height;
                                         entry: root.browse-rows[self.index]; index: root.source-index(i);
                                         show-offline-status: root.show-offline-status;
                                         page-kind: root.page-kind; is-playlist: root.is-playlist;
@@ -1365,7 +1364,7 @@ export component AppWindow inherits Window {
                                         artwork: root.row-cover(i, false);
                                         compact: main.width < 435px; window-height: root.height;
                                         menu-key: root.page-key + "|" + root.browse-model-key + "|" + self.index;
-                                        playlist-track-row: true;
+                                        numbered-row: true;
                                         title-focus-key: root.page-key + "/" + self.entry.occurrence-key;
                                         property <length> row-y: catalog-list.top + i * catalog-list.pitch;
                                         row-viewport-y: self.row-y + catalog-scroll.content-y - catalog-scroll.pinned;
@@ -1425,7 +1424,8 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 other-rows := VerticalLayout {
-                                    x: 0px; y: 0px; width: parent.width; height: self.preferred-height; spacing: 2px;
+                                    x: 0px; y: 0px; width: parent.width; height: self.preferred-height;
+                                    spacing: root.is-history ? Copy.numbered-row-gap : 2px;
                                     for i in (root.history-show-top || root.playlist-detail || catalog-scroll.catalog-results-route) ? 0 : root.browse-rows.length: shelf-row := VerticalLayout {
                                         property <BrowseRow> entry: root.browse-rows[i];
                                         spacing: 4px;
@@ -1433,14 +1433,14 @@ export component AppWindow inherits Window {
                                         shelf := MediaSlot {
                                             row-y: catalog-list.top + other-rows.y + shelf-row.y + self.y;
                                             scroll-y: catalog-scroll.content-y; viewport: catalog-scroll.visible-height;
+                                            numbered: root.is-history;
                                             credits: shelf-row.entry.credits.length > 0 || shelf-row.entry.subtitle != "";
                                             album: Copy.show-browse-album(root.page-kind, shelf-row.entry.kind, shelf-row.entry.album-name);
                                             if self.near-viewport: BrowseLine {
                                                 width: parent.width; height: parent.height;
                                                 entry: shelf-row.entry; index: i;
                                                 show-offline-status: root.show-offline-status;
-                                                trailing-detail: root.is-history && !self.compact;
-                                                trailing-detail-max: self.width * 0.6;
+                                                numbered-row: shelf.numbered; trailing-detail: root.is-history;
                                                 page-kind: root.page-kind; is-playlist: false;
                                                 paint-left: main.inset; paint-right: main.inset;
                                                 artwork: root.row-cover(i, false);

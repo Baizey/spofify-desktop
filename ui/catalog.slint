@@ -36,9 +36,10 @@ export global Copy {
             : kind == "playlist" || kind == "playlists" || kind == "playlist-manual" || kind == "playlist-rules" || kind == "picker" ? "playlists"
             : kind == "queue" ? "≡" : kind == "saved-collection" ? "↓" : "♫";
     }
-    // Shared by the live row and its virtual layout slot. Fixed-pitch
-    // playlists reserve room for credits even when one song has none.
-    out property <length> playlist-row-height: 55px;
+    // Playlists and History share the same face and pitch, including rows
+    // without credits. Keep layout slots in sync with the rendered row.
+    out property <length> numbered-row-height: 55px;
+    out property <length> numbered-row-gap: 4px;
     public pure function row-height(credits: bool, album: bool) -> length {
         return credits && album ? 74px : 56px;
     }
@@ -190,13 +191,12 @@ export component MediaLine inherits Rectangle {
     in property <string> subtitle;
     in property <string> detail;
     in property <bool> trailing-detail;
-    in property <length> trailing-detail-max: 110px;
     in property <string> kind;
     in property <image> artwork;
     in property <bool> playable;
     in property <bool> can-open;
     in property <bool> selectable;
-    in property <bool> playlist-track-row;
+    in property <bool> numbered-row;
     in property <string> restore-control;
     in property <string> open-label: "Open " + root.title;
     in property <int> sequence;
@@ -206,11 +206,10 @@ export component MediaLine inherits Rectangle {
     property <bool> leading-state: root.queue-row && root.marked && !root.leading-cover;
     property <bool> leading-marker: root.sequence == 0 && root.compact && !root.queue-row
         && (root.kind == "track" || root.type-mark != "");
-    // Playlist numbers and cover art have independent slots.
-    property <bool> numbered-playlist: root.playlist-track-row && root.sequence > 0;
-    property <length> leading-slot: root.numbered-playlist ? 31px : root.sequence > 0 ? (root.compact ? 26px : 33px)
+    // Numbered lists keep the Play target separate from the artwork.
+    property <length> leading-slot: root.numbered-row ? 31px : root.sequence > 0 ? (root.compact ? 26px : 33px)
         : root.leading-cover || root.leading-state ? 39px : root.leading-marker ? 16px : 0px;
-    property <length> word-gap: root.numbered-playlist ? (root.width < 435px ? 2px : root.width < 575px ? 4px : 8px)
+    property <length> word-gap: root.numbered-row ? (root.width < 435px ? 2px : root.width < 575px ? 4px : 8px)
         : !root.queue-row && root.compact && root.kind == "track" ? 6px : 8px;
     property <bool> row-reveals-play: row-face.has-hover || (row-keys.has-focus && !root.row-pointer-focus);
     property <bool> row-pointer-focus;
@@ -311,7 +310,7 @@ export component MediaLine inherits Rectangle {
     callback focused();
     callback keyboard-focus-changed(bool /* owns */, bool /* body */);
     property <bool> has-credits: root.credits.length > 0 || root.subtitle != "";
-    property <bool> show-album-line: root.show-separate-album && !root.numbered-playlist && !root.title-opens-album && root.album-name != "";
+    property <bool> show-album-line: root.show-separate-album && !root.numbered-row && !root.title-opens-album && root.album-name != "";
     out property <bool> title-focused;
     in property <string> title-focus-key: root.menu-key;
     property <string> focused-title-key;
@@ -323,7 +322,7 @@ export component MediaLine inherits Rectangle {
             || root.row-viewport-y + words.y + song-title.y >= root.play-viewport-height)));
     changed title-unavailable => { if root.title-unavailable { root.title-focused = false; root.play-focus-evicted(); } }
     min-width: 0px;
-    min-height: root.numbered-playlist ? Copy.playlist-row-height : Copy.row-height(root.has-credits, root.show-album-line);
+    min-height: root.numbered-row ? Copy.numbered-row-height : Copy.row-height(root.has-credits, root.show-album-line);
     vertical-stretch: 0;
     property <bool> play-on-activate: root.selectable && root.playable && !root.can-open;
     property <bool> body-actionable: root.can-open || root.play-on-activate;
@@ -369,15 +368,15 @@ export component MediaLine inherits Rectangle {
         if root.play-on-activate { root.activate-row(); }
     }
 
-    // Keep playlist highlights close to the content without narrowing the
+    // Keep numbered highlights close to the content without narrowing the
     // interactive face or changing the accessibility bounds.
     Rectangle {
-        x: root.numbered-playlist ? -5px : -root.paint-left; y: 0px;
-        width: root.width - self.x + (root.numbered-playlist ? 5px : root.paint-right); height: root.height;
-        border-radius: root.numbered-playlist ? 7px : 0px;
+        x: root.numbered-row ? -5px : -root.paint-left; y: 0px;
+        width: root.width - self.x + (root.numbered-row ? 5px : root.paint-right); height: root.height;
+        border-radius: root.numbered-row ? 7px : 0px;
         property <bool> engaged: root.body-focusable && (row-face.pressed || row-face.has-hover || row-keys.has-focus);
-        property <bool> current-playlist-row: root.numbered-playlist && root.current-track;
-        background: self.current-playlist-row ? Theme.primary.with-alpha(0.10)
+        property <bool> current-numbered-row: root.numbered-row && root.current-track;
+        background: self.current-numbered-row ? Theme.primary.with-alpha(0.10)
             : root.selected || (root.selectable && row-keys.has-focus) ? Theme.panel
             : self.engaged ? root.paint-surface : transparent;
 
@@ -386,7 +385,7 @@ export component MediaLine inherits Rectangle {
             border-width: row-keys.has-focus && !root.queue-row ? 2px : 0px;
             border-color: Theme.tertiary;
             background: !parent.engaged ? transparent : row-face.pressed ? Theme.line.with-alpha(0.7)
-                : parent.current-playlist-row ? Theme.primary.with-alpha(0.06) : Theme.raised.with-alpha(0.55);
+                : parent.current-numbered-row ? Theme.primary.with-alpha(0.06) : Theme.raised.with-alpha(0.55);
         }
         if root.queue-row && row-keys.has-focus && !root.row-pointer-focus: Rectangle {
             x: 8px; y: 1px; width: max(0px, parent.width - 16px); height: parent.height - 2px;
@@ -408,7 +407,7 @@ export component MediaLine inherits Rectangle {
         row-keys := FocusScope {
             enabled: root.body-focusable;
             focus-on-click: false;
-            focus-on-tab-navigation: root.body-actionable || root.playlist-track-row;
+            focus-on-tab-navigation: root.body-actionable || root.numbered-row;
             focus-gained(reason) => {
                 if reason == FocusReason.tab-navigation { root.row-pointer-focus = false; }
                 if reason != FocusReason.window-activation {
@@ -459,14 +458,15 @@ export component MediaLine inherits Rectangle {
                 - (root.has-quick-add ? root.quick-add-width : 0px)
                 - (root.actions.length > 0 ? 37px : 0px) - (root.has-quick-add && root.actions.length > 0 ? 3px : 0px));
             height: parent.height;
-            padding-top: 6px; padding-bottom: 6px;
+            // Narrow Recent rows may need date, time and availability on separate lines.
+            padding-top: root.trailing-detail ? 2px : 6px; padding-bottom: self.padding-top;
             spacing: root.word-gap;
             if root.sequence > 0: Rectangle {
                 width: root.leading-slot;
                 Caption {
                     width: parent.width; height: parent.height; visible: !root.marked;
                     text: root.sequence; horizontal-alignment: center; font-family: "JetBrains Mono";
-                    font-size: root.numbered-playlist && root.sequence >= 10000 ? 10px : 12px;
+                    font-size: root.numbered-row && root.sequence >= 10000 ? 10px : 12px;
                 }
                 TrackState {
                     visible: root.marked; playing: root.playing-track;
@@ -478,7 +478,7 @@ export component MediaLine inherits Rectangle {
             }
             // Keep Play and the current-track marker in the number slot. The
             // cover is decorative, with the same 4px inset as the title text.
-            if root.numbered-playlist: Rectangle {
+            if root.numbered-row: Rectangle {
                 property <length> size: root.width < 360px ? 31px : root.width < 435px ? 33px : root.width < 575px ? 36px : 40px;
                 width: self.size + 4px;
                 Cover {
@@ -548,7 +548,7 @@ export component MediaLine inherits Rectangle {
                     height: artist-line.preferred-height;
                     artist-line := CreditLine {
                         // Credit names already have a 2px text inset; the fallback has none.
-                        x: root.queue-row || root.playlist-track-row || root.align-credit-fallback ? (root.credits.length > 0 ? 2px : 4px) : 0px;
+                        x: root.queue-row || root.numbered-row || root.align-credit-fallback ? (root.credits.length > 0 ? 2px : 4px) : 0px;
                         width: max(0px, parent.width - 2 * self.x); height: parent.height;
                         credits: root.credits; fallback: root.subtitle; interactive: root.metadata-enabled;
                         restore-control: root.restore-control;
@@ -575,12 +575,13 @@ export component MediaLine inherits Rectangle {
                 }
             }
             if (root.trailing-detail || root.availability-status || !root.compact || root.sequence > 0) && root.detail != "": Caption {
-                property <length> column-width: root.numbered-playlist ? (root.width < 575px ? 34px : 48px)
+                property <length> column-width: root.numbered-row ? (root.width < 575px ? 34px : 48px)
                     : root.sequence > 0 ? (root.compact ? 42px : 64px) : 126px;
-                width: root.trailing-detail ? min(root.trailing-detail-max, self.preferred-width) : root.availability-status ? self.preferred-width
-                    : root.numbered-playlist ? max(self.column-width, min(root.width / 3, self.preferred-width))
-                    : root.playlist-track-row && !root.playable ? max(self.column-width, min(180px, self.preferred-width)) : self.column-width;
-                wrap: root.numbered-playlist && !root.playable ? word-wrap : no-wrap;
+                width: root.trailing-detail ? min(root.width / 3, self.preferred-width) : root.availability-status ? self.preferred-width
+                    : root.numbered-row ? max(self.column-width, min(root.width / 3, self.preferred-width))
+                    : self.column-width;
+                wrap: root.trailing-detail || (root.numbered-row && !root.playable) ? word-wrap : no-wrap;
+                font-size: root.trailing-detail && root.width < 435px ? 11px : 12px;
                 text: root.detail; horizontal-alignment: root.trailing-detail || root.availability-status || root.sequence > 0 ? right : left;
             }
         }
@@ -695,5 +696,5 @@ export component MediaLine inherits Rectangle {
             focused => { root.focused(); }
         }
     }
-    Divider { visible: !root.numbered-playlist; y: parent.height - 1px; x: 0px; width: parent.width; opacity: row-keys.has-focus ? 0 : 0.5; }
+    Divider { visible: !root.numbered-row; y: parent.height - 1px; x: 0px; width: parent.width; opacity: row-keys.has-focus ? 0 : 0.5; }
 }

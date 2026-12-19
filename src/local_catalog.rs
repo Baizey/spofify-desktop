@@ -6,9 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{
     api::{Item, catalog::segment_id, library::PlaylistKind},
-    pages::{
-        Credit, MusicMetadata, Page, Route, Row, RowKey, duration_label, join_labels, ui_text,
-    },
+    pages::{Credit, MusicMetadata, Page, Route, Row, RowKey, duration_label, ui_text},
 };
 
 /// `accepted` contains only current-session accepted online pages (catalog or
@@ -46,11 +44,8 @@ pub(crate) fn project(
                     let item = local_track(verified, &event.id)?;
                     let mut row = known.track_row(item);
                     row.key = event.key.clone();
-                    // Recent already projects the date ahead of duration. Retain
-                    // the date, not the server track's duration or availability.
-                    if let Some(date) = recent_date(&event.detail) {
-                        row.detail = join_labels(date, &row.detail);
-                    }
+                    // Playback comes from the download, but the time belongs to this event.
+                    row.detail.clone_from(&event.detail);
                     Some(row)
                 })
                 .collect(),
@@ -215,20 +210,6 @@ pub(crate) fn attach_downloaded_album_artist(row: &mut Row, downloaded: &Item) {
 
 fn accepted_recent(recent: Option<&Page>) -> Option<&Page> {
     recent.filter(|page| page.kind == "history" && !page.local_audio)
-}
-
-fn recent_date(detail: &str) -> Option<&str> {
-    let date = detail.get(..10)?;
-    let rest = detail.get(10..)?;
-    let valid = (rest.is_empty() || rest.starts_with(" · "))
-        && date.bytes().enumerate().all(|(i, b)| {
-            if i == 4 || i == 7 {
-                b == b'-'
-            } else {
-                b.is_ascii_digit()
-            }
-        });
-    valid.then_some(date)
 }
 
 fn local_track<'a>(verified: &'a HashMap<String, Item>, id: &str) -> Option<&'a Item> {
@@ -1511,9 +1492,9 @@ mod tests {
 
     #[test]
     fn history_replays_only_verified_recent_occurrences_in_existing_order() {
-        let event = |id: &str, key: &str, date: &str| Row {
+        let event = |id: &str, key: &str, played_at: &str| Row {
             key: RowKey::HistoryEvent(key.into()),
-            detail: format!("{date} · Unavailable"),
+            detail: played_at.into(),
             ..known_track(id, None, None)
         };
         let route = Route::History;
@@ -1521,9 +1502,9 @@ mod tests {
             &route,
             "History",
             vec![
-                event("a", "online:two", "2026-10-02"),
-                event("absent", "online:three", "2026-10-01"),
-                event("a", "offline:two", "2026-09-30"),
+                event("a", "online:two", "2026-10-02 18:04"),
+                event("absent", "online:three", "2026-10-02 12:45"),
+                event("a", "offline:two", "2026-10-02 09:12"),
                 known_track("not-an-event", None, None),
             ],
         );
@@ -1536,8 +1517,8 @@ mod tests {
         assert_eq!(page.ordered_track_rows(1, |_| true), Some(vec![1]));
         assert_eq!(page.rows[0].key, RowKey::HistoryEvent("online:two".into()));
         assert_eq!(page.rows[1].key, RowKey::HistoryEvent("offline:two".into()));
-        assert_eq!(page.rows[0].detail, "2026-10-02 · 1:04");
-        assert_eq!(page.rows[1].detail, "2026-09-30 · 1:04");
+        assert_eq!(page.rows[0].detail, "2026-10-02 18:04");
+        assert_eq!(page.rows[1].detail, "2026-10-02 09:12");
         assert!(
             page.rows
                 .iter()
