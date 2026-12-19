@@ -46,6 +46,7 @@ pub(crate) fn project(
                     row.key = event.key.clone();
                     // Playback comes from the download, but the time belongs to this event.
                     row.detail.clone_from(&event.detail);
+                    row.played_on = event.played_on;
                     Some(row)
                 })
                 .collect(),
@@ -1492,9 +1493,11 @@ mod tests {
 
     #[test]
     fn history_replays_only_verified_recent_occurrences_in_existing_order() {
+        let played_on = chrono::NaiveDate::from_ymd_opt(2026, 10, 2);
         let event = |id: &str, key: &str, played_at: &str| Row {
             key: RowKey::HistoryEvent(key.into()),
             detail: played_at.into(),
+            played_on,
             ..known_track(id, None, None)
         };
         let route = Route::History;
@@ -1519,6 +1522,7 @@ mod tests {
         assert_eq!(page.rows[1].key, RowKey::HistoryEvent("offline:two".into()));
         assert_eq!(page.rows[0].detail, "2026-10-02 18:04");
         assert_eq!(page.rows[1].detail, "2026-10-02 09:12");
+        assert!(page.rows.iter().all(|row| row.played_on == played_on));
         assert!(
             page.rows
                 .iter()

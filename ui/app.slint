@@ -24,7 +24,7 @@ import { RailPlaylist, PlaylistArt, RailGeometry, RailSlot, RailDrop, RailMoves 
 import { RailDay, RailWeek } from "rail-history.slint";
 import { RailDestination } from "rail-dialog.slint";
 export { RailPlaylist, PlaylistArt, RailGeometry, RailSlot, RailDrop, RailMoves, RailDay, RailWeek, RailDestination }
-import { HistoryCalendar, HistoryTopControls } from "history-calendar.slint";
+import { HistoryCalendar, HistoryTopControls, RecentControls, PeriodGrid } from "history-calendar.slint";
 export { HistoryTopControls }
 import { SearchAddChoice, SearchAddPicker, SearchAddProgress, SearchAddRow } from "search-add.slint";
 import "../assets/JetBrainsMono-v2.304-wght.ttf";
@@ -389,6 +389,9 @@ export component AppWindow inherits Window {
     out property <string> history-ranked-leaf: root.history-top-visible ? root.history-leaf : "";
     property <bool> history-ranking-ready: root.history-leaf == root.history-top-controls.leaf;
     in property <HistoryTopControls> history-top-controls;
+    in property <RecentControls> history-recent-controls;
+    callback history-day(string);
+    pure callback history-period-grid(string, string, int) -> PeriodGrid;
     in property <[BrowseRow]> history-top-rows;
     callback history-rank-selection(string);
     callback history-command(string, string, string, string);
@@ -976,8 +979,8 @@ export component AppWindow inherits Window {
                         property <string> scroll-key: root.page-key != "" ? root.page-key
                             : root.page-kind + "|" + (root.is-search ? root.query : root.catalog-title);
                         property <bool> catalog-results-route: root.is-search || root.page-kind == "album" || root.page-kind == "artist";
-                        property <string> history-scroll-key: root.is-history ? (root.history-show-top ? root.history-leaf + "|" + root.history-top-controls.scope : "recent") : "";
-                        changed history-scroll-key => { if self.history-scroll-key != "" { self.set-scroll(0px); } }
+                        property <string> history-scroll-key: root.is-history ? (root.history-show-top ? root.history-leaf + "|" + root.history-top-controls.scope : "recent|" + root.history-recent-controls.selected) : "";
+                        changed history-scroll-key => { if self.history-scroll-key != "" { root.artwork-first = 0; self.set-scroll(0px); } }
                         property <length> scroll-position: self.content-y;
                         changed scroll-position => { root.catalog-scroll-y = self.content-y / 1px; }
                         changed scroll-key => {
@@ -1039,8 +1042,8 @@ export component AppWindow inherits Window {
                         catalog := VerticalLayout {
                             x: 0px; y: 0px; width: catalog-scroll.visible-width;
                             padding-left: main.inset; padding-right: main.inset;
-                            padding-top: root.playlist-detail ? 0px : root.is-history ? 10px : main.narrow ? 14px : 23px; padding-bottom: 24px;
-                            spacing: root.is-history ? 5px : 8px; alignment: start;
+                            padding-top: root.playlist-detail || root.is-history ? 0px : main.narrow ? 14px : 23px; padding-bottom: 24px;
+                            spacing: root.is-history ? 0px : 8px; alignment: start;
                             header-slot := Rectangle {
                                 z: root.playlist-detail ? 1 : 0;
                                 visible: !root.is-history;
@@ -1107,9 +1110,12 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
-                            if root.history-show-top && root.history-ranking-ready: HistoryCalendar {
-                                state: root.history-top-controls;
+                            if root.is-history: HistoryCalendar {
+                                state: root.history-top-controls; leaf: root.history-leaf;
+                                recent: root.history-recent-controls; inset: main.inset;
                                 window-height: root.height;
+                                day(key) => { root.history-day(key); }
+                                period-grid(key, latest, offset) => { return root.history-period-grid(key, latest, offset); }
                                 command(scope, op, value) => { root.history-command(scope, op, value, ""); }
                                 valid-period(value, latest) => { return root.history-valid-period(value, latest); }
                                 focused(y, h) => { catalog-scroll.reveal(catalog.y + self.y + y, h); }

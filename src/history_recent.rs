@@ -14,7 +14,7 @@ use crate::{
 };
 
 pub(crate) const PATH: &str = "/api/me/history/v1/recent";
-const LIMIT: usize = 100;
+pub(crate) const LIMIT: usize = 100;
 const COALESCE: Duration = Duration::from_millis(250);
 const RETRIES: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
 

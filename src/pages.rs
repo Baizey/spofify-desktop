@@ -211,6 +211,8 @@ pub struct Row {
     pub title: String,
     pub subtitle: String,
     pub detail: String,
+    /// Device-calendar day of this Recent play, in the same zone as its displayed time.
+    pub(crate) played_on: Option<chrono::NaiveDate>,
     pub playable: bool,
     pub id: String,
     /// History can identify a recording whose catalog item has disappeared.
@@ -1122,7 +1124,9 @@ fn history_row(entry: library::HistoryEntry, zone: &crate::history_calendar::Zon
         row.route = None;
     }
     // Recent describes a play event, not the recording's duration.
-    row.detail = zone.played_at(&entry.played_at).unwrap_or_default();
+    let local = zone.played_at(&entry.played_at);
+    row.played_on = local.map(|at| at.date());
+    row.detail = local.map_or_else(String::new, |at| at.format("%Y-%m-%d %H:%M").to_string());
     row
 }
 
@@ -2035,6 +2039,10 @@ mod tests {
         );
         assert!(missing.id.is_empty());
         assert_eq!(missing.detail, "2026-05-01 00:00");
+        assert_eq!(
+            missing.played_on,
+            chrono::NaiveDate::from_ymd_opt(2026, 5, 1)
+        );
         assert!(!missing.playable && missing.item.is_none() && missing.route.is_none());
     }
 
@@ -2043,11 +2051,23 @@ mod tests {
         let west = crate::history_calendar::Zone::parse("America/Los_Angeles").unwrap();
         let mut entry = history_entry("near-midnight", false);
         entry.played_at = "2026-03-01T00:02:00Z".into();
-        assert_eq!(history_row(entry.clone(), &west).detail, "2026-02-28 16:02");
+        let winter = history_row(entry.clone(), &west);
+        assert_eq!(winter.detail, "2026-02-28 16:02");
+        assert_eq!(
+            winter.played_on,
+            chrono::NaiveDate::from_ymd_opt(2026, 2, 28)
+        );
         entry.played_at = "2026-07-01T04:30:00+02:00".into();
-        assert_eq!(history_row(entry.clone(), &west).detail, "2026-06-30 19:30");
+        let summer = history_row(entry.clone(), &west);
+        assert_eq!(summer.detail, "2026-06-30 19:30");
+        assert_eq!(
+            summer.played_on,
+            chrono::NaiveDate::from_ymd_opt(2026, 6, 30)
+        );
         entry.played_at = "2026-02-99-invalid".into();
-        assert!(history_row(entry, &west).detail.is_empty());
+        let invalid = history_row(entry, &west);
+        assert!(invalid.detail.is_empty());
+        assert_eq!(invalid.played_on, None);
     }
 
     #[test]
