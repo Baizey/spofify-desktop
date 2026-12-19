@@ -143,7 +143,7 @@ component PlayingBars inherits Rectangle {
     }
 }
 
-component TrackState inherits Rectangle {
+export component TrackState inherits Rectangle {
     in property <bool> playing;
     in property <bool> motion-enabled;
     in property <length> viewport-y;
@@ -202,13 +202,13 @@ export component MediaLine inherits Rectangle {
     in property <int> sequence;
     in property <bool> compact;
     in property <bool> queue-row;
-    property <bool> leading-cover: root.sequence == 0 && (root.queue-row ? root.artwork.width > 0 : !root.compact);
-    property <bool> leading-state: root.queue-row && root.marked && !root.leading-cover;
+    property <bool> leading-cover: root.sequence == 0 && !root.queue-row && !root.compact;
+    property <bool> played-marker: root.queue-row && root.sequence == 0;
     property <bool> leading-marker: root.sequence == 0 && root.compact && !root.queue-row
         && (root.kind == "track" || root.type-mark != "");
     // Numbered lists keep the Play target separate from the artwork.
     property <length> leading-slot: root.numbered-row ? 31px : root.sequence > 0 ? (root.compact ? 26px : 33px)
-        : root.leading-cover || root.leading-state ? 39px : root.leading-marker ? 16px : 0px;
+        : root.played-marker ? 31px : root.leading-cover ? 39px : root.leading-marker ? 16px : 0px;
     property <length> word-gap: root.numbered-row ? (root.width < 435px ? 2px : root.width < 575px ? 4px : 8px)
         : !root.queue-row && root.compact && root.kind == "track" ? 6px : 8px;
     property <bool> row-reveals-play: row-face.has-hover || (row-keys.has-focus && !root.row-pointer-focus);
@@ -233,7 +233,7 @@ export component MediaLine inherits Rectangle {
     changed queue-body-clipped => { if root.queue-body-clipped { root.play-focus-evicted(); } }
     changed menu-key => {
         // Repeated rows can be reused for a different occurrence in a new Queue snapshot.
-        if root.queue-row && row-keys.has-focus && root.focused-occurrence != root.menu-key { root.play-focus-evicted(); }
+        if root.queue-row && ((row-keys.has-focus && root.focused-occurrence != root.menu-key) || root.play-focused) { root.play-focus-evicted(); }
     }
     changed playable => {
         // A removed conditional control need not send a FocusOut event.
@@ -407,7 +407,7 @@ export component MediaLine inherits Rectangle {
         row-keys := FocusScope {
             enabled: root.body-focusable;
             focus-on-click: false;
-            focus-on-tab-navigation: root.body-actionable || root.numbered-row;
+            focus-on-tab-navigation: root.body-actionable || (root.numbered-row && !root.queue-row);
             focus-gained(reason) => {
                 if reason == FocusReason.tab-navigation { root.row-pointer-focus = false; }
                 if reason != FocusReason.window-activation {
@@ -478,7 +478,7 @@ export component MediaLine inherits Rectangle {
             }
             // Keep Play and the current-track marker in the number slot. The
             // cover is decorative, with the same 4px inset as the title text.
-            if root.numbered-row: Rectangle {
+            if root.numbered-row && !root.queue-row: Rectangle {
                 property <length> size: root.width < 360px ? 31px : root.width < 435px ? 33px : root.width < 575px ? 36px : 40px;
                 width: self.size + 4px;
                 Cover {
@@ -498,14 +498,11 @@ export component MediaLine inherits Rectangle {
                     viewport-height: root.play-viewport-height;
                 }
             }
-            if root.leading-state: Rectangle {
-                width: 39px;
-                TrackState {
+            if root.played-marker: Rectangle {
+                width: root.leading-slot;
+                Glyph {
                     x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-                    playing: root.playing-track;
-                    motion-enabled: root.state-motion-visible;
-                    viewport-y: root.row-viewport-y + (root.height - self.height) / 2;
-                    viewport-height: root.play-viewport-height;
+                    width: 16px; height: self.width; ink: Theme.subtle; name: "◷";
                 }
             }
             if root.leading-marker: Rectangle {
@@ -525,6 +522,7 @@ export component MediaLine inherits Rectangle {
             words := VerticalLayout {
                 min-width: 0px; horizontal-stretch: 1; alignment: center;
                 song-title := TrackTitle {
+                    font-size: root.queue-row ? 14px : 15px;
                     text: root.title; album-id: root.album-id; album-name: root.album-name;
                     current-album-id: root.current-album-id;
                     links-enabled: root.title-opens-album && root.metadata-enabled;
@@ -547,6 +545,7 @@ export component MediaLine inherits Rectangle {
                     min-width: 0px; horizontal-stretch: 1;
                     height: artist-line.preferred-height;
                     artist-line := CreditLine {
+                        font-size: root.queue-row ? 12px : 13px;
                         // Credit names already have a 2px text inset; the fallback has none.
                         x: root.queue-row || root.numbered-row || root.align-credit-fallback ? (root.credits.length > 0 ? 2px : 4px) : 0px;
                         width: max(0px, parent.width - 2 * self.x); height: parent.height;
@@ -587,7 +586,7 @@ export component MediaLine inherits Rectangle {
         }
         // Keep Play out of layout flow and after metadata links in Tab order.
         // Hiding only the paint leaves a reachable, self-revealing keyboard action.
-        if root.playable && !root.queue-row: row-play := Action {
+        if root.playable && (!root.queue-row || root.sequence > 0): row-play := Action {
             // Artless catalog rows can use the pane inset; the compact
             // track marker can borrow 5px on each side.
             x: root.leading-slot == 0px ? 1px : -row-face.x - (root.leading-marker ? 5px : 0px);

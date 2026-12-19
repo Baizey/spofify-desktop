@@ -16,6 +16,8 @@ use slint::platform::{Key, PointerEventButton::Left, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model, ModelRc, Timer, VecModel};
 use std::{path::Path, time::Duration};
 
+#[path = "../src/queue_view.rs"]
+mod queue_view;
 #[path = "../src/seekbar.rs"]
 mod seekbar;
 
@@ -661,6 +663,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let width = if narrow { 950 } else { 1280 };
     std::fs::create_dir(&frames)?;
     let ui = AppWindow::new()?;
+    queue_view::install(&ui);
     ui.set_inspection_width(width as f32);
     ui.set_inspection_height(685.0);
     ui.set_page_kind("now".into());

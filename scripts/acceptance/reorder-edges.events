@@ -1,6 +1,7 @@
 # Native AppWindow fixture at 1280 × 720 client pixels on a private Cage output.
-0 down 1164 27
-15 up 1164 27
+# Edit order is in the left half of the Up next footer.
+0 down 1040 595
+15 up 1040 595
 # The fixed current row must not lift, even when held and moved into Up Next.
 100 press-frame 1100 121 queue-current-first-press idle
 285 move 1100 250

@@ -6,14 +6,14 @@ from time import monotonic, sleep
 from fixture import Failure, check
 from native import (ALT, COMPACT, CONTROL, DESKTOP, ESCAPE, F10, LEFT, OFFLINE_SWITCH, OLD_NAV, PLAYLIST,
                     RETURN, SAVED, SHIFT, TAB, TRACK, assert_disjoint, assert_dock_anchor, assert_empty_dock, bounds, contains,
-                    dock_identity, element_id, element_type, named, player_bar, wait)
+                    dock_identity, element_id, element_type, named, player_bar, queue_layout_elements, queue_tabs, wait)
 from wire_ui import (ALBUM_NAME, ARTIST_NAME, ENTRIES, GUEST_NAME, ID_ONLY_RELEASE,
                      LARGE_MANUAL, LARGE_PLAYLIST_COUNT, LARGE_RULE, NAME_ONLY,
                      NEGATIVE_PLAYLISTS, SINGLE_TRACK, SUMMARY, UNKNOWN_ALBUM_TRACK)
 
 
 QUEUE_TITLE = "Queue"
-QUEUE_CONTROLS = ("Shuffle", r"Repeat: (off|one|all)")
+QUEUE_CONTROLS = {"Shuffle": ("Off", "On"), "Repeat": ("Off", "Repeat track", "Repeat queue")}
 
 
 def open_manual(window):
@@ -1141,19 +1141,41 @@ def queue_state(window, populated):
     window.title(QUEUE_TITLE)
     pane = element_id(window.elements(), "queue-pane")
     check(pane, "missing queue pane")
-    window.find("Close play queue", roles=("Button",), within=pane)
+    elements = queue_layout_elements(window, pane)
+    close = named(window, elements, "Close play queue")
+    check(close and close.get("accessibleEnabled"), "missing or disabled Close play queue")
+    for label, modes in QUEUE_CONTROLS.items():
+        control = named(window, elements, label)
+        if populated:
+            check(control and control.get("accessibleEnabled"), f"missing or disabled queue {label}")
+            check(control.get("accessibleDescription") in modes, f"queue {label} does not announce its mode")
+            check(bounds(control)[2] <= bounds(close)[0] and bounds(control)[1] < bounds(close)[3],
+                  f"queue {label} is not in the header before Close")
+        else:
+            check(not control, f"empty queue pane exposes {label}")
     if populated:
-        for label in QUEUE_CONTROLS:
-            control = window.find(label, roles=("Button",), within=pane)
-            check(control.get("accessibleEnabled"), f"populated queue has disabled {label}")
-        window.title("Now playing")
-        window.find("Up next|Played", roles=("Text",))
-        window.find(r"(Open album for )?Synthetic Tone \d{3}", roles=("Text", "Button"), within=pane)
+        counts = queue_tabs(window, elements)
+        card = element_type(elements, "CurrentCard")
+        check(card, "missing current queue card")
+        window.find("Now playing", roles=("Text",), within=card)
+        window.find(r"(Open album for )?Synthetic Tone \d{3}", roles=("Text", "Button"), within=card)
+        clear = named(window, elements, "Clear upcoming")
+        edit = named(window, elements, "Edit order")
+        if counts["Up next"]:
+            scroll = element_id(elements, "queue-scroll")
+            check(clear and clear.get("accessibleEnabled") and scroll and bounds(clear)[1] >= bounds(scroll)[3],
+                  "Clear upcoming missing or outside the queue footer")
+            grip = named(window, elements, r"Move Synthetic Tone \d{3}")
+            if counts["Up next"] > 1:
+                check(edit and edit.get("accessibleEnabled") and bounds(edit)[1] >= bounds(scroll)[3]
+                      and bounds(edit)[2] <= bounds(clear)[0], "Edit order must precede Clear upcoming in the footer")
+                check(grip and grip.get("accessibleEnabled") and contains(scroll, grip), "missing direct queue grip")
+            else:
+                check(not edit and not grip, "single upcoming track exposes reorder controls")
+        else:
+            check(not edit and not clear, "empty Up next still exposes footer actions")
     else:
         window.find(r"The queue is empty\..*", roles=("Text",), within=pane)
-        elements = window.subtree(pane, max_elements=1000)
-        for label in QUEUE_CONTROLS:
-            check(not named(window, elements, label), f"empty queue pane exposes {label}")
 
 
 def wide_queue_toggle(window, restore, *, populated=False, can_go_back=False):

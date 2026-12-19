@@ -518,35 +518,71 @@ def assert_dock_layout(window, title=DOCK_TITLE):
     print(f"PASS dock geometry: {width:g}×{height:g} logical, height {bottom - top:g}, controls disjoint", flush=True)
 
 
+def queue_layout_elements(window, pane):
+    # On tall displays the rich rows can push the footer past MCP's tree limit.
+    # The header, card, tabs and viewport precede the rows in the pane tree.
+    tree = window.mcp.value("get_element_tree", {"elementHandle": pane["handle"], "maxElements": 1000})
+    elements = tree["elements"]
+    if tree["truncated"]:
+        seen = [e["handle"] for e in elements]
+        for kind in ("MediaLine", "Action"):
+            matches = window.mcp.value("query_element_descendants", {
+                "elementHandle": pane["handle"], "findAll": True,
+                "queryStack": [{"matchElementTypeNameOrBase": kind}],
+            })
+            for handle in matches.get("elementHandles", []):
+                if handle not in seen:
+                    props = window.mcp.value("get_element_properties", {"elementHandle": handle})
+                    elements.append(dict(props, handle=handle))
+    return elements
+
+
+def queue_tabs(window, elements, selected="Up next"):
+    counts = {}
+    for label in ("Up next", "Played"):
+        tab = named(window, elements, label)
+        check(tab and tab.get("accessibleEnabled"), f"missing or disabled {label} queue tab")
+        check(tab.get("accessibleCheckable") and tab.get("accessibleChecked", False) == (label == selected),
+              f"expected {selected} selected, got {label}: {tab}")
+        count = re.search(r"\b\d+\b", tab.get("accessibleDescription", ""))
+        check(count, f"{label} tab does not announce a count")
+        counts[label] = int(count.group())
+    return counts
+
+
 def assert_queue_columns(window):
     pane = element_id(window.elements(), "queue-pane")
     check(pane, "missing populated queue pane")
     # Stay in the queue subtree: the same track titles and the same row
     # components can also be present in the adjacent playlist.
-    elements = window.subtree(pane, max_elements=1000)
+    elements = queue_layout_elements(window, pane)
     scroll = element_id(elements, "queue-scroll")
     check(scroll, "missing queue viewport")
-    artless = []
-    covers = []
+    counts = queue_tabs(window, elements)
+    tabs = named(window, elements, "Up next")
+    check(bounds(tabs)[3] <= bounds(scroll)[1], "queue list overlaps the tabs")
+    card = element_type(elements, "CurrentCard")
+    check(card and contains(pane, card) and bounds(card)[3] <= bounds(tabs)[1], "current card not pinned above tabs")
+    content = window.subtree(card)
+    title = element_type(content, "TrackTitle")
+    assert_usable(title, "pinned current track title", 72, 16)
+    cover = element_type(content, "Cover")
+    check(cover and contains(card, cover) and bounds(cover)[2] < bounds(title)[0],
+          "Queue artwork must sit left of the current title")
+    starts = []
     for row in elements:
         if not element_type([row], "MediaLine") or not contains(scroll, row):
             continue
         content = window.subtree(row)
-        words = element_id(content, "words")
-        check(words and contains(row, words) and bounds(words)[2] - bounds(words)[0] >= 72,
+        title = element_type(content, "TrackTitle")
+        check(title and contains(row, title) and bounds(title)[2] - bounds(title)[0] >= 72,
               f"visible queue row has no usable metadata column: {bounds(row)}")
-        start = bounds(words)[0]
-        cover = element_type(content, "Cover")
-        if cover:
-            check(contains(row, cover) and bounds(cover)[2] < start,
-                  "Queue artwork must sit to the left of the current track’s metadata")
-            covers.append(bounds(cover)[0])
-        else:
-            artless.append(start)
-    check(artless and len(artless) + len(covers) >= 2, "fixture did not show at least two queue rows")
-    check(len(covers) <= 1 and max(artless + covers) - min(artless + covers) <= 1,
-          f"artless Queue metadata or leading artwork has an empty gutter: {artless}, {covers}")
-    print("PASS Queue columns: artless rows start at the leading cover edge", flush=True)
+        check(not element_type(content, "Cover"), "numbered queue rows should not reserve artwork")
+        starts.append(bounds(title)[0])
+    check(len(starts) >= min(2, counts["Up next"]), f"missing upcoming queue rows: {starts}, {counts}")
+    if starts:
+        check(max(starts) - min(starts) <= 1, f"misaligned queue metadata after the number column: {starts}")
+    print("PASS Queue columns: pinned current track and aligned numbered rows", flush=True)
 
 
 def full_player(window, name, width, failures):

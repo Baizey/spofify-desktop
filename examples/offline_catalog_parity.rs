@@ -67,6 +67,8 @@ mod playlist_pins;
 mod playlist_view;
 #[path = "../src/presentation.rs"]
 mod presentation;
+#[path = "../src/queue_view.rs"]
+mod queue_view;
 #[path = "../src/quick_add.rs"]
 mod quick_add;
 #[path = "../src/replica.rs"]
@@ -123,6 +125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let trigger = private.join("parity-mode-intent");
     let ui = AppWindow::new()?;
     playlist_view::install(&ui);
+    queue_view::install(&ui);
     motion::install(&ui);
     preferences::install_appearance(&ui);
     let (master_gain, _writer) = preferences::install_local_volume(&ui);

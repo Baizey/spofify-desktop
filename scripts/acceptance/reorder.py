@@ -281,17 +281,21 @@ class Review:
         check(not result.get("debugInfoMissing"), "build with SLINT_EMIT_DEBUG_INFO=1")
         return result["elements"]
 
-    def handle(self, id_):
+    def handle(self, id_, component="AppWindow"):
         def find():
             found = self.window.mcp.value("find_elements_by_id", {
-                "windowHandle": self.window.handle, "elementsId": f"AppWindow::{id_}"})
+                "windowHandle": self.window.handle, "elementsId": f"{component}::{id_}"})
             handles = found.get("elementHandles", [])
             return handles[0] if len(handles) == 1 else None
         return wait(id_, find)
 
     def control(self, label):
         # Playlist and Queue both have a Done button in their respective panes.
-        pane = self.handle("queue-pane" if self.surface == "queue" else "main")
+        if self.surface == "queue":
+            # The footer follows a long virtualized list; don't rely on the first 1,000 nodes.
+            pane = self.handle("edit-button", "QueuePane") if label == "Edit order" else self.handle("queue-pane")
+        else:
+            pane = self.handle("main")
         return wait(f"enabled {self.surface} {label}", lambda: next(
             (e for e in self.tree(pane) if self.window.matches(e, label)
              and e.get("accessibleRole") == "Button" and e.get("visible", True)
@@ -306,7 +310,7 @@ class Review:
             # At 1280 px AppWindow opens the wide queue by default.
             self.frame("00-normal")
             self.window.click_element(self.control("Edit order"))
-        self.editor = self.handle(f"{surface}-order")
+        self.editor = self.handle("queue-order", "QueuePane") if surface == "queue" else self.handle("playlist-order")
         self.frame("01-editor-open", self.layout())
         self.idle_alignment()
         if surface == "playlist":

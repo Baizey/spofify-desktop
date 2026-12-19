@@ -1,0 +1,304 @@
+import { Action, Caption, Cover, Divider, Eyebrow, Notice, Theme, TrackTitle } from "theme.slint";
+import { Copy, MediaLine, TrackPlayback, TrackState } from "catalog.slint";
+import { ArtistCredit, CreditLine } from "credits.slint";
+import { ReorderList, ReorderRow } from "reorder.slint";
+
+export struct QueueRow {
+    key: string, track-id: string, title: string, subtitle: string, current: bool, upcoming: bool,
+    credits: [ArtistCredit], album-id: string, album-name: string,
+}
+export struct QueueSections {
+    current: QueueRow, upcoming: [QueueRow], played: [QueueRow], order: [ReorderRow], moves: [ReorderRow],
+}
+
+component CurrentCard inherits Rectangle {
+    in property <QueueRow> entry;
+    in property <image> artwork;
+    in property <string> album-id;
+    in property <string> identity;
+    in property <bool> active;
+    in property <int> restore;
+    in property <bool> returning;
+    callback entity(string, string);
+    callback evicted();
+    property <bool> dense: root.height < 85px;
+    property <length> pad: root.dense ? 9px : 13px;
+    property <bool> matches: TrackPlayback.matches(root.entry.track-id);
+    property <string> title-key: root.identity + "/" + root.entry.album-id;
+    changed title-key => { if root.title-has-focus { root.evicted(); } }
+    property <bool> title-has-focus;
+    border-radius: 11px;
+    background: #203832;
+    cover := Cover {
+        x: root.pad; y: (parent.height - self.height) / 2;
+        width: min(63px, parent.height - 2 * root.pad); height: self.width; border-radius: 7px;
+        artwork: root.artwork;
+    }
+    VerticalLayout {
+        x: cover.x + cover.width + root.pad - 2px; width: max(0px, parent.width - self.x - root.pad);
+        height: self.preferred-height; y: (parent.height - self.height) / 2;
+        HorizontalLayout {
+            height: 18px; padding-left: 3px; spacing: 6px; alignment: start;
+            if root.matches: TrackState {
+                y: 1px; playing: TrackPlayback.playing;
+                motion-enabled: root.active && TrackPlayback.motion-enabled;
+                viewport-height: parent.height;
+            }
+            Eyebrow { text: "NOW PLAYING"; color: Theme.primary; font-size: 10px; }
+        }
+        title := TrackTitle {
+            text: root.entry.title; album-id: root.entry.album-id; album-name: root.entry.album-name;
+            font-size: root.dense ? 13px : root.width > 550px ? 18px : 15px;
+            ink: root.matches ? Theme.primary : Theme.text;
+            track-description: TrackPlayback.description(root.entry.track-id, true);
+            current-album-id: root.album-id; links-enabled: root.active; plain-accessible: true;
+            click-scope: root.title-key;
+            property <int> request: root.restore;
+            changed request => { if root.returning { self.focus-serial = self.request; } }
+            activated => { root.entity("album", self.album-id); }
+            keyboard-focus-changed(owns) => { root.title-has-focus = owns; }
+        }
+        if root.entry.credits.length > 0 || root.entry.subtitle != "": Rectangle {
+            height: 20px; min-width: 0px;
+            CreditLine {
+                x: root.entry.credits.length > 0 ? 2px : 4px; width: max(0px, parent.width - self.x);
+                credits: root.entry.credits; fallback: root.entry.subtitle;
+                interactive: root.active; font-size: 12px;
+                activated(op, value) => { root.entity(op, value); }
+            }
+        }
+    }
+}
+
+export component QueuePane inherits Rectangle {
+    in property <QueueSections> sections;
+    in property <string> room;
+    in property <string> status;
+    in property <image> artwork;
+    in property <string> album-id;
+    in property <bool> blocked;
+    in property <bool> controls;
+    in property <bool> shuffle;
+    in property <string> repeat-mode;
+    in property <length> window-height;
+    in property <string> order-token;
+    in property <bool> writable;
+    in property <bool> pending;
+    in property <bool> line-variant;
+    in property <bool> reduced-motion;
+    in property <bool> editing;
+    in property <string> return-key;
+    in property <string> return-track;
+    in property <string> return-album;
+    in property <int> return-serial;
+    callback edit(bool);
+    callback close(bool);
+    callback command(string, string);
+    callback entity(string, string, string);
+    callback placed(string, string, string);
+
+    private property <bool> played;
+    private property <bool> active: root.visible && !root.editing && !root.blocked;
+    private property <bool> current: root.sections.current.current;
+    private property <bool> populated: root.current || root.sections.upcoming.length + root.sections.played.length > 0;
+    private property <bool> can-edit: root.order-token != "" && root.sections.upcoming.length > 1;
+    private property <bool> grips: !root.played && root.can-edit;
+    private property <[QueueRow]> shown: root.played ? root.sections.played : root.sections.upcoming;
+    private property <bool> short: root.height < 450px;
+    private property <bool> tight: root.width < 345px;
+    private property <length> pad: root.tight ? 10px : 16px;
+    private property <length> head-height: root.editing ? 60px : root.short ? 38px : root.tight ? 56px : 65px;
+    private property <length> gap: root.short ? 3px : root.tight ? 10px : 13px;
+    private property <length> card-height: !root.current ? 0px : root.short ? 58px : root.tight ? 76px : root.width > 590px ? 95px : 89px;
+    private property <length> footer-height: !root.played && root.sections.upcoming.length > 0 ? (root.short ? 36px : 49px) : 0px;
+    background: Theme.rail;
+    Divider { x: 0px; y: 0px; width: 1px; height: parent.height; }
+    changed room => { root.select-tab(false); queue-scroll.reset-scroll(); }
+    changed populated => { if !root.populated { root.select-tab(false); } }
+    changed active => { if !root.active { queue-scroll.cancel-grab(); } }
+    public function select-tab(played: bool) {
+        if root.played != played {
+            queue-scroll.reset-scroll();
+            root.played = played;
+        }
+    }
+    public function focus-close(by-pointer: bool) {
+        if by-pointer { queue-close.take-pointer-focus(); } else { queue-close.take-focus(); }
+    }
+    public function cancel-grab() -> bool {
+        return queue-order.cancel-grab() || queue-scroll.cancel-grab();
+    }
+    pure function returning(row: QueueRow) -> bool {
+        return root.visible && root.return-key != "" && row.key == root.return-key && row.track-id == root.return-track
+            && row.album-id == root.return-album && row.album-id != root.album-id;
+    }
+    HorizontalLayout {
+        x: 0px; y: 0px; width: root.width; height: root.head-height;
+        padding-left: root.pad + 3px; padding-right: root.pad; spacing: 6px;
+        padding-top: (root.head-height - 34px) / 2; padding-bottom: self.padding-top;
+        Text { text: "Queue"; color: Theme.text; font-size: root.tight || root.short ? 19px : 22px; font-weight: 750; vertical-alignment: center; horizontal-stretch: 1; }
+        if root.editing: Action {
+            height: 34px; text: "Done"; selected: true; enabled: !root.blocked;
+            clicked => {
+                queue-order.cancel-grab(); root.edit(false);
+                if root.can-edit { edit-button.take-focus(); } else { root.focus-close(false); }
+            }
+        }
+        if !root.editing && root.populated: HorizontalLayout {
+            spacing: 6px; horizontal-stretch: 0;
+            for mode[i] in ["shuffle", "repeat"]: Action {
+                width: 34px; height: 34px; quiet: true; pointer-focus-visible: false;
+                icon: i == 1 && root.repeat-mode == "one" ? "repeat-one" : mode;
+                enabled: root.active && root.controls; click-scope: root.room;
+                selected: i == 0 ? root.shuffle : root.repeat-mode == "all" || root.repeat-mode == "one";
+                accessible-checkable: true; accessible-label: i == 0 ? "Shuffle" : "Repeat";
+                accessible-description: !self.selected ? "Off" : i == 0 ? "On" : root.repeat-mode == "one" ? "Repeat track" : "Repeat queue";
+                clicked => { root.command(mode, ""); }
+            }
+            Rectangle { width: 7px; Divider { x: 3px; y: (parent.height - 16px) / 2; width: 1px; height: 16px; } }
+        }
+        queue-close := Action {
+            width: 34px; height: 34px; quiet: true; icon: "×"; enabled: root.visible && !root.blocked;
+            pointer-focus-visible: false; accessible-label: "Close play queue";
+            clicked => { root.close(self.pointer-focused); }
+        }
+    }
+    Divider { y: root.head-height - 1px; }
+    queue-order := ReorderList {
+        x: 17px; y: root.head-height + 8px; width: parent.width - self.x; height: max(0px, parent.height - self.y - 5px);
+        visible: root.editing; queue-style: true; scrollbar-margin: 16px;
+        rows: root.sections.order; initial-index: root.current ? 1 : 0;
+        writable: root.writable && !root.blocked; commit-pending: root.pending;
+        scope-key: root.editing && root.visible ? root.order-token : "";
+        line-variant: root.line-variant; reduced-motion: root.reduced-motion;
+        placed(key, after) => { if self.scope-key != "" { root.placed(self.scope-key, key, after); } }
+    }
+    queue-lane := FocusScope {
+        visible: !root.editing;
+        x: 0px; y: root.head-height; width: parent.width; height: max(0px, parent.height - self.y);
+        focus-on-click: false; focus-on-tab-navigation: false;
+        if !root.populated: Caption {
+            x: root.pad; y: root.gap; width: parent.width - 2 * root.pad; height: self.preferred-height;
+            text: "The queue is empty. Play a track or choose Add to queue."; wrap: word-wrap;
+        }
+        if root.current: CurrentCard {
+            x: root.pad; y: root.gap; width: parent.width - 2 * root.pad; height: root.card-height;
+            entry: root.sections.current; album-id: root.album-id;
+            artwork: root.artwork; active: root.active; identity: root.room + "/" + self.entry.key;
+            restore: root.return-serial; returning: root.returning(self.entry);
+            entity(op, value) => { root.entity(op, value, self.entry.key); }
+            evicted => { queue-lane.focus(); }
+        }
+        tabs := Rectangle {
+            x: root.pad; y: (root.current ? root.card-height + root.gap : 0px) + root.gap;
+            width: parent.width - 2 * root.pad; height: root.short ? 32px : 41px;
+            visible: root.populated; background: #101415; border-radius: 10px;
+            for label[i] in ["Up next", "Played"]: Action {
+                property <int> count: i == 0 ? root.sections.upcoming.length : root.sections.played.length;
+                x: 4px + i * (self.width + 4px); y: 4px; width: (parent.width - 12px) / 2; height: parent.height - 8px;
+                text: label + "  " + self.count; label-font-size: root.tight ? 12px : 13px;
+                quiet: true; selected: root.played == (i == 1); secondary-ink: Theme.muted;
+                enabled: root.active; pointer-focus-visible: false; border-radius: 7px;
+                accessible-label: label; accessible-checkable: true;
+                accessible-description: self.count + (self.count == 1 ? " track" : " tracks");
+                clicked => { root.select-tab(i == 1); }
+            }
+        }
+        feedback := Rectangle {
+            x: root.pad; y: tabs.y + tabs.height + (root.short ? 3px : 5px); width: parent.width - 2 * root.pad;
+            height: root.status != "" && root.populated ? notice.preferred-height + 5px : 0px;
+            visible: self.height > 0px;
+            notice := Notice { text: root.status; width: parent.width; height: self.preferred-height; }
+        }
+        if root.populated && root.shown.length == 0: Caption {
+            x: root.pad + 3px; y: feedback.y + feedback.height + root.gap;
+            text: root.played ? "Nothing played yet" : "Nothing up next";
+        }
+        queue-scroll := ReorderList {
+            x: 0px; y: feedback.y + feedback.height; width: parent.width;
+            height: max(0px, parent.height - self.y - root.footer-height);
+            visible: root.populated && !root.editing;
+            queue-style: true; inline-count: root.shown.length; scrollbar-margin: 14px;
+            accessible-label: root.played ? "Played" : "Up next";
+            rows: root.played ? [] : root.sections.moves;
+            grip-width: root.grips ? 30px : 0px;
+            writable: root.active && root.writable && root.grips; commit-pending: root.pending;
+            scope-key: root.active && root.grips ? root.order-token : "";
+            reduced-motion: root.reduced-motion;
+            accessible-description: self.placement;
+            accessible-live-region: self.placement != "" ? polite : off;
+            placed(key, after) => { if self.scope-key != "" { root.placed(self.scope-key, key, after); } }
+            for row[i] in root.shown: slot := Rectangle {
+                x: 0px; y: i * queue-scroll.row-pitch; width: queue-scroll.row-width; height: queue-scroll.row-pitch;
+                property <length> top: self.y + queue-scroll.scroll-y;
+                property <bool> near: root.visible && !root.editing && self.top + self.height >= -queue-scroll.viewport && self.top <= 2 * queue-scroll.viewport;
+                if slot.near || root.returning(row): Rectangle {
+                    x: 0px; y: 2px; width: parent.width; height: Copy.numbered-row-height;
+                    if queue-scroll.lifted-grip == i: Rectangle {
+                        x: 9px; width: parent.width - self.x; height: parent.height;
+                        border-radius: 7px; background: Theme.primary.with-alpha(0.10); accessible-role: none;
+                    }
+                    MediaLine {
+                        x: 14px; y: 0px; width: max(0px, parent.width - self.x - queue-scroll.grip-width - 10px); height: parent.height;
+                        title: row.title; subtitle: row.subtitle; kind: "track"; track-id: row.track-id;
+                        queue-row: true; numbered-row: true; sequence: root.played ? 0 : i + 1;
+                        show-playback-marker: false; compact: true; paint-surface: Theme.rail;
+                        credits: row.credits; metadata-enabled: root.active; title-opens-album: true;
+                        album-id: row.album-id; album-name: row.album-name; current-album-id: root.album-id;
+                        occurrence-description: root.played ? "Played" : "Up next, " + (i + 1);
+                        playable: root.active && root.controls && row.upcoming && !row.current && !root.played;
+                        selectable: self.playable; actions: self.playable ? ["play", "remove"] : [];
+                        window-height: root.window-height; menu-key: root.room + "/" + row.key;
+                        row-viewport-y: slot.top + 2px; play-viewport-height: root.active ? queue-scroll.viewport : 0px;
+                        menu-scroll-window-width: root.absolute-position.x + root.width;
+                        menu-scrolled(delta) => { queue-scroll.scroll-by(delta); }
+                        play-focus-evicted => { queue-lane.focus(); }
+                        property <int> resume: root.return-serial;
+                        changed resume => { if root.returning(row) { self.restore-focus("album", root.return-album); } }
+                        focused => { queue-scroll.reveal-row(i); }
+                        action(op) => { if self.playable && (op == "play" || op == "remove") { root.command(op, row.key); } }
+                        page-action(op, id) => { root.entity(op, id, row.key); }
+                    }
+                    if root.grips: Action {
+                        x: parent.width - queue-scroll.grip-width; y: (parent.height - self.height) / 2;
+                        width: queue-scroll.grip-width; height: 34px; quiet: true; pointer-enabled: false;
+                        enabled: queue-scroll.writable; accessible-label: "Move " + row.title;
+                        accessible-description: "Up next, " + (i + 1); click-scope: root.order-token + "/" + row.key;
+                        background: self.has-focus || queue-scroll.hover-grip == i ? Theme.raised : transparent;
+                        border-width: self.has-focus || queue-scroll.focused-grip == i ? 2px : 0px; border-color: Theme.tertiary;
+                        property <bool> clipped: self.has-focus && (slot.top + self.y + self.height <= 0px
+                            || slot.top + self.y >= queue-scroll.viewport);
+                        changed clipped => { if self.clipped { queue-lane.focus(); } }
+                        property <string> identity: self.click-scope;
+                        changed identity => { if self.has-focus { queue-lane.focus(); } }
+                        keyboard-focus-changed(owns) => { if owns { queue-scroll.reveal-row(i); } }
+                        clicked => { queue-scroll.activate-grip(i); }
+                        for dot in 6: Rectangle {
+                            x: parent.width / 2 - 5px + mod(dot, 2) * 7px; y: 8px + floor(dot / 2) * 7px;
+                            width: 3px; height: 3px; border-radius: 1.5px; background: Theme.subtle; accessible-role: none;
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            x: 0px; y: parent.height - self.height; width: parent.width; height: root.footer-height;
+            visible: root.footer-height > 0px;
+            Divider { y: 0px; }
+            edit-button := Action {
+                x: root.pad; y: (parent.height - self.height) / 2; height: 32px; width: 121px;
+                visible: root.can-edit; enabled: root.active && root.writable && root.can-edit;
+                quiet: true; icon: "playlist-list"; glyph-size: 16px; text: "Edit order";
+                secondary-ink: Theme.muted; label-font-size: 12px; pointer-focus-visible: false;
+                clicked => { queue-scroll.cancel-grab(); root.edit(true); queue-order.focus-list(); }
+            }
+            Action {
+                x: parent.width - self.width - root.pad; y: (parent.height - self.height) / 2; height: 32px; width: 145px;
+                enabled: root.active && root.controls && root.footer-height > 0px; click-scope: root.room;
+                quiet: true; icon: "trash"; glyph-size: 16px; text: "Clear upcoming";
+                secondary-ink: Theme.muted; label-font-size: 12px; pointer-focus-visible: false;
+                clicked => { root.command("clear", ""); }
+            }
+        }
+    }
+}

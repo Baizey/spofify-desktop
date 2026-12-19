@@ -1,8 +1,9 @@
 # Native AppWindow fixture at 1280 × 720 client pixels on a private Cage output.
 # Each line waits the given milliseconds before dispatching the next event.
 150 frame 00-queue-normal
-10 down 1164 27
-15 up 1164 27
+# Edit order is in the left half of the Up next footer.
+10 down 1040 595
+15 up 1040 595
 120 frame 01-queue-edit
 # Press in the title of the second duplicate, not on the grip. The first
 # rendered snapshot is synchronous with press, before any timer or motion.

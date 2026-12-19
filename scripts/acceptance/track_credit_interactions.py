@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 sys.dont_write_bytecode = True
 from catalog_continuity import query
 from fixture import Api, Failure, check, fixture, private_env
-from native import ALT, CONTROL, ESCAPE, LEFT, TAB, bounds, desktop, element_id, element_type, wait
+from native import ALT, CONTROL, ESCAPE, LEFT, TAB, bounds, desktop, element_id, element_type, queue_tabs, wait
 from settings import resize
 import wire_ui as base
 
@@ -67,12 +67,14 @@ class Wire:
 
                 def snapshot():
                     row = dict(id=TRACK["id"], name=TRACK["name"], artists=SOCKET_CREDITS, albumArtist=DUPLICATE_OWNER, albumId=ALBUM["id"],
-                               albumName=ALBUM["name"], duration=1, key=1, order=1, intent="low")
-                    cursor = dict(key=1, occurrence="credit-occurrence", positionMs=0, desiredPlaying=False)
+                               albumName=ALBUM["name"], duration=1, intent="low")
+                    # Same recording in all three positions: Back must focus the exact title.
+                    queue = [dict(row, key=i, order=i) for i in (1, 2, 3)]
+                    cursor = dict(key=2, occurrence="credit-occurrence", positionMs=0, desiredPlaying=False)
                     self.send(dict(type="snapshot", sessionId="credit-room", connectionId="credit-connection",
                                    revision=1, owner=dict(generation=1, deviceId=device), serverTimeMs=now(),
                                    devices=[dict(deviceId=device, name=hello["name"], canPlay=hello["canPlay"])],
-                                   player=dict(queue=[row], cursor=cursor, repeat="one", shuffle=True)))
+                                   player=dict(queue=queue, cursor=cursor, repeat="one", shuffle=True)))
                     self.personal(snapshot=dict(playlists=[SUMMARY], recent=[recent]))
 
                 snapshot()
@@ -277,8 +279,32 @@ def exercise(window, wire, output):
 
     window.click("Play queue")
     queue = subtree(window, "queue-pane")
-    plain(queue, "queue")
-    direct(queue, 0, "queue")
+    title = "Open album for " + TRACK["name"]
+    card = element_type(window.subtree(queue, max_elements=1000), "CurrentCard")
+    check(card, "missing pinned queue credits")
+    plain(card, "queue-current")
+    direct(card, 0, "queue-current")
+    button(window, title, catalog())
+    for tab in ("Up next", "Played"):
+        if tab == "Played":
+            window.click(tab, within=queue)
+        elements = window.subtree(queue, max_elements=1000)
+        check(queue_tabs(window, elements, tab)[tab] == 1, f"wrong occurrence count for {tab}")
+        rows = element_id(elements, "queue-scroll")
+        check(rows, f"missing {tab} rows")
+        plain(rows, tab)
+        direct(rows, 0, tab)
+        button(window, title, catalog())
+
+    window.click_element(button(window, title, rows))
+    window.title(ALBUM["name"])
+    window.click("Up next", within=queue)
+    back()
+    wait("Back restores Played", lambda: button(window, "Played", queue).get("accessibleChecked"))
+    restored = button(window, title, subtree(window, "queue-scroll"))
+    move_off(window)
+    wait("Back focuses the Played album link, not its current or upcoming duplicate",
+         lambda: includes(capture("queue-played-back-focus"), restored, FOCUS))
     dock = element_type(window.elements(), "PlayerBar")
     plain(dock, "dock")
     direct(dock, 0, "dock")

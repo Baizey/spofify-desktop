@@ -12,6 +12,8 @@ slint::include_modules!();
 
 #[path = "../src/playlist_view.rs"]
 mod playlist_view;
+#[path = "../src/queue_view.rs"]
+mod queue_view;
 
 fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
     ModelRc::new(slint::VecModel::from(rows))
@@ -99,6 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let line = args.next().as_deref() == Some("line");
     let ui = AppWindow::new()?;
     playlist_view::install(&ui);
+    queue_view::install(&ui);
     ui.set_inspection_width(1280.0);
     ui.set_inspection_height(720.0);
     ui.set_inspection_reorder_line(line);
@@ -156,23 +159,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .collect(),
     ));
-    ui.set_queue_order_rows(model(
-        (0..13)
-            .map(|i| ReorderRow {
-                key: format!("queue-{i:03}").into(),
-                track_id: ui.get_queue_rows().row_data(i).unwrap().track_id,
-                title: queue_song(i),
-                subtitle: "Fixture artist".into(),
-                reorderable: i > 0,
-                section: match i {
-                    0 => "NOW PLAYING",
-                    1 => "UP NEXT",
-                    _ => "",
-                }
-                .into(),
-            })
-            .collect(),
-    ));
     let queue_drop = Rc::new(RefCell::new(Vec::new()));
     let playlist_drops = Rc::new(Cell::new(0));
     let queue_writes = queue_drop.clone();
@@ -192,7 +178,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .map(|entry| prior.iter().find(|r| r.key == entry.key).unwrap())
                     .collect(),
             ));
-            ui.set_queue_order_rows(order);
             ui.set_queue_order_token(format!("{scope}+1").into());
             ui.set_queue_order_writable(true);
         });
