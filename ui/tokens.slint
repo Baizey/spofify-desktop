@@ -1,4 +1,4 @@
-import { Action, CheckChoice, Divider, Field, Theme } from "theme.slint";
+import { AccountAvatar, Action, CheckChoice, Divider, Field, Theme } from "theme.slint";
 import { SettingsAction, SettingsChoice, SettingsHeading, SettingsLabel, SettingsNotice, SettingsPanel, SettingsValue } from "settings.slint";
 import { TokenEntry, TokenRow } from "token-row.slint";
 export { TokenRow }
@@ -9,7 +9,6 @@ export enum TokenLifetime { month, quarter, year, custom, never }
 export struct TokenForm { name: string, read: bool, write: bool, lifetime: TokenLifetime, date: string }
 
 export global ApiTokens {
-    pure callback account-initial(string) -> string;
     callback open();
     callback close();
     callback create(TokenForm);
@@ -228,16 +227,9 @@ export component TokenSettings inherits VerticalLayout {
             property <length> line-height: max(52px, username.preferred-height);
             min-height: self.line-height + (self.stacked ? signout.height + 12px : 0px);
             vertical-stretch: 0;
-            Rectangle {
+            AccountAvatar {
                 x: 0px; y: (profile.line-height - self.height) / 2;
-                width: 46px; height: self.width; border-radius: self.width / 2;
-                background: Theme.primary.with-alpha(0.18);
-                Text {
-                    text: ApiTokens.account-initial(root.account);
-                    color: Theme.primary; font-size: 20px; font-weight: 600;
-                    horizontal-alignment: center; vertical-alignment: center;
-                    accessible-role: none;
-                }
+                width: 46px; height: self.width; account: root.account;
             }
             username := SettingsHeading {
                 x: 65px; y: 0px; height: profile.line-height;

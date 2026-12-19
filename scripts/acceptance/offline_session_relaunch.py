@@ -565,8 +565,7 @@ def seeded_offline(binary, root, env, origin, receipt, keyring, pixels, mcp_port
         check(keyring() == ["lookup"], "cold seeded launch did not read exactly one active grant")
         if pixels:
             window.pixels("01-seeded-cold-offline-account")
-        window.click("History")
-        window.section("History")
+        window.open_section("History")
         window.find(f"Play track: {wire_ui.TRACK_NAME}", roles=("Button",))
         window.open_playlist("Unopened Mix")
         window.find("Playlist details not saved on this device.", roles=("Text",))
@@ -579,8 +578,7 @@ def seeded_offline(binary, root, env, origin, receipt, keyring, pixels, mcp_port
         action = f"Play track: {wire_ui.TRACK_NAME}"
         window.click_element(window.find(action, roles=("Button",)), double=True)
         window.find("Pause", roles=("Button",))
-        window.click("History")
-        window.section("History")
+        window.open_section("History")
 
         def play_count(window):
             return sum(window.matches(e, action) and e.get("accessibleRole") == "Button" for e in window.elements())

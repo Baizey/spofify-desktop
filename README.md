@@ -30,7 +30,11 @@ Online playback and search require a working [playback sync v3](docs/shared-stat
 
 ## Listen offline
 
-Expand **Playlists** in the sidebar to open a playlist. Use **+** to create a manual or rules playlist. Right-click a name or press **Shift+F10** for playlist actions.
+Click the weekly graph to open recent plays, or click **History** to switch between the graph and **Recent**, **Top**, **Year** and **Month**. A **+** after a count means more plays may be missing from the available history. A dash means the count is unknown.
+
+Click a sidebar playlist to open it. Double-click to play it. Use **+** to create a manual playlist, rules playlist or folder. Right-click a name or press **Shift+F10** for actions.
+
+Drag between rows to reorder, onto a folder to file, or onto **Playlists** to return to the top level. With the keyboard, press **Space**, choose a position with **↑** or **↓**, then press **Enter** to place or **Esc** to cancel. **+ → Undo sidebar change** reverses the last edit. Folders and order are saved on this computer for this account. Dissolving a folder keeps its contents.
 
 While connected, choose **Save offline** on tracks, albums, artists, or playlists. Open **Settings → Saved offline** to see saved music and check playlist download progress. Streaming alone doesn't save a track.
 

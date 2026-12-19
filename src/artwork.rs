@@ -157,14 +157,18 @@ fn remap_covers(model: &VecModel<Image>, offset: usize, before: &[Row], after: &
     update_covers(model, rows);
 }
 
-/// A textual fallback, never a network key. Use the kind glyph if there is no
-/// usable initial (e.g. an empty title or one consisting solely of symbols).
-#[cfg(test)]
-pub(crate) fn monogram(title: &str) -> String {
-    title
+/// Use two word initials, or the first two letters of a single handle.
+pub(crate) fn monogram(name: &str) -> String {
+    let mut words = name
         .split_whitespace()
-        .filter_map(|word| word.chars().find(|c| c.is_alphanumeric()))
-        .take(2)
+        .map(|word| word.chars().filter(|c| c.is_alphanumeric()))
+        .filter_map(|mut chars| Some((chars.next()?, chars.next())));
+    let Some((first, second)) = words.next() else {
+        return String::new();
+    };
+    [Some(first), words.next().map(|(c, _)| c).or(second)]
+        .into_iter()
+        .flatten()
         .filter_map(|c| c.to_uppercase().next())
         .collect()
 }
@@ -882,6 +886,9 @@ mod tests {
     fn monograms_are_display_only_and_preserve_unicode_initials() {
         assert_eq!(monogram("  ‘Massive Attack’  "), "MA");
         assert_eq!(monogram("élan 東京"), "É東");
+        assert_eq!(monogram("lsm"), "LS");
+        assert_eq!(monogram("  é  "), "É");
+        assert_eq!(monogram(""), "");
         assert_eq!(monogram("♫ …"), "");
     }
 

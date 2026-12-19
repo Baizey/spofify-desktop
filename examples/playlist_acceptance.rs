@@ -129,6 +129,7 @@ fn track(page: Page, index: usize) -> BrowseRow {
 fn rail_playlist(page: Page) -> RailPlaylist {
     let rules = page == Page::Rules;
     RailPlaylist {
+        key: page.playlist_id().into(),
         id: page.playlist_id().into(),
         title: page.title().into(),
         count: format!("{COUNT} songs").into(),
@@ -147,6 +148,7 @@ fn rail_playlist(page: Page) -> RailPlaylist {
         } else {
             Default::default()
         },
+        ..Default::default()
     }
 }
 
@@ -272,12 +274,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_inspection_width(1280.0);
     ui.set_inspection_height(685.0);
     ui.set_signed_in(true);
+    ui.global::<AccountProfile>().on_initials(|_| "DU".into());
     ui.set_account_label("Disposable UI fixture".into());
     let generation = Rc::new(Cell::new(0));
     ui.set_rail_playlists(model(vec![
         rail_playlist(Page::Manual),
         rail_playlist(Page::Rules),
     ]));
+    ui.set_rail_count(2);
     ui.set_rail_can_create(true);
     show(&ui, Page::History, false, generation.get());
     let stack = Rc::new(RefCell::new(vec![Page::History]));
