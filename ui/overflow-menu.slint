@@ -47,13 +47,13 @@ export component OverflowMenu inherits Rectangle {
     callback scrolled(length);
     callback focused();
     callback trigger-focus-changed(bool);
-    out property <bool> engaged: trigger.has-focus || menu.is-open;
-    public function take-focus() { if root.visible && root.actions.length > 0 { trigger.take-focus(); } }
+    in property <bool> context-only;
+    public function take-focus() { if root.visible && trigger.visible { trigger.take-focus(); } }
     public function open-menu() -> bool {
         if !root.visible || root.actions.length == 0 { return false; }
         if !menu.is-open {
             // Slint restores the focus it saved immediately before showing the popup.
-            trigger.take-focus();
+            root.take-focus();
             menu.show();
         }
         return true;
@@ -75,7 +75,7 @@ export component OverflowMenu inherits Rectangle {
 
     trigger := Action {
         width: parent.width; height: parent.height;
-        visible: root.actions.length > 0;
+        visible: !root.context-only && root.actions.length > 0;
         enabled: self.visible;
         text: root.text; icon: menu.is-open ? root.open-icon : root.closed-icon;
         quiet: root.text == ""; selected: menu.is-open;

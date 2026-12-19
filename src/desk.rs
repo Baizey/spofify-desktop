@@ -1173,10 +1173,12 @@ fn playlist_list_offline(status: Option<&playlist_pins::Status>) -> PlaylistList
     let Some(status) = status.filter(|status| status.wanted) else {
         return PlaylistListOffline::default();
     };
+    // The rail shows what's available, not the state of a background refresh.
     let (mark, percent) = match status.phase {
+        _ if status.has_committed => (PlaylistOfflineMark::Saved, String::new()),
         Phase::Saved => (PlaylistOfflineMark::Saved, String::new()),
         Phase::Pending => (PlaylistOfflineMark::Pending, String::new()),
-        Phase::Retry => (PlaylistOfflineMark::Retry, String::new()),
+        Phase::Retry => (PlaylistOfflineMark::None, String::new()),
         Phase::Downloading { verified, total } => (
             PlaylistOfflineMark::Downloading,
             if total == 0 {
@@ -1198,7 +1200,6 @@ fn playlist_list_offline(status: Option<&playlist_pins::Status>) -> PlaylistList
     };
     PlaylistListOffline {
         mark,
-        retained: status.has_committed && status.phase != Phase::Saved,
         percent: percent.into(),
         description: description.into(),
     }
@@ -4181,7 +4182,7 @@ mod tests {
     }
 
     #[test]
-    fn playlist_list_offline_marks_keep_intent_progress_errors_and_commits_distinct() {
+    fn sidebar_shows_initial_progress_but_only_one_check_during_refresh() {
         use playlist_pins::{Phase, Status};
         let project = |phase, committed, hint| {
             playlist_list_offline(Some(&Status::fixture(phase, committed, hint)))
@@ -4196,13 +4197,19 @@ mod tests {
 
         let saved = project(Phase::Saved, true, None);
         assert_eq!(saved.mark, PlaylistOfflineMark::Saved);
-        assert!(!saved.retained);
+        assert!(saved.percent.is_empty());
         assert_eq!(saved.description.as_str(), "Saved on this device");
 
         for committed in [false, true] {
             let pending = project(Phase::Pending, committed, None);
-            assert_eq!(pending.mark, PlaylistOfflineMark::Pending);
-            assert_eq!(pending.retained, committed);
+            let expected = |initial| {
+                if committed {
+                    PlaylistOfflineMark::Saved
+                } else {
+                    initial
+                }
+            };
+            assert_eq!(pending.mark, expected(PlaylistOfflineMark::Pending));
             assert!(pending.description.contains(if committed {
                 "Refresh pending"
             } else {
@@ -4216,7 +4223,7 @@ mod tests {
                 committed,
                 None,
             );
-            assert_eq!(starting.mark, PlaylistOfflineMark::Downloading);
+            assert_eq!(starting.mark, expected(PlaylistOfflineMark::Downloading));
             assert!(starting.percent.is_empty());
             let progress = project(
                 Phase::Downloading {
@@ -4226,10 +4233,12 @@ mod tests {
                 committed,
                 None,
             );
-            assert_eq!(progress.mark, PlaylistOfflineMark::Downloading);
-            assert_eq!(progress.percent.as_str(), "33%");
+            assert_eq!(progress.mark, expected(PlaylistOfflineMark::Downloading));
+            assert_eq!(
+                progress.percent.as_str(),
+                if committed { "" } else { "33%" }
+            );
             assert!(progress.description.contains("1 of 3"));
-            assert_eq!(progress.retained, committed);
             let complete = project(
                 Phase::Downloading {
                     verified: usize::MAX,
@@ -4238,15 +4247,18 @@ mod tests {
                 committed,
                 None,
             );
-            assert_eq!(complete.mark, PlaylistOfflineMark::Downloading);
-            assert_eq!(complete.percent.as_str(), "100%");
+            assert_eq!(complete.mark, expected(PlaylistOfflineMark::Downloading));
+            assert_eq!(
+                complete.percent.as_str(),
+                if committed { "" } else { "100%" }
+            );
             let interrupted = project(
                 Phase::Retry,
                 committed,
                 Some("A track is not saved on this device."),
             );
-            assert_eq!(interrupted.mark, PlaylistOfflineMark::Retry);
-            assert_eq!(interrupted.retained, committed);
+            assert_eq!(interrupted.mark, expected(PlaylistOfflineMark::None));
+            assert!(interrupted.percent.is_empty());
             assert!(interrupted.description.contains("A track is not saved"));
             assert_ne!(interrupted.description, saved.description);
         }

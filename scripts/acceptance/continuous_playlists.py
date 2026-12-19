@@ -210,11 +210,15 @@ class Review:
         window.click("Playlists")
         rules = window.rail_playlist("Synthetic Rules")
         check("Saved on this device" in rules.get("accessibleDescription", ""), "missing sidebar download state")
+        window.absent("Show actions for Synthetic (Manual|Rules)", roles=("Button",))
         window.playlist_menu("Synthetic Rules")
         option = "Remove offline save · Synthetic Rules"
         check(window.find(option, roles=("Button",)).get("accessibleChecked"), "saved action is unchecked")
         window.key(ESCAPE)
         window.absent(option, roles=("Button",))
+        check(bounds(window.rail_playlist("Synthetic Rules")) == bounds(rules),
+              "focus changed the playlist hit area")
+        window.pixels("00-sidebar-context-dismissed", 1280)
         window.shortcut(SHIFT, F10)  # Dismissal restored the playlist, not the heading.
         window.click("Add to queue · Synthetic Rules")
         self.expect("rail", "fixture-rules", "11", "queue")
