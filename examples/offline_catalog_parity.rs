@@ -151,11 +151,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         auth_tx.clone(),
         output,
     );
-    let (art, pages) = watch::channel(None);
-    let _covers = artwork::install(&ui, access.clone(), pages);
+    let (art, covers) = artwork::install(&ui, access.clone());
+    // Use the ordinary room- and account-guarded transport for the PCM
+    // witness. A paused private run must remain silent across reconnect.
+    let (window, transport, account) = (ui.as_weak(), tx.clone(), epoch.clone());
+    ui.on_toggle_play(move || {
+        if let Some(ui) = window.upgrade()
+            && ui.get_signed_in()
+        {
+            let command = engine::Command::toggle(ui.get_room_token().into(), ui.get_wants_pause());
+            transport
+                .try_send(command.scoped(account.load(Ordering::SeqCst)))
+                .expect("admit native transport");
+        }
+    });
     let (desk, browser) = desk::start(&ui, epoch.clone(), access.clone(), tx, art);
     desk.bind(&ui, mode, access.clone());
-    let _media = presentation::install(&ui, access, saved_playback, epoch.clone(), |_, _, _, _| {});
+    let _media = presentation::install(
+        &ui,
+        access,
+        saved_playback,
+        covers.requests.clone(),
+        epoch.clone(),
+        |_, _, _, _| {},
+    );
 
     let window = ui.as_weak();
     let login = auth_tx.clone();

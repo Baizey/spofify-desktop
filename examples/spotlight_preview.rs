@@ -278,10 +278,17 @@ fn show(ui: &AppWindow, art: &[Image; 9], page: &str, filter: &str, offline: boo
     });
     ui.set_page_actions(if search {
         Default::default()
-    } else if offline {
-        actions(&["play", "queue"])
     } else {
-        actions(&["play", "queue", "save"])
+        actions(&["play", "queue"])
+    });
+    ui.set_playlist_actions(PlaylistActions {
+        offline_action: if search || offline {
+            ""
+        } else {
+            "pin-playlist"
+        }
+        .into(),
+        ..Default::default()
     });
     ui.set_artist_play_rows(if artist {
         (rows.len() - RELEASES.len()) as i32
@@ -316,6 +323,31 @@ fn show(ui: &AppWindow, art: &[Image; 9], page: &str, filter: &str, offline: boo
         ui,
         search && !offline && !ui.get_search_add_selection().id.is_empty(),
     );
+}
+
+fn show_pin(ui: &AppWindow, mark: PlaylistOfflineMark) {
+    let mut actions = ui.get_playlist_actions();
+    actions.offline_action = if mark == PlaylistOfflineMark::Undo {
+        "undo-pin"
+    } else {
+        "unpin-playlist"
+    }
+    .into();
+    ui.set_playlist_actions(actions);
+    ui.set_playlist_offline_state(PlaylistOfflineState {
+        saved: mark == PlaylistOfflineMark::Saved,
+        indicator: PlaylistListOffline {
+            mark,
+            percent: if mark == PlaylistOfflineMark::Downloading {
+                "75%"
+            } else {
+                ""
+            }
+            .into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
 }
 
 fn playback(ui: &AppWindow, art: &Image) {
@@ -415,6 +447,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let events = Rc::new(RefCell::new(Vec::new()));
     let log = events.clone();
+    ui.on_page_action(move |op, _| log.borrow_mut().push(op.to_string()));
+    let log = events.clone();
     ui.on_row_action(move |op, source| log.borrow_mut().push(format!("{op}:{source}")));
     let log = events.clone();
     ui.on_quick_add_search_result(move |playlist, kind, id, source| {
@@ -467,8 +501,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 5 => {
                     capture("search-offline");
-                    if (width, height) != (960, 1080) { slint::quit_event_loop().unwrap(); }
-                    else { show(&ui, &art, "search", "", false); quick_add(&ui, true); }
+                    if (width, height) != (960, 1080) {
+                        show(&ui, &art, "album", "", false);
+                        show_pin(&ui, PlaylistOfflineMark::Downloading);
+                        step.set(23);
+                    } else { show(&ui, &art, "search", "", false); quick_add(&ui, true); }
                 }
                 // Half-width journey. These display indices differ from the interleaved source.
                 6 => pointer(&ui, 650., 337., true),
@@ -506,9 +543,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     pointer(&ui, 44., 354., false);
                 }
                 20 => pointer(&ui, 44., 354., true),
-                _ => {
+                21 => {
                     assert_eq!(events.borrow().last().unwrap(), "play:0");
-                    println!("PASS Spotlight source actions, playlist target, Search filters, release Play and Your plays");
+                    show(&ui, &art, "album", "", false);
+                }
+                22 => pointer(&ui, 489., 223., true),
+                23 => {
+                    assert_eq!(events.borrow().last().unwrap(), "pin-playlist");
+                    assert!(ui.get_form_mode().is_empty());
+                    show_pin(&ui, PlaylistOfflineMark::Downloading);
+                }
+                24 => {
+                    capture("album-progress");
+                    show(&ui, &art, "artist", "", false);
+                    show_pin(&ui, PlaylistOfflineMark::Saved);
+                }
+                25 => capture("artist-saved"),
+                26 => if (width, height) == (960, 1080) { pointer(&ui, 473., 223., true); },
+                27 => {
+                    if (width, height) == (960, 1080) {
+                        assert_eq!(events.borrow().last().unwrap(), "unpin-playlist");
+                        assert!(ui.get_form_mode().is_empty());
+                    }
+                    show_pin(&ui, PlaylistOfflineMark::Undo);
+                }
+                28 => capture("artist-undo"),
+                29 => {
+                    if (width, height) != (960, 1080) { slint::quit_event_loop().unwrap(); return; }
+                    pointer(&ui, 473., 223., true);
+                }
+                _ => {
+                    assert_eq!(events.borrow().last().unwrap(), "undo-pin");
+                    assert!(ui.get_form_mode().is_empty());
+                    println!("PASS Spotlight source actions, playlist target, Search filters, release Play, Your plays and offline pins");
                     slint::quit_event_loop().unwrap();
                 }
             }

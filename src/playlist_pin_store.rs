@@ -1,11 +1,12 @@
-//! Private playlist intent and its last successfully published membership.
-//! Neither a pin nor its tombstone owns audio or modifies the catalog collection index.
+//! Private offline pin intent and its last successfully published membership.
+//! Neither a pin nor its tombstone owns audio.
 
 use std::{
     collections::HashSet,
     fs::File,
     io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write},
     mem::MaybeUninit,
+    time::UNIX_EPOCH,
 };
 
 use ring::{
@@ -18,11 +19,11 @@ use rustix::{
     io::Errno,
     process::geteuid,
 };
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     api::{ApiError, library::PlaylistKind},
-    collections::playlist_key,
+    collections::{Kind, pin_key},
     desk::Access,
     storage::{self, DIR_FLAGS, FILE_FLAGS, PRIVATE_FILE, hex, hex_digest, hex_id},
 };
@@ -33,6 +34,7 @@ pub(crate) static PUBLICATION_GATE: std::sync::Mutex<()> = std::sync::Mutex::new
 const ROOT: &str = "spofify-playlist-pins-v2";
 const STAGE: &str = ".partial";
 const VERSION: u8 = 1;
+const REMOVAL_GRACE_MS: u64 = 10 * 60 * 1_000;
 
 const fn error(message: &'static str) -> ApiError {
     ApiError {
@@ -41,32 +43,38 @@ const fn error(message: &'static str) -> ApiError {
         status: 0,
     }
 }
-const STORAGE: ApiError = error("Unable to access private playlist pin storage.");
-const DAMAGED: ApiError = error("The playlist pin data is invalid.");
-const INVALID: ApiError = error("The playlist pin contains invalid playlist information.");
-const NO_SPACE: ApiError = error("Not enough space on this device to update playlist pins.");
+const STORAGE: ApiError = error("Unable to access saved collections on this device.");
+const DAMAGED: ApiError = error("The saved collection data is invalid.");
+const INVALID: ApiError = error("The collection contains invalid information.");
+const NO_SPACE: ApiError = error("Not enough space on this device to update saved collections.");
 const WRONG_SCOPE: ApiError =
-    error("This playlist pin store belongs to a different account or server.");
-const NOT_DURABLE: ApiError =
-    error("The playlist pin change was applied, but could not be confirmed on disk.");
-const NOT_DURABLE_NO_SPACE: ApiError = error(
-    "The playlist pin change was applied, but there was not enough space to confirm it on disk.",
-);
+    error("These saved collections belong to a different account or server.");
+const NOT_DURABLE: ApiError = error("The change was applied, but could not be confirmed on disk.");
+const NOT_DURABLE_NO_SPACE: ApiError =
+    error("The change was applied, but there was not enough space to confirm it on disk.");
+pub(crate) const CHANGED: ApiError = error("The saved collection changed.");
+const UNDO_UNAVAILABLE: ApiError = error("This removal can no longer be undone.");
+
+fn unix_ms() -> Result<u64, ApiError> {
+    let elapsed = UNIX_EPOCH.elapsed().map_err(|_| STORAGE)?;
+    u64::try_from(elapsed.as_millis()).map_err(|_| STORAGE)
+}
+
+/// Absolute Unix milliseconds, shared by pins and standalone saved collections.
+pub(crate) fn undo_deadline() -> Result<u64, ApiError> {
+    unix_ms()?.checked_add(REMOVAL_GRACE_MS).ok_or(STORAGE)
+}
+
+pub(crate) fn before_deadline(deadline: u64) -> bool {
+    unix_ms().is_ok_and(|now| now < deadline)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Target {
     pub(crate) id: String,
     pub(crate) title: String,
-    #[serde(serialize_with = "serialize_kind")]
-    pub(crate) kind: PlaylistKind,
-}
-
-fn serialize_kind<S: Serializer>(kind: &PlaylistKind, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(match kind {
-        PlaylistKind::Manual => "manual",
-        PlaylistKind::Derived => "derived",
-    })
+    pub(crate) kind: Kind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -74,8 +82,10 @@ fn serialize_kind<S: Serializer>(kind: &PlaylistKind, serializer: S) -> Result<S
 pub(crate) struct Membership {
     pub(crate) title: String,
     pub(crate) tracks: Vec<String>,
-    /// Required in stored memberships. Never infer identities from track IDs or positions.
+    /// Required for playlists and absent for albums and artists. Never infer
+    /// playlist occurrence identities from track IDs or positions.
     #[serde(
+        default,
         deserialize_with = "deserialize_provenance",
         skip_serializing_if = "Option::is_none"
     )]
@@ -121,8 +131,42 @@ pub(crate) struct Record {
     pub(crate) key: String,
     pub(crate) token: String,
     pub(crate) wanted: bool,
+    /// A removed intent retains its exact membership (or lack of one) until this instant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) undo_until: Option<u64>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub(crate) committed: Option<Membership>,
+}
+
+impl Record {
+    pub(crate) fn undoable(&self) -> bool {
+        !self.wanted && self.undo_until.is_some_and(before_deadline)
+    }
+
+    // Readers need not wait for the worker to compact an expired record on disk.
+    // Keep the deadline so the scheduler still sees that cleanup is due.
+    fn visible(mut self) -> Self {
+        if !self.wanted && !self.undoable() {
+            self.committed = None;
+        }
+        self
+    }
+
+    fn rotate_token(&mut self) -> Result<(), ApiError> {
+        loop {
+            let token = new_token()?;
+            if token != self.token {
+                self.token = token;
+                return Ok(());
+            }
+        }
+    }
+}
+
+pub(crate) enum Change {
+    Save,
+    Remove(Option<String>),
+    Undo(String),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -190,7 +234,7 @@ impl Store {
                     .filter(|key| hex_digest(key))
                     .ok_or(DAMAGED)?;
                 match self.read(&dir, access, name, key) {
-                    Ok(Some(record)) => records.push(record),
+                    Ok(Some(record)) => records.push(record.visible()),
                     _ => {
                         // Do not turn a revoked session into per-record corruption.
                         self.check_scope(access)?;
@@ -222,9 +266,10 @@ impl Store {
             None => None,
         };
         self.check_scope(access)?;
-        Ok(record)
+        Ok(record.map(Record::visible))
     }
 
+    #[cfg(test)]
     pub(crate) fn set(
         &self,
         access: &Access,
@@ -232,39 +277,149 @@ impl Store {
         wanted: bool,
         live: impl Fn() -> Result<(), ApiError>,
     ) -> Result<Record, ApiError> {
+        let change = if wanted {
+            Change::Save
+        } else {
+            let key = pin_key(access, target.kind, &target.id)?;
+            Change::Remove(self.get(access, &key)?.map(|record| record.token))
+        };
+        self.change(access, &target, change, live)
+    }
+
+    pub(crate) fn change(
+        &self,
+        access: &Access,
+        target: &Target,
+        change: Change,
+        live: impl Fn() -> Result<(), ApiError>,
+    ) -> Result<Record, ApiError> {
         self.check_scope(access)?;
         live()?;
-        if !valid_target(&target) {
+        if !valid_target(target) {
             return Err(INVALID);
         }
-        let key = playlist_key(access, &target.id)?;
+        let key = pin_key(access, target.kind, &target.id)?;
         let name = record_name(&key)?;
-        let dir = self.scope_dir(true)?.ok_or(STORAGE)?;
+        let dir = self
+            .scope_dir(!matches!(change, Change::Undo(_)))?
+            .ok_or(UNDO_UNAVAILABLE)?;
         lock(&dir)?;
         self.check_scope(access)?;
         live()?;
         let current = self.read(&dir, access, &name, &key)?;
-        if let Some(current) = current {
-            // Check the identity in addition to its hash before updating the record.
-            if current.target.id != target.id {
-                return Err(DAMAGED);
+        // Check the identity as well as its hash. Both playlist kinds share a domain.
+        if current.as_ref().is_some_and(|r| {
+            r.target.id != target.id || r.target.kind.domain() != target.kind.domain()
+        }) {
+            return Err(DAMAGED);
+        }
+        let wanted = matches!(change, Change::Save);
+        // A Save queued before the initial scan or before removal is not an
+        // Undo. Check the live record under flock, including the other playlist
+        // kind sharing this key. Recheck at rename in case the clock moved back.
+        let prior_deadline = current.as_ref().and_then(|record| record.undo_until);
+        let check_admission = || {
+            if wanted
+                && let Some(deadline) = prior_deadline
+                && unix_ms()? < deadline
+            {
+                return Err(CHANGED);
             }
-            if wanted && current.wanted && current.target.kind == target.kind {
+            Ok(())
+        };
+        check_admission()?;
+        let record = match (change, current) {
+            (Change::Undo(token), current) => {
+                let mut record = current
+                    .filter(|r| r.token == token && r.target.kind == target.kind && r.undoable())
+                    .ok_or(UNDO_UNAVAILABLE)?;
+                let deadline = record.undo_until.take().ok_or(UNDO_UNAVAILABLE)?;
+                record.wanted = true;
+                record.rotate_token()?;
+                return self.commit(&dir, access, &name, record, || {
+                    live()?;
+                    // Serializing the retained membership can outlast the undo window.
+                    before_deadline(deadline)
+                        .then_some(())
+                        .ok_or(UNDO_UNAVAILABLE)
+                });
+            }
+            (Change::Remove(expected), Some(mut record)) => {
+                if expected.as_ref() != Some(&record.token) || record.target.kind != target.kind {
+                    return Err(CHANGED);
+                }
+                if !record.wanted {
+                    // Repeated removal never extends the original grace period.
+                    live()?;
+                    self.check_scope(access)?;
+                    return Ok(record.visible());
+                }
+                record.wanted = false;
+                record.undo_until = Some(undo_deadline()?);
+                record.rotate_token()?;
+                record
+            }
+            (Change::Remove(Some(_)), None) => return Err(CHANGED),
+            (Change::Save, Some(record)) if record.wanted && record.target.kind == target.kind => {
                 live()?;
                 self.check_scope(access)?;
-                return Ok(current);
+                return Ok(record);
             }
-        }
-        // An unpin fences older workers even if they have not published any
-        // membership yet. A later repin gets a new publication token.
-        let record = Record {
-            target,
-            key,
-            token: new_token()?,
-            wanted,
-            committed: None,
+            // A new admission is not an undo. Removing a missing pin produces only
+            // a non-reversible tombstone, never a new pending intent.
+            _ => Record {
+                target: target.clone(),
+                key,
+                token: new_token()?,
+                wanted,
+                undo_until: None,
+                committed: None,
+            },
         };
-        self.commit(&dir, access, &name, record, live)
+        self.commit(&dir, access, &name, record, || {
+            live()?;
+            check_admission()
+        })
+    }
+
+    /// Compact only the observed removal. A different writer may already have
+    /// restored or replaced it; return the live record to reconcile the worker.
+    pub(crate) fn expire(
+        &self,
+        access: &Access,
+        key: &str,
+        token: &str,
+        live: impl Fn() -> Result<(), ApiError>,
+    ) -> Result<Option<Record>, ApiError> {
+        self.check_scope(access)?;
+        live()?;
+        let name = record_name(key)?;
+        let Some(dir) = self.scope_dir(false)? else {
+            return Ok(None);
+        };
+        lock(&dir)?;
+        self.check_scope(access)?;
+        live()?;
+        let current = self.read(&dir, access, &name, key)?;
+        self.check_scope(access)?;
+        live()?;
+        let Some(mut current) = current else {
+            return Ok(None);
+        };
+        let Some(deadline) = current.undo_until.filter(|_| current.token == token) else {
+            return Ok(Some(current.visible()));
+        };
+        if unix_ms()? < deadline {
+            return Ok(Some(current));
+        }
+        current.undo_until = None;
+        current.committed = None;
+        current.rotate_token()?;
+        self.commit(&dir, access, &name, current, || {
+            live()?;
+            (unix_ms()? >= deadline).then_some(()).ok_or(CHANGED)
+        })
+        .map(Some)
     }
 
     pub(crate) fn publish(
@@ -281,7 +436,7 @@ impl Store {
         }
         if !valid_target(&record.target)
             || !hex_id(&record.token, 32)
-            || playlist_key(access, &record.target.id)? != record.key
+            || pin_key(access, record.target.kind, &record.target.id)? != record.key
         {
             return Err(INVALID);
         }
@@ -308,13 +463,7 @@ impl Store {
             return Err(INVALID);
         }
         // Advance the CAS even if the refreshed membership has identical content.
-        loop {
-            let token = new_token()?;
-            if token != current.token {
-                current.token = token;
-                break;
-            }
-        }
+        current.rotate_token()?;
         current.committed = Some(membership);
         let published = self.commit(&dir, access, &name, current, live)?;
         Ok(Some(published.token))
@@ -366,7 +515,7 @@ impl Store {
         };
         let len = private_len(&storage_result(fs::fstat(&fd))?)?;
         // Bound parsing by the opened inode's measured length, not a product
-        // quota. Avoid reading an entire encoded playlist into a second buffer.
+        // quota. Avoid reading an entire encoded membership into a second buffer.
         let mut file = BufReader::new(File::from(fd));
         let mut bounded = (&mut file).take(len);
         let disk: DiskRecord = serde_json::from_reader(&mut bounded)
@@ -385,12 +534,13 @@ impl Store {
             || record.key != key
             || !hex_id(&record.token, 32)
             || !valid_target(&record.target)
-            || (!record.wanted && record.committed.is_some())
+            || (record.wanted && record.undo_until.is_some())
+            || (!record.wanted && record.undo_until.is_none() && record.committed.is_some())
             || record
                 .committed
                 .as_ref()
                 .is_some_and(|m| !valid_membership(m, record.target.kind))
-            || playlist_key(access, &record.target.id)? != key
+            || pin_key(access, record.target.kind, &record.target.id)? != key
         {
             return Err(DAMAGED);
         }
@@ -562,7 +712,10 @@ fn record_name(key: &str) -> Result<String, ApiError> {
 }
 
 fn valid_target(target: &Target) -> bool {
-    // Match the playlist manifest route's catalog::derived_id rule, for both kinds.
+    if target.kind.playlist().is_none() {
+        return valid_opaque_id(&target.id) && valid_title(&target.title);
+    }
+    // Match the playlist manifest route's catalog::derived_id rule for both kinds.
     !target.id.is_empty()
         && target.id.len() <= 128
         && target
@@ -572,30 +725,37 @@ fn valid_target(target: &Target) -> bool {
         && valid_title(&target.title)
 }
 
-fn valid_membership(membership: &Membership, kind: PlaylistKind) -> bool {
-    valid_title(&membership.title)
-        && membership.tracks.iter().all(|id| {
-            // Track IDs use the offline track route's broader opaque ID rule.
+// Album and artist manifests use the same opaque ID rule as offline tracks.
+fn valid_opaque_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 512
+        && id.trim() == id
+        && !matches!(id, "." | "..")
+        && !id.chars().any(char::is_control)
+}
+
+fn valid_membership(membership: &Membership, kind: Kind) -> bool {
+    if !valid_title(&membership.title) || !membership.tracks.iter().all(|id| valid_opaque_id(id)) {
+        return false;
+    }
+    let Some(playlist) = kind.playlist() else {
+        return membership.provenance.is_none();
+    };
+    let Some(provenance) = &membership.provenance else {
+        return false;
+    };
+    let max_id_bytes = match playlist {
+        PlaylistKind::Manual => 512,
+        PlaylistKind::Derived => 4096,
+    };
+    let mut seen = HashSet::new();
+    (1..=9_007_199_254_740_991).contains(&provenance.revision)
+        && provenance.occurrence_ids.len() == membership.tracks.len()
+        && provenance.occurrence_ids.iter().all(|id| {
             !id.is_empty()
-                && id.len() <= 512
-                && id.trim() == id
-                && !matches!(id.as_str(), "." | "..")
-                && !id.chars().any(char::is_control)
-        })
-        && membership.provenance.as_ref().is_some_and(|provenance| {
-            let max_id_bytes = match kind {
-                PlaylistKind::Manual => 512,
-                PlaylistKind::Derived => 4096,
-            };
-            let mut seen = HashSet::new();
-            (1..=9_007_199_254_740_991).contains(&provenance.revision)
-                && provenance.occurrence_ids.len() == membership.tracks.len()
-                && provenance.occurrence_ids.iter().all(|id| {
-                    !id.is_empty()
-                        && id.len() <= max_id_bytes
-                        && id.bytes().all(|byte| byte.is_ascii_graphic())
-                        && seen.insert(id.as_str())
-                })
+                && id.len() <= max_id_bytes
+                && id.bytes().all(|byte| byte.is_ascii_graphic())
+                && seen.insert(id.as_str())
         })
 }
 
@@ -654,7 +814,7 @@ mod tests {
         Target {
             id: "fixture-List_1".into(),
             title: "Fixture playlist".into(),
-            kind: PlaylistKind::Manual,
+            kind: Kind::Manual,
         }
     }
 
@@ -670,6 +830,80 @@ mod tests {
     }
 
     #[test]
+    fn catalog_ids_follow_the_offline_manifest_rule_not_the_playlist_rule() {
+        for kind in [Kind::Album, Kind::Artist] {
+            let valid = |id: &str| {
+                valid_target(&Target {
+                    id: id.into(),
+                    kind,
+                    ..target()
+                })
+            };
+            assert!(valid("A & B:é%?#"));
+            assert!(valid(&"é".repeat(256)));
+            assert!(!valid(&"x".repeat(513)));
+            for id in ["", ".", "..", " leading", "trailing ", "a\nb"] {
+                assert!(!valid(id));
+            }
+        }
+    }
+
+    #[test]
+    fn typed_pins_share_an_id_but_not_keys_or_playlist_provenance() {
+        let fixture = Fixture::new();
+        let access = account("https://fixture.invalid");
+        let store = fixture.open(&access);
+        let playlist = membership(&["one", "two", "one"]);
+        let catalog = Membership {
+            provenance: None,
+            ..playlist.clone()
+        };
+        let mut keys = HashSet::new();
+        for (kind, name, saved, invalid) in [
+            (Kind::Manual, "manual", &playlist, &catalog),
+            (Kind::Album, "album", &catalog, &playlist),
+            (Kind::Artist, "artist", &catalog, &playlist),
+        ] {
+            let pin = store
+                .set(&access, Target { kind, ..target() }, true, || Ok(()))
+                .unwrap();
+            assert!(keys.insert(pin.key.clone()));
+            assert_eq!(
+                store.publish(&access, &pin, None, invalid.clone(), || Ok(())),
+                Err(INVALID)
+            );
+            store
+                .publish(&access, &pin, None, saved.clone(), || Ok(()))
+                .unwrap()
+                .unwrap();
+            let stored = store.get(&access, &pin.key).unwrap().unwrap();
+            assert_eq!(stored.target, pin.target);
+            assert_eq!(stored.committed.as_ref(), Some(saved));
+            let json = serde_json::to_value(&stored).unwrap();
+            assert_eq!(json["target"]["kind"], name);
+            assert_eq!(
+                json["committed"].get("provenance").is_some(),
+                kind == Kind::Manual
+            );
+        }
+        assert_eq!(fixture.open(&access).list(&access).unwrap().len(), 3);
+
+        let key = pin_key(&access, Kind::Album, &target().id).unwrap();
+        let path = fixture
+            .0
+            .join(&store.scope)
+            .join(record_name(&key).unwrap());
+        let mut disk: DiskRecord = serde_json::from_slice(&stdfs::read(&path).unwrap()).unwrap();
+        disk.record.target.kind = Kind::Artist;
+        stdfs::write(&path, serde_json::to_vec(&disk).unwrap()).unwrap();
+        assert_eq!(store.get(&access, &key), Err(DAMAGED));
+        disk.record.target.kind = Kind::Album;
+        disk.record.committed = Some(playlist);
+        stdfs::write(&path, serde_json::to_vec(&disk).unwrap()).unwrap();
+        assert_eq!(store.get(&access, &key), Err(DAMAGED));
+    }
+
+    #[test]
     fn missing_provenance_is_damaged_and_refresh_retains_exact_duplicate_rows() {
         let fixture = Fixture::new();
         let access = account("https://fixture.invalid");
@@ -678,7 +912,7 @@ mod tests {
             .set(
                 &access,
                 Target {
-                    kind: PlaylistKind::Derived,
+                    kind: Kind::Derived,
                     ..target()
                 },
                 true,
@@ -783,7 +1017,10 @@ mod tests {
         assert!(store.list(&first).unwrap().is_empty());
         assert_eq!(stdfs::read_dir(&fixture.0).unwrap().count(), 0);
         let pin = store.set(&first, target(), true, || Ok(())).unwrap();
-        assert_eq!(pin.key, playlist_key(&first, &pin.target.id).unwrap());
+        assert_eq!(
+            pin.key,
+            pin_key(&first, Kind::Manual, &pin.target.id).unwrap()
+        );
         let saved = membership(&["two", "one", "two"]);
         let token = store
             .publish(&first, &pin, None, saved.clone(), || Ok(()))
@@ -848,7 +1085,160 @@ mod tests {
     }
 
     #[test]
-    fn unpin_tombstone_and_repin_supersede_old_publishers() {
+    fn removal_persists_exact_membership_and_undo_fences_every_older_writer() {
+        let fixture = Fixture::new();
+        let access = account("https://fixture.invalid");
+        let other = account("https://other.invalid");
+        for kind in [Kind::Album, Kind::Artist, Kind::Manual, Kind::Derived] {
+            let store = fixture.open(&access);
+            let target = Target { kind, ..target() };
+            let pin = store.set(&access, target.clone(), true, || Ok(())).unwrap();
+            let mut saved = membership(&["two", "one", "two"]);
+            if kind.playlist().is_none() {
+                saved.provenance = None;
+            }
+            let published = store
+                .publish(&access, &pin, None, saved.clone(), || Ok(()))
+                .unwrap()
+                .unwrap();
+            // Even a same-source refresh invalidates a delayed removal.
+            assert_eq!(
+                store.change(&access, &target, Change::Remove(Some(pin.token)), || Ok(())),
+                Err(CHANGED)
+            );
+            let renamed = Target {
+                title: "Changed title".into(),
+                ..target.clone()
+            };
+            let earliest = unix_ms().unwrap() + 600_000;
+            let removed = store
+                .set(&access, renamed.clone(), false, || Ok(()))
+                .unwrap();
+            assert!(
+                (earliest..=unix_ms().unwrap() + 600_000).contains(&removed.undo_until.unwrap())
+            );
+            assert!(removed.undoable() && !removed.wanted);
+            assert_eq!(removed.target, target);
+            assert_eq!(removed.committed.as_ref(), Some(&saved));
+            assert_ne!(removed.token, published);
+            let store = fixture.open(&access);
+            assert_eq!(
+                store.set(&access, renamed.clone(), true, || Ok(())),
+                Err(CHANGED)
+            );
+            assert_eq!(store.get(&access, &removed.key), Ok(Some(removed.clone())));
+            assert_eq!(
+                store.set(&access, renamed.clone(), false, || Ok(())),
+                Ok(removed.clone())
+            );
+            let expire = || store.expire(&access, &removed.key, &removed.token, || Ok(()));
+            assert_eq!(expire(), Ok(Some(removed.clone())));
+            let undo = || Change::Undo(removed.token.clone());
+            assert_eq!(
+                store.change(&other, &target, undo(), || Ok(())),
+                Err(WRONG_SCOPE)
+            );
+            let stage = fixture.0.join(&store.scope).join(STAGE);
+            assert_eq!(
+                store.change(&access, &renamed, undo(), || {
+                    if stage.is_file() {
+                        Err(CHANGED)
+                    } else {
+                        Ok(())
+                    }
+                }),
+                Err(CHANGED)
+            );
+            assert_eq!(store.get(&access, &removed.key), Ok(Some(removed.clone())));
+            let restored = store.change(&access, &renamed, undo(), || Ok(())).unwrap();
+            assert!(restored.wanted && !restored.undoable() && restored.undo_until.is_none());
+            assert_eq!(restored.target, target);
+            assert_eq!(restored.committed, Some(saved));
+            assert_ne!(restored.token, removed.token);
+            assert_ne!(restored.token, published);
+            assert_eq!(expire(), Ok(Some(restored.clone())));
+            assert_eq!(
+                store.change(&access, &target, undo(), || Ok(())),
+                Err(UNDO_UNAVAILABLE)
+            );
+            assert_eq!(store.get(&access, &pin.key), Ok(Some(restored)));
+        }
+    }
+
+    #[test]
+    fn expired_snapshot_is_hidden_then_compacted_by_token_and_never_resurrected() {
+        let fixture = Fixture::new();
+        let access = account("https://fixture.invalid");
+        let store = fixture.open(&access);
+        let pin = store.set(&access, target(), true, || Ok(())).unwrap();
+        store
+            .publish(
+                &access,
+                &pin,
+                None,
+                membership(&["same", "same"]),
+                || Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        let removed = store.set(&access, target(), false, || Ok(())).unwrap();
+        let dir = fixture.0.join(&store.scope);
+        let path = dir.join(record_name(&pin.key).unwrap());
+        let mut disk: DiskRecord = serde_json::from_slice(&stdfs::read(&path).unwrap()).unwrap();
+        disk.record.undo_until = Some(unix_ms().unwrap());
+        let expired = serde_json::to_vec(&disk).unwrap();
+        stdfs::write(&path, &expired).unwrap();
+        let store = fixture.open(&access);
+        let visible = store.get(&access, &pin.key).unwrap().unwrap();
+        assert!(!visible.undoable() && !visible.wanted && visible.committed.is_none());
+        assert_eq!(store.list(&access).unwrap(), [visible.clone()]);
+        let undo = || {
+            store.change(
+                &access,
+                &target(),
+                Change::Undo(removed.token.clone()),
+                || Ok(()),
+            )
+        };
+        assert_eq!(undo(), Err(UNDO_UNAVAILABLE));
+        assert_eq!(
+            store.expire(&access, &pin.key, &pin.token, || Ok(())),
+            Ok(Some(visible))
+        );
+        assert_eq!(
+            store.expire(&access, &pin.key, &removed.token, || {
+                if dir.join(STAGE).is_file() {
+                    Err(CHANGED)
+                } else {
+                    Ok(())
+                }
+            }),
+            Err(CHANGED)
+        );
+        assert_eq!(stdfs::read(&path).unwrap(), expired);
+        let expired = store
+            .expire(&access, &pin.key, &removed.token, || Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_ne!(expired.token, removed.token);
+        assert!(!expired.wanted && expired.undo_until.is_none() && expired.committed.is_none());
+        let raw: serde_json::Value = serde_json::from_slice(&stdfs::read(&path).unwrap()).unwrap();
+        assert!(raw["record"].get("undo_until").is_none());
+        assert!(raw["record"]["committed"].is_null());
+        // Pre-grace records have no deadline field. A tombstone is not a pending intent.
+        assert_eq!(
+            fixture.open(&access).get(&access, &pin.key),
+            Ok(Some(expired))
+        );
+        assert_eq!(undo(), Err(UNDO_UNAVAILABLE));
+        let new = store.set(&access, target(), true, || Ok(())).unwrap();
+        assert!(new.wanted && new.committed.is_none());
+        assert_eq!(undo(), Err(UNDO_UNAVAILABLE));
+        assert_eq!(store.get(&access, &pin.key), Ok(Some(new)));
+    }
+
+    #[test]
+    fn only_explicit_undo_can_restore_a_removal_and_it_supersedes_old_publishers() {
         let fixture = Fixture::new();
         let access = account("https://fixture.invalid");
         let store = fixture.open(&access);
@@ -862,7 +1252,8 @@ mod tests {
         let old = store.get(&access, &old.key).unwrap().unwrap();
         let old_basis = old.committed.as_ref().map(fingerprint);
         let tombstone = store.set(&access, target(), false, || Ok(())).unwrap();
-        assert!(!tombstone.wanted && tombstone.committed.is_none());
+        assert!(!tombstone.wanted && tombstone.undoable());
+        assert_eq!(tombstone.committed, old.committed);
         assert_eq!(tombstone.key, old.key);
         assert_ne!(tombstone.token, old.token);
         let store = fixture.open(&access);
@@ -876,8 +1267,21 @@ mod tests {
             store.publish(&access, &tombstone, None, membership(&[]), unexpected_live),
             Ok(None)
         );
-        let new = store.set(&access, target(), true, || Ok(())).unwrap();
-        assert!(new.wanted && new.committed.is_none());
+        for kind in [Kind::Manual, Kind::Derived] {
+            let attempted = Target { kind, ..target() };
+            assert_eq!(store.set(&access, attempted, true, || Ok(())), Err(CHANGED));
+        }
+        assert_eq!(store.list(&access).unwrap(), [tombstone.clone()]);
+        let new = store
+            .change(
+                &access,
+                &target(),
+                Change::Undo(tombstone.token.clone()),
+                || Ok(()),
+            )
+            .unwrap();
+        assert!(new.wanted);
+        assert_eq!(new.committed, old.committed);
         assert_eq!(new.key, old.key);
         assert_ne!(new.token, old.token);
         assert_ne!(new.token, tombstone.token);
@@ -894,7 +1298,7 @@ mod tests {
         assert_eq!(store.list(&access).unwrap(), [new.clone()]);
         assert!(
             store
-                .publish(&access, &new, None, membership(&[]), || Ok(()))
+                .publish(&access, &new, old_basis, membership(&[]), || Ok(()))
                 .unwrap()
                 .is_some()
         );
@@ -904,7 +1308,7 @@ mod tests {
             .set(
                 &access,
                 Target {
-                    kind: PlaylistKind::Derived,
+                    kind: Kind::Derived,
                     ..target()
                 },
                 true,
@@ -1147,6 +1551,15 @@ mod tests {
         stdfs::write(&path, serde_json::to_vec(&wrong).unwrap()).unwrap();
         assert_eq!(store.list(&access), Err(DAMAGED));
         wrong.scope = store.scope.clone();
+        wrong.record.undo_until = Some(undo_deadline().unwrap());
+        stdfs::write(&path, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        assert_eq!(store.list(&access), Err(DAMAGED));
+        wrong.record.undo_until = None;
+        wrong.record.wanted = false;
+        wrong.record.committed = Some(membership(&["unexpected"]));
+        stdfs::write(&path, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        assert_eq!(store.list(&access), Err(DAMAGED));
+        wrong.record = pin;
         wrong.record.target.id = "unrelated".into();
         stdfs::write(&path, serde_json::to_vec(&wrong).unwrap()).unwrap();
         assert_eq!(store.list(&access), Err(DAMAGED));

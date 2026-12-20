@@ -61,7 +61,13 @@ impl Browser {
         if meta.id != request.id
             || meta.revision != request.revision
             || self.page.local_audio != local
-            || !playlist_detail_actions(&self.route, &self.page, false, self.personal_ready).play
+            || !playlist_detail_actions(
+                &self.route,
+                &self.page,
+                PinState::Absent,
+                self.personal_ready,
+            )
+            .play
         {
             return;
         }

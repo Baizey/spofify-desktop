@@ -160,24 +160,7 @@ fn main() -> Result<(), slint::PlatformError> {
         auth_tx.clone(),
         output,
     );
-    let (art, pages) = watch::channel(None);
-    let viewport = art.clone();
-    let window = ui.as_weak();
-    ui.on_artwork_viewport(move || {
-        let Some(ui) = window.upgrade() else { return };
-        viewport.send_if_modified(|request: &mut Option<artwork::Request>| {
-            let Some(request) = request else { return false };
-            let previous = request.clone();
-            if !request.set_viewport(&ui) {
-                return false;
-            }
-            if previous.filtered.is_some() || request.filtered.is_some() {
-                artwork::retain_covers(&ui, Some(&previous), Some(request));
-            }
-            true
-        });
-    });
-    let _covers = artwork::install(&ui, access.clone(), pages);
+    let (art, covers) = artwork::install(&ui, access.clone());
     let _tokens = tokens::install(&ui, access.clone(), epoch.clone());
     let (desk, browser) = desk::start(&ui, epoch.clone(), access.clone(), tx.clone(), art);
     rule_editor::install(
@@ -191,6 +174,7 @@ fn main() -> Result<(), slint::PlatformError> {
             &ui,
             access.clone(),
             saved_playback,
+            covers.requests.clone(),
             epoch.clone(),
             move |ui, room, snapshot, start_ms| {
                 send(

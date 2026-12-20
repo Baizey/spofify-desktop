@@ -14,8 +14,8 @@ use std::{
     mem::MaybeUninit,
     os::unix::fs::FileExt,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -29,7 +29,7 @@ use rustix::{
     process::geteuid,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot, watch};
 
 use crate::{
     api::{
@@ -58,8 +58,54 @@ pub(crate) static DOWNLOAD_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::co
 static DOWNLOAD_OPEN_SLOTS: Semaphore = Semaphore::const_new(2);
 const PROJECTION_DISK_STALL: Duration = Duration::from_secs(10);
 static PROJECTION_SLOTS: Semaphore = Semaphore::const_new(2);
-// A failed payload never modifies downloads. Suppress only the exact scoped
-// file identity, until the recording is replaced or this process ends.
+
+#[derive(Clone)]
+pub(crate) struct DownloadChange {
+    pub(crate) scope: String,
+    pub(crate) track: String,
+    /// Effective album after publication or credit refresh; empty on removal.
+    pub(crate) album: String,
+}
+
+static DOWNLOAD_CHANGES: LazyLock<broadcast::Sender<DownloadChange>> =
+    LazyLock::new(|| broadcast::channel(256).0);
+
+/// Process-local invalidation. A lagged subscriber must refresh its snapshot.
+pub(crate) fn download_changes() -> broadcast::Receiver<DownloadChange> {
+    DOWNLOAD_CHANGES.subscribe()
+}
+
+fn finish_update(dir: OwnedFd, name: &str, track: &str, album: &str) {
+    // Release the exclusive lock before waking readers using non-blocking locks.
+    drop(dir);
+    if DOWNLOAD_CHANGES.receiver_count() != 0
+        && let Some((scope, _)) = name.split_once('.')
+    {
+        let _ = DOWNLOAD_CHANGES.send(DownloadChange {
+            scope: scope.to_owned(),
+            track: track.to_owned(),
+            album: album.to_owned(),
+        });
+    }
+}
+
+pub(crate) fn download_scope(api: &Api, session: &Session) -> Result<String, Error> {
+    Ok(Scope::new(api, session)?.0)
+}
+
+/// Browse one existing download without reading or authorizing its audio.
+/// Disk I/O and image decoding must run off the UI thread.
+pub(crate) fn bundled_artwork(
+    api: &Api,
+    session: &Session,
+    track_id: &str,
+    album_id: Option<&str>,
+) -> Option<crate::media::Artwork> {
+    OfflineStore::open_existing()
+        .ok()??
+        .bundled_artwork(api, session, track_id, album_id)
+}
+
 /// Validates a *new* use of an already hashed recording. A currently audible
 /// run may finish on its existing descriptor after removal.
 #[derive(Debug)]
@@ -80,10 +126,42 @@ enum Trailer {
     Frame(u64, usize),
 }
 
+impl Trailer {
+    /// Both browsing and playback validate the frame against the scoped key
+    /// and recording digest. Only playback verifies the audio itself.
+    fn decode<T: Default>(
+        &self,
+        file: &File,
+        name: &str,
+        recording: Recording,
+        live: impl Fn() -> bool,
+        decode: impl FnOnce(&[u8]) -> T,
+    ) -> T {
+        let Self::Frame(offset, len) = *self else {
+            return T::default();
+        };
+        if !live() {
+            return T::default();
+        }
+        let mut frame = vec![0; len];
+        if file.read_exact_at(&mut frame, offset).is_err() || !live() {
+            return T::default();
+        }
+        let (expected, rest) = frame.split_at(32);
+        let (integrity, body) = rest.split_at(32);
+        if expected != recording.0
+            || integrity != supplemental_digest(name, recording, body).as_ref()
+        {
+            return T::default();
+        }
+        let decoded = decode(body);
+        if live() { decoded } else { T::default() }
+    }
+}
+
 impl SavedProof {
     pub(crate) fn current(&self) -> bool {
-        fs::statat(&self.root, self.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
-            .is_ok_and(|after| unchanged_entry(&self.stat, &after))
+        current_entry(&self.root, &self.name, &self.stat)
     }
 
     fn scoped(&self, api: &Api, session: &Session) -> bool {
@@ -94,8 +172,8 @@ impl SavedProof {
     }
 }
 
-/// Holds the same descriptor that supplied the verified audio. The private
-/// file's optional frame is never opened by track ID or exposed to the decoder.
+/// Holds the same descriptor that supplied the verified audio. Playback
+/// reads extras only from that descriptor, never through a fresh lookup.
 #[derive(Clone, Debug)]
 pub(crate) struct SavedContent {
     pub(crate) file: Arc<File>,
@@ -185,33 +263,18 @@ impl SavedContent {
 
     pub(crate) fn read(&self, api: &Api, session: &Session) -> SavedExtras {
         let proof = &self.proof;
-        let scoped = || proof.scoped(api, session);
-        if !scoped() || !proof.current() {
-            return SavedExtras::default();
-        }
-        let Trailer::Frame(offset, len) = proof.supplemental else {
+        let live = || proof.scoped(api, session) && proof.current();
+        if matches!(proof.supplemental, Trailer::Absent) {
             return SavedExtras {
-                waveform_absent: matches!(proof.supplemental, Trailer::Absent),
+                waveform_absent: live(),
                 ..Default::default()
             };
-        };
-        let mut frame = vec![0; len];
-        if self.file.read_exact_at(&mut frame, offset).is_err() || !scoped() || !proof.current() {
-            return SavedExtras::default();
         }
-        let (recording, rest) = frame.split_at(32);
-        let (integrity, body) = rest.split_at(32);
-        if recording != proof.recording.0
-            || integrity != supplemental_digest(&proof.name, proof.recording, body).as_ref()
-        {
-            return SavedExtras::default();
-        }
-        let decoded = extras::decode_extras(body, &proof.track_id);
-        if scoped() && proof.current() {
-            decoded
-        } else {
-            SavedExtras::default()
-        }
+        proof
+            .supplemental
+            .decode(&self.file, &proof.name, proof.recording, live, |body| {
+                extras::decode_extras(body, &proof.track_id)
+            })
     }
 }
 
@@ -224,6 +287,7 @@ const FRAME_PREFIX: usize = 64; // recording SHA-256, then content SHA-256
 const PREFIX_BYTES: usize = 12;
 const LOCK: &str = ".download-lock";
 const STAGE: &str = ".partial";
+const CREDITS: &str = ".credits.";
 const ROOT_DIR: &str = "spofify-downloads-v2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -364,7 +428,7 @@ pub(crate) async fn read_verified(
     id: String,
     open: impl FnOnce() -> Result<OfflineStore, Error> + Send + 'static,
 ) -> Result<(OfflineStore, PlaybackInput), Error> {
-    read_verified_inner(api, session, slot, id, None, open).await
+    read_verified_inner(api, session, slot, id, None, None, open).await
 }
 
 /// Verify that the selected recording is on the descriptor used for playback.
@@ -376,7 +440,7 @@ pub(crate) async fn read_verified_recording(
     recording: Recording,
     open: impl FnOnce() -> Result<OfflineStore, Error> + Send + 'static,
 ) -> Result<(OfflineStore, PlaybackInput), Error> {
-    read_verified_inner(api, session, slot, id, Some(recording), open).await
+    read_verified_inner(api, session, slot, id, Some(recording), None, open).await
 }
 
 /// Incremental verification renews a disk stall timer, not a track deadline.
@@ -387,6 +451,7 @@ async fn read_verified_inner(
     slot: Arc<Semaphore>,
     id: String,
     recording: Option<Recording>,
+    refresh: Option<(Item, DownloadEpoch)>,
     open: impl FnOnce() -> Result<OfflineStore, Error> + Send + 'static,
 ) -> Result<(OfflineStore, PlaybackInput), Error> {
     use std::time::Duration;
@@ -415,6 +480,15 @@ async fn read_verified_inner(
         live()?;
         let store = open()?;
         let input = store.read_live_recording(&api, &session, &id, recording, live)?;
+        if let Some((item, epoch)) = refresh
+            && stamp & 1 == 0
+        {
+            store.refresh_credits(&input, &item, || {
+                live()?;
+                api.authenticated_account(&session)?;
+                epoch.check()
+            })?;
+        }
         Ok((store, input))
     });
     loop {
@@ -541,6 +615,31 @@ impl VerifiedDownloads {
 }
 
 #[derive(Clone)]
+struct DownloadEpoch(Option<(Arc<AtomicU64>, u64)>);
+
+impl DownloadEpoch {
+    fn capture(access: &crate::desk::Access) -> Result<Self, Error> {
+        let epoch = access.personal.account_fence(access.epoch);
+        #[cfg(not(test))]
+        if epoch.is_none() {
+            return Err(Error::Cancelled);
+        }
+        Ok(Self(epoch))
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|(current, admitted)| current.load(Ordering::SeqCst) != *admitted)
+        {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
 pub struct OfflineStore {
     root: Arc<OwnedFd>,
 }
@@ -598,7 +697,8 @@ impl OfflineStore {
         session: &Session,
         item: &Item,
     ) -> Result<Download, Error> {
-        self.download_scoped(api, session, item, None).await
+        self.download_scoped(api, session, item, DownloadEpoch(None))
+            .await
     }
 
     pub async fn download_for_access(
@@ -606,13 +706,31 @@ impl OfflineStore {
         access: &crate::desk::Access,
         item: &Item,
     ) -> Result<Download, Error> {
-        let epoch = access.personal.account_fence(access.epoch);
-        #[cfg(not(test))]
-        if epoch.is_none() {
-            return Err(Error::Cancelled);
-        }
+        let epoch = DownloadEpoch::capture(access)?;
         self.download_scoped(&access.api, &access.session, item, epoch)
             .await
+    }
+
+    pub(crate) async fn verify_for_pin(
+        &self,
+        access: &crate::desk::Access,
+        item: &Item,
+    ) -> Result<(), Error> {
+        static PIN_VERIFY_SLOT: OnceLock<Arc<Semaphore>> = OnceLock::new();
+        let store = self.clone();
+        read_verified_inner(
+            access.api.clone(),
+            access.session.clone(),
+            PIN_VERIFY_SLOT
+                .get_or_init(|| Arc::new(Semaphore::new(1)))
+                .clone(),
+            item.id.clone(),
+            None,
+            Some((item.clone(), DownloadEpoch::capture(access)?)),
+            move || Ok(store),
+        )
+        .await
+        .map(drop)
     }
 
     async fn download_scoped(
@@ -620,7 +738,7 @@ impl OfflineStore {
         api: &Api,
         session: &Session,
         item: &Item,
-        epoch: Option<(Arc<std::sync::atomic::AtomicU64>, u64)>,
+        epoch: DownloadEpoch,
     ) -> Result<Download, Error> {
         let scope = Scope::new(api, session)?;
         let mut network = session.network_changes();
@@ -634,13 +752,7 @@ impl OfflineStore {
         let mode_live = download_liveness(session.clone(), network.clone(), generation);
         let live = move || {
             mode_live()?;
-            if epoch
-                .as_ref()
-                .is_some_and(|(current, admitted)| current.load(Ordering::SeqCst) != *admitted)
-            {
-                return Err(Error::Cancelled);
-            }
-            Ok(())
+            epoch.check()
         };
         in_download_mode(&mut network, async {
             let admission = self
@@ -707,8 +819,9 @@ impl OfflineStore {
         let (progress, mut advances) = watch::channel(());
         let store = self.clone();
         let worker = tokio::task::spawn_blocking(move || {
-            let fd =
-                store.admit_live(&name, || download_checkpoint(&cancelled, &progress, &live))?;
+            let fd = store.admit_live(Some(&name), || {
+                download_checkpoint(&cancelled, &progress, &live)
+            })?;
             Ok(DownloadAdmission {
                 _fd: fd,
                 _slot: slot,
@@ -854,6 +967,48 @@ impl OfflineStore {
         self.publish(partial, header, || Ok(()), || ()).unwrap();
     }
 
+    fn open_track(
+        dir: &OwnedFd,
+        api: &Api,
+        session: &Session,
+        track_id: &str,
+    ) -> Result<(String, OpenedEntry), Error> {
+        let scope = Scope::new(api, session)?;
+        let name = scope.name(track_id)?;
+        let entry = open_entry_stamped(dir, &name, &scope)?;
+        if entry.header.track.id != track_id {
+            return Err(Error::Damaged);
+        }
+        Ok((name, entry))
+    }
+
+    fn bundled_artwork(
+        &self,
+        api: &Api,
+        session: &Session,
+        track_id: &str,
+        album_id: Option<&str>,
+    ) -> Option<crate::media::Artwork> {
+        let mode = session.network_changes();
+        // Like project_records, browse by descriptor and recheck by name.
+        // A thumbnail read must never cause a publisher's try-lock to fail.
+        let (name, entry) = Self::open_track(&self.root, api, session, track_id).ok()?;
+        if album_id.is_some_and(|id| id.is_empty() || id != entry.header.track.album_id) {
+            return None;
+        }
+        entry.supplemental.decode(
+            &entry.file,
+            &name,
+            entry.header.recording(),
+            || {
+                matches!(mode.has_changed(), Ok(false))
+                    && api.authenticated_account(session).is_ok()
+                    && current_entry(&self.root, &name, &entry.stat)
+            },
+            extras::decode_bundled_artwork,
+        )
+    }
+
     /// Read and verify one test record without a caller-owned cancellation fence.
     #[cfg(test)]
     pub fn read(
@@ -892,21 +1047,15 @@ impl OfflineStore {
             Ok::<_, Error>(())
         };
         check()?;
-        let scope = Scope::new(api, session)?;
-        let name = scope.name(track_id)?;
+        // Only pin the name during open; the descriptor survives unlink.
+        let (name, entry) = Self::open_track(&self.lock_dir(false)?, api, session, track_id)?;
         let OpenedEntry {
             mut file,
             header,
             offset,
             stat,
             supplemental,
-        } = {
-            let dir = self.lock_dir(false)?;
-            open_entry_stamped(&dir, &name, &scope)?
-        }; // Only pin the name during open; the descriptor survives unlink.
-        if header.track.id != track_id {
-            return Err(Error::Damaged);
-        }
+        } = entry;
         let actual_recording = header.recording();
         if recording.is_some_and(|expected| expected != actual_recording) {
             return Err(Error::RecordingChanged);
@@ -918,7 +1067,7 @@ impl OfflineStore {
             check()?;
             let chunk = &mut buffer[..remaining.min(IO_CHUNK as u64) as usize];
             if file.read_exact(chunk).is_err() {
-                self.retire_damaged(&name, &stat, check);
+                self.retire_damaged(&name, track_id, &stat, check);
                 return Err(Error::Damaged);
             }
             hash.update(chunk);
@@ -926,7 +1075,7 @@ impl OfflineStore {
         }
         check()?;
         if actual_recording.0.as_slice() != hash.finish().as_ref() {
-            self.retire_damaged(&name, &stat, check);
+            self.retire_damaged(&name, track_id, &stat, check);
             return Err(Error::Damaged);
         }
         check()?;
@@ -949,7 +1098,13 @@ impl OfflineStore {
         })
     }
 
-    fn retire_damaged(&self, name: &str, checked: &Stat, live: impl Fn() -> Result<(), Error>) {
+    fn retire_damaged(
+        &self,
+        name: &str,
+        track_id: &str,
+        checked: &Stat,
+        live: impl Fn() -> Result<(), Error>,
+    ) {
         // Remove only the exact corrupt publication, never a concurrent
         // replacement. Its absence is durable and permits a clean redownload.
         let result = (|| {
@@ -957,15 +1112,16 @@ impl OfflineStore {
             let removed = {
                 let _publication = crate::playlist_pin_store::PUBLICATION_GATE.lock().unwrap();
                 live()?;
-                let same = fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)
-                    .is_ok_and(|current| unchanged_entry(checked, &current));
+                let same = current_entry(&dir, name, checked);
                 if same {
                     storage(fs::unlinkat(&dir, name, AtFlags::empty()))?;
+                    remove_credits(&dir, name);
                 }
                 same
             };
             if removed {
                 storage(fs::fsync(&dir))?;
+                finish_update(dir, name, track_id, "");
             }
             Ok::<_, Error>(())
         })();
@@ -1030,9 +1186,7 @@ impl OfflineStore {
         let mut records = HashMap::new();
         for (name, download, before) in opened {
             live()?;
-            if fs::statat(&dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|after| unchanged_entry(&before, &after))
-            {
+            if current_entry(&dir, &name, &before) {
                 records.insert(download.item.id.clone(), download);
             }
         }
@@ -1072,7 +1226,9 @@ impl OfflineStore {
         api.authenticated_account(session)?;
         match fs::unlinkat(&dir, name.as_str(), AtFlags::empty()) {
             Ok(()) => {
+                remove_credits(&dir, &name);
                 storage(fs::fsync(&dir))?;
+                finish_update(dir, &name, track_id, "");
                 Ok(true)
             }
             Err(Errno::NOENT) => Ok(false),
@@ -1102,12 +1258,12 @@ impl OfflineStore {
 
     #[cfg(test)]
     fn admit(&self, name: &str) -> Result<OwnedFd, Error> {
-        self.admit_live(name, || Ok(()))
+        self.admit_live(Some(name), || Ok(()))
     }
 
     fn admit_live(
         &self,
-        name: &str,
+        new_download: Option<&str>,
         live: impl Fn() -> Result<(), Error>,
     ) -> Result<OwnedFd, Error> {
         live()?;
@@ -1131,7 +1287,11 @@ impl OfflineStore {
             Err(_) => return Err(Error::Storage),
         }
         live()?;
-        reject_existing(&dir, name)?;
+        if let Some(name) = new_download {
+            reject_existing(&dir, name)?;
+            // Discard any orphan left by an externally removed audio file.
+            remove_credits(&dir, name);
+        }
         live()?;
         Ok(admission)
     }
@@ -1146,7 +1306,9 @@ impl OfflineStore {
         while let Some(next) = iterator.next() {
             let next = storage(next)?;
             let name = next.file_name().to_str().map_err(|_| Error::Damaged)?;
-            if matches!(name, "." | ".." | LOCK | STAGE) {
+            if matches!(name, "." | ".." | LOCK | STAGE)
+                || name.strip_prefix(CREDITS).is_some_and(valid_key)
+            {
                 continue;
             }
             if !valid_key(name) {
@@ -1178,23 +1340,7 @@ impl OfflineStore {
         if header.bytes == 0 || header.bytes > i64::MAX as u64 - offset {
             return Err(Error::InvalidMedia);
         }
-        live()?;
-        let fd = storage(fs::openat(
-            self.root.as_ref(),
-            STAGE,
-            FILE_FLAGS | OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
-            PRIVATE_FILE,
-        ))?;
-        let partial = Stage {
-            dir: self.root.as_ref(),
-            published: false,
-        };
-        live()?;
-        if file_size(&storage(fs::fstat(&fd))?)? != 0 {
-            return Err(Error::Damaged);
-        }
-        live()?;
-        let mut file = File::from(fd);
+        let (mut file, partial) = self.start_stage(live)?;
         let magic = if supplemental.is_some() {
             MAGIC_WITH_EXTRAS
         } else {
@@ -1213,6 +1359,105 @@ impl OfflineStore {
             supplemental,
             hash: Context::new(&SHA256),
         })
+    }
+
+    fn start_stage(
+        &self,
+        live: impl Fn() -> Result<(), Error>,
+    ) -> Result<(File, Stage<'_>), Error> {
+        live()?;
+        let fd = storage(fs::openat(
+            self.root.as_ref(),
+            STAGE,
+            FILE_FLAGS | OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
+            PRIVATE_FILE,
+        ))?;
+        let partial = Stage {
+            dir: self.root.as_ref(),
+            published: false,
+        };
+        live()?;
+        if file_size(&storage(fs::fstat(&fd))?)? != 0 {
+            return Err(Error::Damaged);
+        }
+        live()?;
+        Ok((File::from(fd), partial))
+    }
+
+    // A pin can learn new links for a previously downloaded recording. Never
+    // rewrite its header, move audio, or invalidate a playing descriptor.
+    fn refresh_credits(
+        &self,
+        input: &PlaybackInput,
+        item: &Item,
+        live: impl Fn() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let saved = &input.item;
+        // A sparse manifest must not strip known links. Replace authored
+        // credits as a group, and never carry an owner across releases.
+        let authors = if item.artist_credits.iter().any(|a| segment_id(&a.id)) {
+            item
+        } else {
+            saved
+        };
+        let album = if item.album_id.is_empty() && !saved.album_id.is_empty() {
+            saved
+        } else {
+            item
+        };
+        let owner = if album.album_id == saved.album_id && album.album_artist.is_none() {
+            &saved.album_artist
+        } else {
+            &album.album_artist
+        };
+        if authors.artist_credits == saved.artist_credits
+            && owner == &saved.album_artist
+            && album.album_id == saved.album_id
+        {
+            return Ok(());
+        }
+        Track::validate_item(item)?;
+        let proof = input.source.saved_content().ok_or(Error::Damaged)?.proof;
+        if item.id != proof.track_id {
+            return Err(Error::InvalidTrack);
+        }
+        let update = CreditUpdate {
+            key: proof.name.clone(),
+            audio_hash: hex(&proof.recording.0),
+            artists: authors.artists.clone(),
+            artist_credits: authors.artist_credits.clone(),
+            album_artist: owner.clone(),
+            album_id: album.album_id.clone(),
+            album_name: album.album_name.clone(),
+        };
+        let json = serde_json::to_vec(&update).map_err(|_| Error::Storage)?;
+        if json.len() > MAX_HEADER {
+            return Err(Error::InvalidTrack);
+        }
+        let _admission = self.admit_live(None, &live)?;
+        let (mut file, mut partial) = self.start_stage(&live)?;
+        file.write_all(&json).map_err(write_error)?;
+        live()?;
+        file.sync_all().map_err(write_error)?;
+        live()?;
+        let dir = self.lock_dir(true)?;
+        {
+            let _publication = crate::playlist_pin_store::PUBLICATION_GATE.lock().unwrap();
+            live()?;
+            if !proof.current() {
+                return Err(Error::RecordingChanged);
+            }
+            storage(fs::renameat(
+                &dir,
+                STAGE,
+                &dir,
+                format!("{CREDITS}{}", proof.name),
+            ))?;
+            partial.published = true;
+        }
+        storage(fs::fsync(&dir))?;
+        finish_update(dir, &proof.name, &proof.track_id, &update.album_id);
+        Ok(())
     }
 
     fn publish(
@@ -1247,6 +1492,7 @@ impl OfflineStore {
             let _ = fs::fsync(&dir);
             return Err(storage_error(err));
         }
+        finish_update(dir, &name, &header.track.id, &header.track.album_id);
         Ok(header.download())
     }
 }
@@ -1677,6 +1923,52 @@ fn valid_artist_refs(
         && owner.is_none_or(valid_album_artist)
 }
 
+// Optional display metadata only. A missing, stale or damaged update must
+// never change which audio is playable or how its payload is verified.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CreditUpdate {
+    key: String,
+    audio_hash: String,
+    artists: String,
+    artist_credits: Vec<ArtistCredit>,
+    album_artist: Option<ArtistCredit>,
+    album_id: String,
+    album_name: String,
+}
+
+fn remove_credits(dir: &OwnedFd, name: &str) {
+    let _ = fs::unlinkat(dir, format!("{CREDITS}{name}"), AtFlags::empty());
+}
+
+fn read_credits(dir: &OwnedFd, name: &str, hash: &str) -> Option<CreditUpdate> {
+    let fd = fs::openat(
+        dir,
+        format!("{CREDITS}{name}"),
+        FILE_FLAGS | OFlags::RDONLY,
+        Mode::empty(),
+    )
+    .ok()?;
+    let size = file_size(&fs::fstat(&fd).ok()?).ok()?;
+    if !(1..=MAX_HEADER as u64).contains(&size) {
+        return None;
+    }
+    let mut json = vec![0; size as usize];
+    File::from(fd).read_exact(&mut json).ok()?;
+    let update: CreditUpdate = serde_json::from_slice(&json).ok()?;
+    (update.key == name
+        && update.audio_hash == hash
+        && valid_artist_refs(
+            &update.album_id,
+            &update.artist_credits,
+            update.album_artist.as_ref(),
+        )
+        && valid_text(&update.artists, 4096)
+        && valid_text(&update.album_name, 1024)
+        && (update.album_name.is_empty() || !update.album_name.trim().is_empty()))
+    .then_some(update)
+}
+
 fn open_entry(dir: &OwnedFd, name: &str, scope: &Scope) -> Result<(File, Header, u64), Error> {
     let OpenedEntry {
         file,
@@ -1719,7 +2011,7 @@ fn open_entry_stamped(dir: &OwnedFd, name: &str, scope: &Scope) -> Result<Opened
     }
     let mut json = vec![0; len];
     file.read_exact(&mut json).map_err(|_| Error::Damaged)?;
-    let header: Header = serde_json::from_slice(&json).map_err(|_| Error::Damaged)?;
+    let mut header: Header = serde_json::from_slice(&json).map_err(|_| Error::Damaged)?;
     if header.scope != scope.0
         || !header.track.valid()
         || !hex_digest(&header.audio_hash)
@@ -1740,6 +2032,13 @@ fn open_entry_stamped(dir: &OwnedFd, name: &str, scope: &Scope) -> Result<Opened
     } else {
         Trailer::Invalid
     };
+    if let Some(update) = read_credits(dir, name, &header.audio_hash) {
+        header.track.artists = update.artists;
+        header.track.artist_credits = update.artist_credits;
+        header.track.album_artist = update.album_artist;
+        header.track.album_id = update.album_id;
+        header.track.album_name = update.album_name;
+    }
     Ok(OpenedEntry {
         file,
         header,
@@ -1747,6 +2046,11 @@ fn open_entry_stamped(dir: &OwnedFd, name: &str, scope: &Scope) -> Result<Opened
         stat,
         supplemental,
     })
+}
+
+fn current_entry(dir: &OwnedFd, name: &str, before: &Stat) -> bool {
+    fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|after| unchanged_entry(before, &after))
 }
 
 // Verify the name still refers to the same unchanged file, even if it was
@@ -1895,6 +2199,165 @@ pub(crate) mod tests {
     fn api(url: &str) -> Api {
         Api::new(Origin::parse(url).unwrap()).unwrap()
     }
+
+    #[test]
+    fn bundled_artwork_requires_the_live_scope_and_exact_track_and_album() {
+        let fixture = Fixture::new();
+        let first = api("https://one.invalid");
+        let session = first.test_session();
+        let store = fixture.store();
+        let id = "track";
+        let audio: Vec<_> = wav_header(2).into_iter().chain([0; 2]).collect();
+        store.test_install_content(&first, &session, id, &audio);
+        let input = store.read(&first, &session, id).unwrap();
+        let mut item = input.item.clone();
+        item.album_id = "release".into();
+        store.refresh_credits(&input, &item, || Ok(())).unwrap();
+
+        let store = fixture.store();
+        let art = |album| store.bundled_artwork(&first, &session, id, album);
+        let writer = store.lock_dir(true).unwrap();
+        assert_eq!(art(None).unwrap().rgba, [40, 100, 255, 255]);
+        drop(writer);
+        session.set_offline(true);
+        assert!(art(Some("release")).is_some());
+        assert!(art(Some("other-release")).is_none());
+        assert!(
+            store
+                .bundled_artwork(&first, &session, "other", Some("release"))
+                .is_none()
+        );
+        let foreign = first.test_session_for(
+            "other-account",
+            std::time::Instant::now() + Duration::from_secs(60),
+        );
+        assert!(store.bundled_artwork(&first, &foreign, id, None).is_none());
+        let second = api("https://two.invalid");
+        assert!(
+            store
+                .bundled_artwork(&second, &second.test_session(), id, None)
+                .is_none()
+        );
+        session.retire_local_grant();
+        assert!(art(None).is_none());
+        assert!(download_scope(&first, &session).is_err());
+    }
+
+    #[test]
+    fn download_changes_target_only_committed_updates() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let api = api("https://one.invalid");
+        let session = api.test_session();
+        let scope = Scope::new(&api, &session).unwrap();
+        let id = "notification-fixture";
+        let key = scope.name(id).unwrap();
+        let mut changes = download_changes();
+        let mut expect_change = |album: &str| loop {
+            let change = changes.try_recv().expect("missing download change");
+            // Other fixture stores can publish in parallel in this process.
+            if change.track == id {
+                assert_eq!(change.scope, download_scope(&api, &session).unwrap());
+                assert_eq!(change.album, album);
+                break;
+            }
+        };
+        assert!(!store.remove(&api, &session, id).unwrap());
+        {
+            let _guard = store.admit(&key).unwrap();
+            let mut header = fixture_header(&scope, id, b"audio");
+            header.track.album_id = "original".into();
+            let mut stage = store.stage(header).unwrap();
+            stage.write(b"audio", || Ok(())).unwrap();
+            store
+                .publish(stage.partial, stage.header, || Ok(()), || ())
+                .unwrap();
+        }
+        expect_change("original");
+        let input = store.read(&api, &session, id).unwrap();
+        let mut item = input.item.clone();
+        store.refresh_credits(&input, &item, || Ok(())).unwrap();
+        item.album_id = "new".into();
+        store.refresh_credits(&input, &item, || Ok(())).unwrap();
+        expect_change("new");
+        assert!(store.remove(&api, &session, id).unwrap());
+        expect_change("");
+        install(&store, &scope, id, b"audio").unwrap();
+        expect_change("");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(fixture.root().join(key))
+            .unwrap();
+        file.seek(SeekFrom::End(-1)).unwrap();
+        file.write_all(b"!").unwrap();
+        assert!(matches!(
+            store.read(&api, &session, id),
+            Err(Error::Damaged)
+        ));
+        expect_change("");
+    }
+
+    #[test]
+    fn credit_refresh_preserves_playing_extras_and_cannot_follow_a_replacement() {
+        let fixture = Fixture::new();
+        let api = api("https://one.invalid");
+        let session = api.test_session();
+        let scope = Scope::new(&api, &session).unwrap();
+        let store = fixture.store();
+        let id = "track";
+        let audio: Vec<_> = wav_header(2).into_iter().chain([0; 2]).collect();
+        store.test_install_content(&api, &session, id, &audio);
+        let input = store.read(&api, &session, id).unwrap();
+        let playing = input.source.saved_content().unwrap();
+        let mut item = input.item.clone();
+        item.artist_credits.push(ArtistCredit {
+            id: "author".into(),
+            name: item.artists.clone(),
+        });
+        item.album_id = "release".into();
+        item.album_artist = Some(ArtistCredit {
+            id: "owner".into(),
+            name: "Album artist".into(),
+        });
+        store.refresh_credits(&input, &item, || Ok(())).unwrap();
+        assert!(playing.read(&api, &session).lyrics.is_some());
+        let reopened = fixture.store();
+        let records = reopened.project_records(&scope, None, || Ok(())).unwrap();
+        assert_eq!(records[id].item, item);
+        let current = reopened.read(&api, &session, id).unwrap();
+        reopened
+            .refresh_credits(&current, &input.item, || panic!("sparse manifest"))
+            .unwrap();
+        let path = fixture
+            .root()
+            .join(format!("{CREDITS}{}", scope.name(id).unwrap()));
+        let update = stdfs::read(&path).unwrap();
+        stdfs::write(&path, b"invalid").unwrap();
+        let fallback = reopened.read(&api, &session, id).unwrap();
+        assert_eq!(fallback.item, input.item);
+        assert_eq!(fixture_payload(fallback), audio);
+
+        assert!(store.remove(&api, &session, id).unwrap());
+        assert!(!path.exists());
+        install(&store, &scope, id, b"other recording").unwrap();
+        assert_eq!(
+            store.refresh_credits(&input, &item, || Ok(())),
+            Err(Error::RecordingChanged)
+        );
+        assert!(!path.exists());
+        OpenOptions::new()
+            .create_new(true)
+            .mode(0o600)
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&update)
+            .unwrap();
+        let replacement = store.read(&api, &session, id).unwrap();
+        assert!(replacement.item.album_artist.is_none());
+        assert_eq!(fixture_payload(replacement), b"other recording");
+    }
+
     #[test]
     fn downloaded_album_artist_and_authored_id_survive_cold_header_reload() {
         let owner = ArtistCredit {
@@ -2243,6 +2706,48 @@ pub(crate) mod tests {
         file.write_all(&json).unwrap();
         file.set_len((PREFIX_BYTES + json.len()) as u64 + bytes)
             .unwrap();
+    }
+
+    #[test]
+    fn bundled_artwork_skips_sparse_audio_but_verifies_the_scoped_trailer() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let api = api("https://one.invalid");
+        let session = api.test_session();
+        let scope = Scope::new(&api, &session).unwrap();
+        let id = "huge";
+        let key = scope.name(id).unwrap();
+        // A 16 GiB hole with an intentionally wrong audio digest. Browsing
+        // must read the frame by offset, without running playback verification.
+        write_sparse_entry(
+            &fixture.root(),
+            &scope,
+            id,
+            16 * 1024_u64.pow(3),
+            &"0".repeat(64),
+        );
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(fixture.root().join(&key))
+            .unwrap();
+        let art = || store.bundled_artwork(&api, &session, id, None);
+        assert!(art().is_none());
+        file.write_all_at(MAGIC_WITH_EXTRAS, 0).unwrap();
+        let recording = Recording::fixture();
+        let body = serde_json::to_vec(&extras::tests::content(id)).unwrap();
+        let end = file.seek(SeekFrom::End(0)).unwrap();
+        file.write_all(&recording.0).unwrap();
+        file.write_all(supplemental_digest(&key, recording, &body).as_ref())
+            .unwrap();
+        file.write_all(&body).unwrap();
+        assert_eq!(art().unwrap().rgba, [40, 100, 255, 255]);
+
+        // Even a well-formed frame from a track with the same recording fails.
+        let other = scope.name("other").unwrap();
+        let digest = supplemental_digest(&other, recording, &body);
+        file.write_all_at(digest.as_ref(), end + 32).unwrap();
+        assert!(art().is_none());
+        assert!(fixture.root().join(key).exists());
     }
 
     #[tokio::test]
@@ -2995,6 +3500,7 @@ pub(crate) mod tests {
         ));
         let write = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         write.write_all_at(frame, audio_end as u64).unwrap(); // stale frame from the first recording
+        assert!(store.bundled_artwork(&api, &session, id, None).is_none());
         let wrong = store.read(&api, &session, id).unwrap();
         assert!(
             wrong
@@ -3009,6 +3515,7 @@ pub(crate) mod tests {
 
         for trailing in [0, FRAME_PREFIX - 1, MAX_BUNDLE + FRAME_PREFIX + 1] {
             write.set_len((audio_end + trailing) as u64).unwrap();
+            assert!(store.bundled_artwork(&api, &session, id, None).is_none());
             let input = store.read(&api, &session, id).unwrap();
             let extras = input.source.saved_content().unwrap().read(&api, &session);
             assert!(extras.waveform.is_none());

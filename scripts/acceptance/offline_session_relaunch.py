@@ -173,10 +173,11 @@ def run_secret_helper(path, seed_origin=None):
                 ss.require(False)
             ss.require(isinstance(value, dict))
             mode = "online"
-            if value.get("format") == "local-v1":
+            if value.get("format") in ("local-v1", "local-online-v1"):
                 ss.require(set(value) == {"format", "credential", "username", "role"}
                            and value["username"] == SEEDED_USER and value["role"] == "user")
-                value, mode = value["credential"], "offline"
+                mode = "offline" if value["format"] == "local-v1" else "online"
+                value = value["credential"]
             ss.require(isinstance(value, dict) and set(value) == {"origin", "accountId", "cookie"}
                        and value["origin"].startswith("http://127.0.0.1:")
                        and value["accountId"] == SEEDED_ACCOUNT
@@ -389,12 +390,13 @@ def scenarios(binary, root, env, ready, receipt, keyring, pixels, mcp_port=0):
         if remember:
             wait("committed explicit offline grant", lambda: active_mode("offline"))
 
-    def offline_settings(window):
+    def offline_settings(window, *, capture=False):
         window.click("Settings")
         window.title("Settings")
         window.click("Account")
         window.title(ready["username"])
-        window.click("Player & device")
+        if capture and pixels:
+            window.pixels("01-cold-offline-account")
         window.reveal_connection()
         window.find("Go online", roles=("Button",))
         window.absent("Work offline", roles=("Button",))
@@ -422,12 +424,10 @@ def scenarios(binary, root, env, ready, receipt, keyring, pixels, mcp_port=0):
 
     mark, keys = len(receipt.events()), keyring()
     with launch() as window:
-        offline_settings(window)
+        offline_settings(window, capture=True)
         window.absent("Sign in", roles=("Button",))
         check(keyring() == keys + ["lookup"], "cold offline admission did not read exactly one active item")
-        if pixels:
-            window.pixels("01-cold-offline-account")
-        window.open_saved()
+        window.saved_tab()
         window.absent("Offline mode", roles=("Text",))
         window.find(f"Play track: {wire_ui.TRACK_NAME}", roles=("Button",))
         if pixels:
@@ -557,14 +557,13 @@ def seeded_offline(binary, root, env, origin, receipt, keyring, pixels, mcp_port
         window.title("Settings")
         window.click("Account")
         window.title(SEEDED_USER)
-        window.click("Player & device")
+        if pixels:
+            window.pixels("01-seeded-cold-offline-account")
         window.reveal_connection()
         window.find("Go online", roles=("Button",))
         window.absent("Sign in", roles=("Button",))
         window.absent("Work offline", roles=("Button",))
         check(keyring() == ["lookup"], "cold seeded launch did not read exactly one active grant")
-        if pixels:
-            window.pixels("01-seeded-cold-offline-account")
         window.open_section("History")
         window.find(f"Play track: {wire_ui.TRACK_NAME}", roles=("Button",))
         window.open_playlist("Unopened Mix")

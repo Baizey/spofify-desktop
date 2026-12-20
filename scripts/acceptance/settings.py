@@ -20,17 +20,14 @@ from tempfile import TemporaryDirectory
 
 sys.dont_write_bytecode = True
 from fixture import Failure, check, private_env
-from native import ESCAPE, RETURN, bounds, desktop, element_id, element_type, verify, wait
+from native import (CUSTOMIZATION, ESCAPE, OFFLINE_SWITCH, RETURN, SAVED, bounds,
+                    desktop, element_id, element_type, verify, wait)
 
 
 TYPICAL, WIDE, MINIMUM = (1280, 800), (1740, 920), (480, 440)
-PLAYER = "Player & device"
-SAVED = "Saved offline"
-TABS = (PLAYER, "Account", SAVED)
-PANELS = ("Seekbar style", "This device")
-DEVICE = ("Work offline", "Manage downloads")
+TABS = (CUSTOMIZATION, "Account", SAVED)
+STORAGE = r"12 downloads · 164\.7 MiB"
 STYLES = ("Plain", "Capsule bars", "Ribbon", "Threaded ribbon", "Intensity", "Sparse peaks")
-ACTIONS = (*TABS, *STYLES, "Crossfade", *DEVICE)
 RETIRED_COPY = (r"Density|Compact|Standard|Large|Appearance on this device|Theme|Dark|Light|Reset display defaults|"
                 r".*\b(?:palette|colors)\b.*|Up to 5 seconds · This device")
 FOCUS_GOLD = bytes.fromhex("dfbd78")
@@ -135,40 +132,52 @@ class View:
         actual = tuple(bool(element.get(key)) for key in ("accessibleEnabled", "accessibleCheckable", "accessibleChecked"))
         check(actual == (True, True, checked), f"wrong enabled/checkable/checked state for {name}: {actual}")
 
-    def geometry(self):
-        roles = {name: "Groupbox" for name in PANELS} | {name: "Button" for name in ACTIONS}
+    def geometry(self, *, saved=False, empty=False):
+        panel = "This device" if saved else "Seekbar style"
+        controls = ("Work offline",) if saved else (*STYLES, "Crossfade")
+        actions = (*TABS, *controls)
+        roles = {panel: "Groupbox"} | {name: "Button" for name in actions}
+        if saved:
+            storage = "0 downloads · 0 B" if empty else STORAGE
+            roles[storage] = "Text"
         boxes, unexpected = {}, set()
         for elements, page_y in self.scan():
             unexpected.update(e.get("accessibleLabel") or "<unnamed>" for e in elements
                               if self.window.matches(e, RETIRED_COPY) or
-                              (e.get("accessibleRole") == "Button" and
-                               not any(self.window.matches(e, name) for name in ACTIONS)))
+                              (e.get("accessibleRole") in ("Button", "Groupbox") and
+                               not any(self.window.matches(e, name) for name in roles)))
             for name, role in roles.items():
                 match = self.find(name, role, elements)
                 if match:
                     x, y, r, b = bounds(match)
-                    boxes[name] = x, y - page_y, r, b - page_y
+                    box = x, y - page_y, r, b - page_y
+                    check(name not in boxes or all(abs(a - b) <= 1 for a, b in zip(boxes[name], box)),
+                          f"duplicate or moving Settings element: {name}")
+                    boxes[name] = box
         self.scroll(1600)
         check(not unexpected, f"unexpected Settings controls or copy: {sorted(unexpected)}")
         check(len(boxes) == len(roles), f"missing Settings groups or controls: {sorted(roles.keys() - boxes.keys())}")
-        gallery, device = (boxes[panel] for panel in PANELS)
-        check(abs(gallery[0] - device[0]) <= 1 and abs(gallery[2] - device[2]) <= 1 and
-              gallery[3] < device[1], "This device must align with and follow the gallery")
-        for panel, names in zip(PANELS, ((*STYLES, "Crossfade"), DEVICE)):
-            for name in names:
-                check(contained(boxes[panel], boxes[name]), f"{name} is outside the {panel} panel")
-        columns = len({round(boxes[name][0]) for name in STYLES})
-        check(columns == (3 if gallery[2] - gallery[0] >= 600 else 2 if gallery[2] - gallery[0] >= 396 else 1),
-              f"unexpected number of style columns: {columns}")
+        group = boxes[panel]
+        width = group[2] - group[0]
+        check(group[1] > boxes[SAVED][3], f"{panel} overlaps the Settings tabs")
+        for name in controls:
+            check(contained(group, boxes[name]), f"{name} is outside the {panel} panel")
+        if saved:
+            check(contained(group, boxes[storage]) and boxes[storage][1] > boxes["Work offline"][3],
+                  "Music storage must follow Connection in This device")
+        else:
+            columns = len({round(boxes[name][0]) for name in STYLES})
+            check(columns == (3 if width >= 600 else 2 if width >= 396 else 1),
+                  f"unexpected number of style columns: {columns}")
         left, _, right, _ = self.viewport()
         previous = []
-        for name in ACTIONS:
+        for name in actions:
             x, y, r, b = boxes[name]
             check(left <= x < r <= right and r - x >= 40 and b - y >= 32, f"clipped or undersized control: {name}")
             for other, (a, c, d, e) in previous:
                 check(r <= a + 1 or d <= x + 1 or b <= c + 1 or e <= y + 1, f"controls overlap: {other} and {name}")
             previous.append((name, boxes[name]))
-        return gallery[2] - gallery[0]
+        return width
 
     def version(self):
         self.scroll(1600)
@@ -220,8 +229,7 @@ class View:
 
 def layouts(view):
     resize(view.window, TYPICAL)
-    view.locate(r"12 downloads · 164\.7 MiB", "Text")
-    view.state(PLAYER, checked=True)
+    view.state(CUSTOMIZATION, checked=True)
     view.state("Account")
     view.state(SAVED)
     view.state("Capsule bars", checked=True)
@@ -232,7 +240,7 @@ def layouts(view):
         view.scroll(1600)
         view.window.pixels(name, size[0])
         if size == MINIMUM:
-            check(not view.fully_visible("Manage downloads"), "expected downloads below the fold")
+            check(not view.fully_visible("Crossfade"), "expected Crossfade below the fold")
         measured = view.geometry()
         if size == TYPICAL:
             typical_width = measured
@@ -250,16 +258,36 @@ def layouts(view):
               "two tokens expanded together")
         view.scroll(1600)
         view.window.pixels(name + "-account", size[0])
+        view.window.absent(OFFLINE_SWITCH, roles=("Button",))
         view.click(SAVED)
-        view.window.section("Settings")
+        view.window.saved_tab()
+        view.window.back_control(enabled=True)
         view.state(SAVED, checked=True)
         view.state("Account")
-        view.state(PLAYER)
+        view.state(CUSTOMIZATION)
         view.selected_mint(SAVED)
-        check(not view.find("Sign out") and not view.find("Plain"), "another Settings panel remained on Saved offline")
+        view.geometry(saved=True)
         view.window.pixels(name + "-saved", size[0])
-        view.click(PLAYER)
-        view.state(PLAYER, checked=True)
+        if size == MINIMUM:
+            view.window.reveal_connection()
+            view.visible("Work offline")
+            view.click("Work offline")
+            view.visible("Go online")
+            view.reveal(STORAGE, "Text")
+            view.window.pixels(name + "-device", size[0])
+            view.click("Go online")
+            view.visible("Work offline")
+        row = view.window.reveal_saved_button("Open Synthetic Mix")
+        if size == MINIMUM:
+            view.window.pixels(name + "-listing", size[0])
+        view.window.click_element(row)
+        view.window.title("Synthetic Mix")
+        check(not view.root(), "Settings stayed mounted on a saved collection")
+        view.window.key(ESCAPE)
+        view.window.saved_tab()
+        view.window.click_element(view.window.back_control(enabled=True))
+        view.window.settings_tab(CUSTOMIZATION)
+        view.window.back_control(enabled=False)
         view.state("Capsule bars", checked=True)
     print("PASS Settings hierarchy and adaptive geometry at all widths", flush=True)
 
@@ -270,20 +298,25 @@ def keyboard(view):
     view.scroll(1600)
     for _ in range(16):
         window.key("\t")
-        if view.focused(PLAYER):
+        if view.focused(CUSTOMIZATION):
             break
     else:
-        raise Failure("Tab never visibly focused Player & device from the Settings rail")
+        raise Failure("Tab never visibly focused Customization from the Settings rail")
     view.tab("Account")
     view.tab(SAVED)
     window.key(RETURN)
     view.state(SAVED, checked=True)
     check(view.focused(SAVED), "Saved offline activation lost keyboard focus")
+    before = bounds(view.root())[1]
+    view.tab("Work offline")
+    check(bounds(view.root())[1] < before, "Tab to Work offline did not scroll Settings")
+    window.pixels("04-minimum-connection-focus", MINIMUM[0])
+    view.tab(SAVED, backwards=True)
     view.tab("Account", backwards=True)
     window.key(RETURN)
     view.state("Account", checked=True)
     check(view.focused("Account"), "switching from Saved offline to Account lost keyboard focus")
-    view.tab(PLAYER, backwards=True)
+    view.tab(CUSTOMIZATION, backwards=True)
     window.key(RETURN)
     view.tab("Account")
     view.tab(SAVED)
@@ -300,11 +333,9 @@ def keyboard(view):
     view.state("Crossfade", checked=True)
     window.key(" ")
     view.state("Crossfade")
-    for name in DEVICE:
-        view.tab(name)
-    check(bounds(view.root())[1] < before, "Tab to downloads did not scroll Settings")
-    window.pixels("05-minimum-downloads-focus", MINIMUM[0])
-    for name in ("Work offline", "Crossfade", *reversed(STYLES), SAVED, "Account"):
+    check(bounds(view.root())[1] < before, "Tab to Crossfade did not scroll Settings")
+    window.pixels("05-minimum-crossfade-focus", MINIMUM[0])
+    for name in (*reversed(STYLES), SAVED, "Account"):
         view.tab(name, backwards=True)
     window.key(RETURN)
     view.state("Account", checked=True)
@@ -320,9 +351,7 @@ def keyboard(view):
     view.locate("Token name", "TextInput")
     window.key(ESCAPE)
     view.state("Account", checked=True)
-    view.click(PLAYER)
-    window.reveal_connection()
-    view.visible("Work offline")
+    view.click(CUSTOMIZATION)
     print("PASS forward/backward Tab, offscreen reveal, visible focus and seekbar selection", flush=True)
 
 
@@ -331,16 +360,16 @@ def wheel(view):
     top = bounds(view.root())[1]
     view.click("Plain")
     check(view.focused("Plain"), "could not establish visible Plain focus before wheel test")
-    for name in (*STYLES[1:], "Crossfade", *DEVICE):
+    for name in (*STYLES[1:], "Crossfade"):
         view.tab(name)
     before = bounds(view.root())[1]
     view.scroll(1600)
     after = bounds(view.root())[1]
     view.window.pixels("06-minimum-wheel-top", MINIMUM[0])
-    check(before < after and abs(after - top) <= 1 and view.find(PLAYER) and
-          not view.fully_visible("Manage downloads"),
-          f"large wheel did not reach the tabs from focused downloads (Settings y: {before:g} → {after:g}, top {top:g})")
-    print(f"PASS compact wheel +1600 from focused downloads (Settings y: {before:g} → {after:g})", flush=True)
+    check(before < after and abs(after - top) <= 1 and view.find(CUSTOMIZATION) and
+          not view.fully_visible("Crossfade"),
+          f"large wheel did not reach the tabs from focused Crossfade (Settings y: {before:g} → {after:g}, top {top:g})")
+    print(f"PASS compact wheel +1600 from focused Crossfade (Settings y: {before:g} → {after:g})", flush=True)
 
 
 def controls(view):
@@ -355,26 +384,31 @@ def controls(view):
         view.click(style)
         for name in STYLES:
             view.state(name, checked=name == style)
-    view.click("Manage downloads")
+    view.click(SAVED)
     window.section("Settings")
-    window.absent("Downloads", roles=("Button",))
+    window.absent("Downloads|Manage downloads", roles=("Button",))
     view.state(SAVED, checked=True)
-    window.title("Nothing saved yet")
+    view.visible(STORAGE, "Text")
     window.back_control(enabled=True)
     window.key(ESCAPE)
-    view.state(PLAYER, checked=True)
+    view.state(CUSTOMIZATION, checked=True)
     window.back_control(enabled=False)
     view.version()
+    window.reveal_connection()
     view.click("Work offline")
+    view.state(SAVED, checked=True)
     view.locate("Offline", "Text")
     view.click("Account")
     check(not view.locate("New token").get("accessibleEnabled"), "MCP token creation available offline")
     check(not view.find("Home dashboard"), "offline tab retained an account token")
-    view.click(PLAYER)
+    view.click(SAVED)
     view.scroll(1600)
     window.pixels("07-typical-offline", TYPICAL[0])
     view.click("Go online")
+    view.state(SAVED, checked=True)
     view.locate("Online", "Text")
+    view.click(CUSTOMIZATION)
+    window.back_control(enabled=False)
     view.state("Crossfade", checked=True)
     view.state("Sparse peaks", checked=True)
     view.click("Account")
@@ -386,11 +420,14 @@ def controls(view):
 
 def recovery(view, *, unavailable=False):
     resize(view.window, TYPICAL)
+    view.click(SAVED)
     status = "Offline" if unavailable else "Reconnecting…"
     view.locate(status, "Text")
     view.locate("Downloaded music only", "Text")
     check(not view.find("Go online"), "automatic offline shows a manual-only action")
-    view.geometry()
+    view.geometry(saved=True, empty=unavailable)
+    if unavailable:
+        view.window.title("Nothing saved yet")
     name = "10-typical-offline-unavailable" if unavailable else "09-typical-reconnecting"
     view.window.pixels(name, TYPICAL[0])
     if not unavailable:

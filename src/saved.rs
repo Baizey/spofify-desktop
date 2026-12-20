@@ -77,20 +77,6 @@ pub(crate) async fn inventory(access: &Access) -> Result<HashMap<String, Downloa
         .map_err(error)
 }
 
-pub async fn storage_summary(access: &Access) -> Result<String, ApiError> {
-    let (api, session) = (access.api.clone(), access.session.clone());
-    let (count, bytes) = tokio::task::spawn_blocking(move || {
-        let rows = match OfflineStore::open_existing().map_err(error)? {
-            Some(store) => store.list(&api, &session).map_err(error)?,
-            None => Vec::new(),
-        };
-        Ok::<_, ApiError>((rows.len(), rows.iter().map(|row| row.bytes).sum::<u64>()))
-    })
-    .await
-    .map_err(|_| STORAGE)??;
-    Ok(storage_label(count, bytes))
-}
-
 fn storage_label(count: usize, bytes: u64) -> String {
     let size = if bytes >= 1024 * 1024 {
         format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
@@ -105,6 +91,7 @@ fn storage_label(count: usize, bytes: u64) -> String {
 
 pub async fn page(access: &Access) -> Result<Page, ApiError> {
     let mut items: Vec<_> = inventory(access).await?.into_values().collect();
+    let summary = storage_label(items.len(), items.iter().map(|item| item.bytes).sum());
     items.sort_unstable_by(|a, b| {
         a.item
             .name
@@ -135,6 +122,7 @@ pub async fn page(access: &Access) -> Result<Page, ApiError> {
         .collect::<Vec<_>>();
     Ok(Page {
         title: "Downloads".into(),
+        storage_label: Some(summary),
         kind: "offline".into(),
         total: Some(rows.len() as u64),
         rows,
@@ -300,7 +288,7 @@ fn saved_playback_context(context: &Option<LocalContext>, page: &Page) -> Option
         .as_ref()
         .zip(page.playlist_membership_revision)
     {
-        let kind = match pin.kind {
+        let kind = match pin.kind.playlist()? {
             crate::api::library::PlaylistKind::Manual => ContextKind::Playlist,
             crate::api::library::PlaylistKind::Derived => ContextKind::Derived,
         };

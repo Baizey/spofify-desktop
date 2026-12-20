@@ -1,35 +1,7 @@
 import { Action, Caption, Cover, Divider, Field, Theme } from "theme.slint";
 import { OverflowMenu } from "overflow-menu.slint";
-
-// A short, input-transparent label for the one icon-only command. Unlike a
-// pointer-position tooltip, it stays under its own control for keyboard and hover.
-component OfflineActionHint inherits Rectangle {
-    in property <string> text;
-    in property <bool> active;
-    in property <length> guide-left;
-    in property <length> guide-right;
-    in property <length> anchor-width;
-    in property <length> anchor-height;
-    property <bool> ready;
-    changed active => { self.ready = false; }
-    changed text => { self.ready = false; }
-    Timer {
-        interval: 550ms;
-        running: root.active && !root.ready;
-        triggered => { root.ready = true; }
-    }
-    x: clamp((root.anchor-width - self.width) / 2, root.guide-left, max(root.guide-left, root.guide-right - self.width));
-    y: root.anchor-height + 5px;
-    width: label.preferred-width + 16px;
-    height: 26px;
-    visible: root.active && root.ready;
-    background: Theme.raised;
-    border-radius: 5px;
-    border-width: 1px;
-    border-color: Theme.line;
-    accessible-role: none;
-    label := Caption { x: 8px; width: parent.width - 16px; height: parent.height; text: root.text; color: Theme.text; }
-}
+import { OfflineButton } from "offline-button.slint";
+import { PlaylistListOffline } from "playlist-list-offline.slint";
 
 export component PlaylistDetailHeader inherits Rectangle {
     in property <bool> active;
@@ -51,6 +23,7 @@ export component PlaylistDetailHeader inherits Rectangle {
     in property <string> remove-action;
     in property <bool> saved;
     in property <string> offline-feedback;
+    in property <PlaylistListOffline> offline-mark;
     in property <string> status;
     in property <bool> error;
     in property <bool> loading;
@@ -66,8 +39,7 @@ export component PlaylistDetailHeader inherits Rectangle {
     callback find-changed();
     callback find-accepted();
     changed form-resume => {
-        if root.form-return == root.save-command && root.save-command != "" { offline.take-focus(); }
-        else if root.form-return == "rename" || root.form-return == "delete" || root.form-return == "rules" { menu.take-focus(); }
+        if root.form-return == "rename" || root.form-return == "delete" || root.form-return == "rules" { menu.take-focus(); }
     }
     public function focus-add-songs() { if root.add-songs { add.take-focus(); } }
     public function focus-order() { menu.take-focus(); }
@@ -76,8 +48,7 @@ export component PlaylistDetailHeader inherits Rectangle {
         root.finding = false; root.query = "";
         find.take-focus(); root.find-changed(); return true;
     }
-    private property <string> save-command: offline-action != "" ? offline-action : remove-action == "unpin-playlist" || remove-action == "remove" ? remove-action : "";
-    private property <string> save-name: save-command == "remove" ? "Remove from Saved" : save-command == "unpin-playlist" ? "Remove offline save" : "Save offline";
+    private property <string> save-command: offline-action != "" ? offline-action : remove-action == "delete" ? "" : remove-action;
     private property <bool> panoramic: root.banner.width > 0;
     private property <bool> short: root.viewport-height < 350px;
     private property <bool> narrow: root.width < 630px;
@@ -172,14 +143,10 @@ export component PlaylistDetailHeader inherits Rectangle {
                 accessible-label: "Add to queue"; width: root.narrow ? row.side : 144px; height: row.size;
                 click-scope: root.click-scope; clicked => { root.command("queue"); }
             }
-            offline := Action {
-                visible: root.save-command != ""; enabled: root.active && self.visible;
-                icon: root.saved ? "downloaded" : "↓"; width: self.visible ? row.side : 0px; height: row.size;
-                selected: root.saved; quiet: true; accessible-label: root.save-name;
-                accessible-description: root.saved ? "Saved on this device" : "";
-                accessible-checkable: root.save-command != "remove"; accessible-checked: root.saved;
-                click-scope: root.click-scope + "|" + root.save-command;
-                clicked => { root.command(root.save-command); }
+            if root.save-command != "": offline := OfflineButton {
+                height: row.size; enabled: root.active; scope: root.click-scope;
+                offline-action: root.save-command; saved: root.saved; offline-mark: root.offline-mark;
+                clicked => { root.command(self.offline-action); }
             }
             if root.scroll > hero.height && root.width >= 700px: Caption {
                 text: root.title; min-width: 0px; horizontal-stretch: 1;
@@ -239,11 +206,5 @@ export component PlaylistDetailHeader inherits Rectangle {
             }
         }
         Divider { x: root.inset; y: parent.height - 1px; width: parent.width - 2 * self.x; }
-        OfflineActionHint {
-            text: root.save-name; active: root.active && offline.visible && (offline.has-hover || (offline.focus-visible && !offline.pointer-focused));
-            // Anchor relative to the toolbar, outside the row's layout pass.
-            guide-left: 0px; guide-right: parent.width;
-            anchor-width: 2 * (row.x + offline.x) + offline.width; anchor-height: row.y + offline.y + offline.height;
-        }
     }
 }

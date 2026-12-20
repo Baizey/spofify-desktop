@@ -44,6 +44,11 @@ impl<'a> ExtrasWire<'a> {
         }
         serde_json::from_slice(body).ok()
     }
+
+    fn artwork(&self) -> Option<Artwork> {
+        let (wire, body) = saved_artwork(self.artwork?)?;
+        decode_artwork(&wire.content_type, &body).ok()
+    }
 }
 
 #[derive(Serialize)]
@@ -74,6 +79,10 @@ pub(crate) fn retain_extras(body: &[u8], id: &str) -> Option<Vec<u8>> {
     (body.len() <= MAX_BUNDLE).then_some(body)
 }
 
+pub(crate) fn decode_bundled_artwork(body: &[u8]) -> Option<Artwork> {
+    ExtrasWire::parse(body)?.artwork()
+}
+
 pub(crate) fn decode_extras(body: &[u8], id: &str) -> SavedExtras {
     let Some(wire) = ExtrasWire::parse(body) else {
         return SavedExtras::default();
@@ -85,10 +94,7 @@ pub(crate) fn decode_extras(body: &[u8], id: &str) -> SavedExtras {
             .lyrics
             .and_then(|raw| saved_lyrics(raw, id))
             .map(Lyrics::from),
-        artwork: wire
-            .artwork
-            .and_then(saved_artwork)
-            .and_then(|(wire, body)| decode_artwork(&wire.content_type, &body).ok()),
+        artwork: wire.artwork(),
     }
 }
 
@@ -183,6 +189,7 @@ pub(crate) mod tests {
             );
             assert_eq!(decoded.lyrics.unwrap().lines[1].start_ms, 500);
             let artwork = decoded.artwork.unwrap();
+            assert_eq!(decode_bundled_artwork(&body).unwrap().rgba, artwork.rgba);
             assert_eq!(
                 (artwork.width, artwork.height, artwork.rgba.len()),
                 (1, 1, 4)
@@ -244,6 +251,7 @@ pub(crate) mod tests {
         assert!(decoded.waveform.is_none());
         assert!(decoded.lyrics.is_some());
         value["artwork"]["base64"] = json!(STANDARD.encode(vec![0; MAX_SAVED_ARTWORK + 1]));
+        assert!(decode_bundled_artwork(&value.to_vec()).is_none());
         assert!(decode_extras(&value.to_vec(), "id").artwork.is_none());
         let cover = artwork("image/png", image::ImageFormat::Png);
         value["artwork"] = json!([cover["contentType"], cover["base64"]]);

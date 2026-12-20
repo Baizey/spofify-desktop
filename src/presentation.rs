@@ -148,7 +148,14 @@ pub(crate) async fn scope_changed(rx: &mut AccessRx, previous: Option<&Account>)
         tokio::select! {
             result = updated => result.is_ok(),
             _ = net.wait_for(|n| *n != a.network) => true,
-            _ = session_ended(&a.session) => true,
+            // A cold grant has no live network credential. It can still read
+            // local media until revocation, just like a session that expired
+            // while manually offline. Network changes are fenced above.
+            _ = async {
+                while a.session.can_access_local() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            } => true,
         }
     } else {
         updated.await.is_ok()
@@ -305,7 +312,7 @@ impl LyricDemand {
     }
 }
 
-fn live_details(ui: &AppWindow) -> bool {
+pub(crate) fn live_details(ui: &AppWindow) -> bool {
     // A selected private queue can be paused or verifying a saved input while
     // the account is online. Track-ID network details are not proof for it.
     !ui.get_local_mode() && !ui.get_local_playback()
@@ -361,6 +368,7 @@ pub(crate) fn install(
     ui: &AppWindow,
     access: AccessRx,
     playback: PlaybackRx,
+    covers: crate::artwork::Requests,
     epoch: Arc<AtomicU64>,
     seek: impl Fn(&AppWindow, String, LyricSnapshot, i32) + 'static,
 ) -> Presentation {
@@ -433,6 +441,7 @@ pub(crate) fn install(
                 ui.set_lyrics_status(Default::default());
             }
             if update_demand(&tx, next) {
+                crate::artwork::preview_current(&ui, &access, &covers);
                 ui.set_download_rail(Default::default());
             }
         });
@@ -657,12 +666,18 @@ async fn load_saved(
 ) {
     let account = &media.delivery.account;
     let duration = saved.duration;
-    let api = account.api.clone();
-    let session = account.session.clone();
+    let reader = account.clone();
+    let track = media.request.track.clone();
     let content = saved.content.clone();
-    let extras = saved_disk(move || content.read(&api, &session))
-        .await
-        .unwrap_or_default();
+    let extras = saved_disk(move || {
+        let mut extras = content.read(&reader.api, &reader.session);
+        if extras.artwork.is_none() {
+            extras.artwork = crate::artwork::saved_fallback(&reader, &track);
+        }
+        extras
+    })
+    .await
+    .unwrap_or_default();
     let missing = extras.waveform.is_none()
         && media.request.live_details
         && !account.offline
@@ -776,7 +791,7 @@ async fn load_media(media: &MediaDelivery) -> &'static str {
     let (art, waveform) = tokio::join!(
         async {
             read_with_backoff(
-                async || media::artwork(&account.api, &account.session, id).await,
+                async || crate::artwork::player(account, id).await,
                 retry_artwork_or_waveform,
             )
             .await
@@ -1764,6 +1779,32 @@ mod tests {
         assert_eq!(plain.attribution, "Lyrics source: Fixture");
         let position = displayed_lyric_position(lyric_model(plain.lines), 1.5, 2.0);
         assert_eq!((position.current, position.played), (-1, -1));
+    }
+
+    #[tokio::test]
+    async fn expired_offline_credentials_do_not_cancel_local_media_but_revocation_does() {
+        let api = Arc::new(Api::new(Origin::parse("https://example.invalid").unwrap()).unwrap());
+        let session = api.test_session();
+        session.set_offline(true);
+        session.test_expire_without_revoking();
+        let (_tx, mut rx) = watch::channel(Some(Access {
+            epoch: 7,
+            api,
+            session: session.clone(),
+            offline: true,
+            personal: Default::default(),
+        }));
+        let account = Account::current(&rx).unwrap();
+        assert!(session.is_expired());
+        let change = scope_changed(&mut rx, Some(&account));
+        tokio::pin!(change);
+        assert!(futures_util::poll!(&mut change).is_pending());
+        session.retire_local_grant();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), change)
+                .await
+                .unwrap()
+        );
     }
 
     #[test]

@@ -54,7 +54,7 @@ impl Sidebar {
         })
     }
 
-    fn actions(&self, row: &pages::Row, pinned: bool) -> Vec<&'static str> {
+    fn actions(&self, row: &pages::Row, pinned: PinState) -> Vec<&'static str> {
         row_actions(&self.page, row, !self.online, self.online, pinned)
     }
 
@@ -124,7 +124,7 @@ impl Sidebar {
                 item.title = row.title.as_str().into();
                 item.count = row.subtitle.as_str().into();
                 item.offline = playlist_list_offline(pin);
-                self.actions(row, pin.is_some())
+                self.actions(row, PinState::of(pin))
             };
             if editable {
                 actions.extend(["reorder", "move-to"]);
@@ -273,7 +273,7 @@ impl Browser {
         }
         let pins = PinDisplay::new(&self.pin_view, Some(access));
         let pin = pins.row(row);
-        if !sidebar.actions(row, pin.is_some()).contains(&op) {
+        if !sidebar.actions(row, PinState::of(pin)).contains(&op) {
             return;
         }
         if op == "queue" {
@@ -284,10 +284,8 @@ impl Browser {
             }
             return;
         }
-        if let Some(pin) = pin.filter(|_| op == "unpin-playlist") {
-            let target = pin.target.clone();
-            self.visit(destination);
-            self.change_pin(access.clone(), target, false);
+        if let Some(pin) = pin.filter(|_| matches!(op, "unpin-playlist" | "undo-pin")) {
+            self.update_pin(access, pin, op);
             return;
         }
         // A summary is enough to request the detail, never to authorize a write.

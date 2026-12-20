@@ -4,15 +4,44 @@
 mod build_version;
 slint::include_modules!();
 
+const COLLECTION: &str = "Synthetic Mix";
+
+fn show(ui: &AppWindow, route: &str) {
+    ui.set_page_kind(route.into());
+    ui.set_can_back(matches!(route, "offline" | "saved-collection"));
+    ui.set_page_title(if route == "saved-collection" {
+        COLLECTION.into()
+    } else {
+        Default::default()
+    });
+    // Use the unavailable scenario to cover an empty library as well.
+    let rows = if route == "offline" && !ui.get_connection_unavailable() {
+        vec![BrowseRow {
+            kind: "saved-collection".into(),
+            title: COLLECTION.into(),
+            subtitle: "12 songs".into(),
+            can_open: true,
+            ..Default::default()
+        }]
+    } else {
+        Vec::new()
+    };
+    ui.set_browse_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let ui = build_version::new_window()?;
     ui.set_signed_in(true);
     ui.set_rest_available(true);
     ui.set_reconnecting(std::env::var_os("SETTINGS_FIXTURE_RECONNECTING").is_some());
     ui.set_connection_unavailable(std::env::var_os("SETTINGS_FIXTURE_UNAVAILABLE").is_some());
-    ui.set_page_kind("settings".into());
+    show(&ui, "settings");
     ui.set_account_label("SyntheticSettingsUserWithLongUnbrokenName".into());
-    ui.set_music_storage("12 downloads · 164.7 MiB".into());
+    ui.set_music_storage(if ui.get_connection_unavailable() {
+        "0 downloads · 0 B".into()
+    } else {
+        "12 downloads · 164.7 MiB".into()
+    });
     ui.global::<AccountProfile>().on_initials(|_| "SY".into());
     let weak = ui.as_weak();
     ui.global::<ApiTokens>().on_open(move || {
@@ -62,18 +91,25 @@ fn main() -> Result<(), slint::PlatformError> {
     let weak = ui.as_weak();
     ui.on_navigate(move |route| {
         let ui = weak.unwrap();
-        let route = if route == "back" && ui.get_page_kind() == "offline" {
-            "settings".into()
-        } else {
-            route
-        };
-        ui.set_can_back(route == "offline");
-        ui.set_page_kind(route);
+        match route.as_str() {
+            "back" if ui.get_page_kind() == "saved-collection" => show(&ui, "offline"),
+            "back" => show(&ui, "settings"),
+            route => show(&ui, route),
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_row_action(move |operation, index| {
+        let ui = weak.unwrap();
+        assert_eq!(ui.get_page_kind(), "offline");
+        assert_eq!((operation.as_str(), index), ("open", 0));
+        show(&ui, "saved-collection");
     });
     let weak = ui.as_weak();
     ui.on_page_action(move |operation, request| {
         if operation == "offline" {
-            weak.unwrap().set_manual_offline(request == "on");
+            let ui = weak.unwrap();
+            assert_eq!(ui.get_page_kind(), "offline");
+            ui.set_manual_offline(request == "on");
         }
     });
     let weak = ui.as_weak();

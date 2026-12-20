@@ -421,7 +421,7 @@ impl Fixture {
             ModelRc::default()
         });
         ui.set_page_actions(if matches!(page, Page::Album | Page::Artist) {
-            ops(&["play", "queue", "save"])
+            ops(&["play", "queue"])
         } else {
             ModelRc::default()
         });
@@ -447,7 +447,7 @@ impl Fixture {
             queue: page == Page::Rules,
             rules: page == Page::Rules,
             offline_action: match page {
-                Page::Rules => "pin-playlist",
+                Page::Rules | Page::Artist | Page::Album => "pin-playlist",
                 Page::Saved => "unpin-playlist",
                 _ => "",
             }

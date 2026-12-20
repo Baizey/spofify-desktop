@@ -1,7 +1,7 @@
-//! Explicit, ordered collection downloads. Membership is local metadata, not
-//! authority to use audio: the track store still owns admission and playback.
-//! Removing a collection never removes audio, including audio saved by a failed
-//! or cancelled collection save. Individual downloads can be removed separately.
+//! Fenced pin transfers and browsing of saved collections. Membership is local
+//! metadata, not authority to use audio: the track store owns admission and
+//! playback. Older standalone catalog snapshots remain readable and removable.
+//! Removing a collection never removes shared audio.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -10,7 +10,7 @@ use std::{
     io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write},
     os::unix::fs::FileExt,
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -36,7 +36,9 @@ use crate::{
     desk::Access,
     offline::{self, Download, OfflineStore},
     pages::{self, Credit, MusicMetadata, Page, Route, Row, RowKey},
-    playlist_pin_store::{Membership, Provenance, Target as PinTarget},
+    playlist_pin_store::{
+        Membership, Provenance, Target as PinTarget, before_deadline, undo_deadline,
+    },
     storage::{self as local_storage, FILE_FLAGS, PRIVATE_FILE, hex, hex_digest},
 };
 
@@ -72,6 +74,11 @@ const CHANGED: ApiError = ApiError {
     expired: false,
     status: 409,
 };
+const UNDO_UNAVAILABLE: ApiError = ApiError {
+    message: "This removal can no longer be undone.",
+    expired: false,
+    status: 409,
+};
 const NOT_FOUND: ApiError = ApiError {
     message: "This saved collection is not on this device.",
     expired: false,
@@ -83,10 +90,7 @@ pub async fn list(access: &Access) -> Result<Vec<Row>, ApiError> {
     let entries = blocking(move || {
         let scope = scope(&disk_access)?;
         let index = IndexDir::read_existing()?;
-        let mut entries: Vec<_> = index
-            .in_scope(&scope)
-            .filter(|entry| entry.kind.is_catalog_collection())
-            .collect();
+        let mut entries: Vec<_> = index.in_scope(&scope).collect();
         entries.sort_unstable_by(|a, b| a.title.cmp(&b.title).then_with(|| a.key.cmp(&b.key)));
         Ok(entries)
     })
@@ -99,6 +103,7 @@ pub async fn list(access: &Access) -> Result<Vec<Row>, ApiError> {
     check_live(access)?;
     Ok(entries
         .into_iter()
+        .filter(StoredCollection::retained)
         .map(|entry| list_row(entry, &available))
         .collect())
 }
@@ -113,50 +118,34 @@ pub async fn detail(access: &Access, id: &str) -> Result<Page, ApiError> {
         let scope = scope(&disk_access)?;
         IndexDir::read_existing()?
             .in_scope(&scope)
-            .find(|e| e.key == id && e.kind.is_catalog_collection())
+            .find(|e| e.key == id)
             .ok_or(NOT_FOUND)
     })
     .await?;
     let available = browse_tracks(access, entry.tracks.iter().cloned().collect()).await?;
     check_live(access)?;
+    if !entry.retained() {
+        return Err(NOT_FOUND);
+    }
     Ok(entry.detail_page(&available))
 }
 
-fn available_tracks(
-    access: &Access,
-    store: &OfflineStore,
-) -> Result<HashMap<String, Download>, ApiError> {
-    // Local headers supply metadata and identity; full byte verification is
-    // deferred to playback.
-    Ok(store
-        .list(&access.api, &access.session)
-        .map_err(audio_error)?
-        .into_iter()
-        .map(|d| (d.item.id.clone(), d))
-        .collect())
-}
-
-pub(crate) fn saved_playlist_row(
-    key: &str,
-    title: &str,
-    kind: PlaylistKind,
-    status: String,
-) -> Row {
-    collection_row(key.into(), title.into(), kind.into(), status)
+pub(crate) fn saved_pin_row(key: &str, title: &str, kind: Kind, status: String) -> Row {
+    collection_row(key.into(), title.into(), kind, status)
 }
 
 /// Project the playable subset of the saved membership without mutating the
 /// original ordered occurrences.
-pub(crate) async fn saved_playlist_page(
+pub(crate) async fn saved_pin_page(
     access: &Access,
     title: String,
-    kind: PlaylistKind,
+    kind: Kind,
     tracks: Vec<String>,
 ) -> Result<Page, ApiError> {
     check_live(access)?;
     let available = browse_tracks(access, tracks.iter().cloned().collect()).await?;
     check_live(access)?;
-    Ok(detail_page(title, kind.into(), &tracks, &available))
+    Ok(detail_page(title, kind, &tracks, &available))
 }
 
 /// Scoped structural inventory for browsing only; playback reopens and
@@ -177,7 +166,10 @@ pub(crate) async fn browse_tracks(
 
 fn list_row(entry: StoredCollection, available: &HashMap<String, Download>) -> Row {
     let detail = entry.summary(available).label();
-    collection_row(entry.key, entry.title, entry.kind, detail)
+    Row {
+        snapshot_undo: entry.undo_until,
+        ..collection_row(entry.key, entry.title, entry.kind, detail)
+    }
 }
 
 fn collection_row(key: String, title: String, kind: Kind, detail: String) -> Row {
@@ -265,7 +257,7 @@ pub(crate) fn synthetic_download(item: Item) -> Download {
     }
 }
 
-pub async fn remove(access: &Access, id: &str) -> Result<(), ApiError> {
+pub async fn remove(access: &Access, id: &str, undo: Option<u64>) -> Result<(), ApiError> {
     if !hex_digest(id) {
         return Err(NOT_FOUND);
     }
@@ -275,19 +267,10 @@ pub async fn remove(access: &Access, id: &str) -> Result<(), ApiError> {
     let cancelled = cancel.0.clone();
     blocking(move || {
         let scope = scope(&access)?;
-        let dir = IndexDir::open_default()?;
-        let _admission = dir.admit()?;
-        let mut index = dir.read()?;
-        let removed = index.remove_entry(&scope, &id);
-        let live = || {
+        IndexDir::open_default()?.remove(&scope, &id, undo, || {
             check_cancelled(&cancelled)?;
             check_live(&access)
-        };
-        live()?;
-        if !removed {
-            return Ok(());
-        }
-        dir.commit(&index, live)
+        })
     })
     .await
 }
@@ -295,9 +278,9 @@ pub async fn remove(access: &Access, id: &str) -> Result<(), ApiError> {
 /// A point-in-time count of collection slots saved on this device. Repeated
 /// tracks count once per occurrence, including in a partial save.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SaveSummary {
-    pub present: usize,
-    pub total: usize,
+struct SaveSummary {
+    present: usize,
+    total: usize,
 }
 impl SaveSummary {
     fn from_tracks(tracks: &[String], available: &HashMap<String, Download>) -> Self {
@@ -315,88 +298,22 @@ impl SaveSummary {
     }
 }
 
-pub async fn save(access: &Access, route: &Route, page: &Page) -> Result<SaveSummary, ApiError> {
-    if !matches!(route, Route::Album(_) | Route::Artist(_)) {
-        return Err(UNSUPPORTED);
-    }
-    if access.offline {
-        return Err(OFFLINE);
-    }
-    let mut network = NetworkFence::with_error(&access.session, OFFLINE)?;
-    check_live(access)?;
-    let target = Target::new(route, page)?;
-    let open = {
-        let access = access.clone();
-        blocking(move || {
-            let scope = scope(&access)?;
-            let dir = IndexDir::open_default()?;
-            let admission = dir.admit()?;
-            let index = dir.read()?;
-            Ok((scope, dir, admission, index))
-        })
-    };
-    let cancel = Cancellation::new();
-    let cancelled = cancel.0.clone();
-    let fence = network.clone();
-    tokio::select! {
-        biased;
-        error = network.changed() => Err(error),
-        result = async {
-            let (scope, dir, admission, mut index) = open.await?;
-            // Validate every manifest page before starting any audio I/O.
-            let Snapshot { kind, title, tracks } = snapshot(access, target).await?;
-            if tracks.is_empty() { return Err(EMPTY); }
-            let store = OfflineStore::open_for_download(OfflineStore::open_default).await.map_err(audio_error)?;
-            {
-                let mut seen = HashSet::new();
-                for item in &tracks {
-                    if !item.has_audio || !seen.insert(&item.id) { continue; }
-                    check_live(access)?;
-                    if let Err(err) = store.download_for_access(access, item).await {
-                        handle_track_error(err)?;
-                    }
-                }
-            }
-            let key = collection_key(&scope, target.domain(), target.id());
-            let entry = StoredCollection {
-                scope, key, kind, title,
-                tracks: tracks.into_iter().map(|t| t.id).collect(),
-            };
-            let access = access.clone();
-            blocking(move || {
-                let _admission = admission;
-                // Count existing downloads as well, and don't count an earlier
-                // success if the track has already been removed.
-                let summary = entry.summary(&available_tracks(&access, &store)?);
-                if summary.present == 0 { return Err(EMPTY); }
-                index.replace_entry(entry);
-                dir.commit(&index, || {
-                    check_cancelled(&cancelled)?;
-                    check_live(&access)?;
-                    fence.check()
-                })?;
-                Ok(summary)
-            }).await
-        } => result,
-    }
-}
-
-/// The snapshot keeps every occurrence, even when the decoder rejects a recording.
+/// The snapshot keeps every occurrence, even when a recording is unavailable.
 /// Only the verified subset needs to be locked through publication. Availability
 /// is read from the audio store, never inferred from this membership.
-pub(crate) struct PlaylistSave {
+pub(crate) struct PinSave {
     pub(crate) membership: Membership,
     pub(crate) verified_ids: Vec<String>,
 }
 
 /// Transfer a complete fenced snapshot. Only the caller can publish the
 /// membership; verified audio survives a failed or cancelled pin.
-pub(crate) async fn complete_playlist(
+pub(crate) async fn complete_pin(
     access: &Access,
     target: &PinTarget,
     progress: impl FnMut(usize, usize) + Send,
     live: impl Fn() -> Result<(), ApiError> + Send + Sync,
-) -> Result<PlaylistSave, ApiError> {
+) -> Result<PinSave, ApiError> {
     if access.offline {
         return Err(OFFLINE);
     }
@@ -410,16 +327,11 @@ pub(crate) async fn complete_playlist(
         fence.check()?;
         check_live(access)
     };
-    let target = Target::Playlist {
-        id: &target.id,
-        kind: target.kind,
-        revision: None,
-    };
     tokio::select! {
         biased;
         error = network.changed() => Err(error),
         result = async {
-            let state = fetch_manifest::<PlaylistTracks>(access, target, &live).await?;
+            let state = fetch_manifest(access, target, &live).await?;
             state.complete(access, progress, &live, OfflineStore::open_default).await
         } => result,
     }
@@ -428,16 +340,16 @@ pub(crate) async fn complete_playlist(
 /// Call on a blocking worker. Check that required entries still exist under
 /// the audio directory's shared lock. Keep the guard through the pin store's
 /// commit and do not take an exclusive audio lock while holding it.
-pub(crate) fn lock_playlist_members(
+pub(crate) fn lock_pin_members(
     access: &Access,
-    save: &PlaylistSave,
+    save: &PinSave,
 ) -> Result<Option<OwnedFd>, ApiError> {
-    lock_playlist_members_with(access, save, OfflineStore::open_existing)
+    lock_pin_members_with(access, save, OfflineStore::open_existing)
 }
 
-fn lock_playlist_members_with(
+fn lock_pin_members_with(
     access: &Access,
-    save: &PlaylistSave,
+    save: &PinSave,
     open: impl FnOnce() -> Result<Option<OfflineStore>, offline::Error>,
 ) -> Result<Option<OwnedFd>, ApiError> {
     check_live(access)?;
@@ -457,99 +369,49 @@ fn lock_playlist_members_with(
     Ok(guard)
 }
 
-async fn verify_track(
-    store: &OfflineStore,
-    access: &Access,
-    id: &str,
-) -> Result<(), offline::Error> {
-    static PIN_VERIFY_SLOT: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-    let slot = PIN_VERIFY_SLOT
-        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
-        .clone();
-    let store = store.clone();
-    offline::read_verified(
-        access.api.clone(),
-        access.session.clone(),
-        slot,
-        id.to_owned(),
-        move || Ok(store),
-    )
-    .await
-    .map(|_| ())
-}
-
-fn handle_track_error(err: offline::Error) -> Result<(), ApiError> {
+// Catalog sources tolerate item-level absence, but never authentication,
+// transport, integrity, quota or consistency failures.
+fn skip_download_error(kind: Kind, err: offline::Error) -> bool {
     match err {
-        offline::Error::AlreadyDownloaded
-        | offline::Error::NotDownloaded
-        | offline::Error::UnsupportedAudio => Ok(()),
-        // Skip only item-level absence or unsupported representations, not
-        // authentication, transport, integrity, quota or consistency failures.
-        offline::Error::Api(e) if !e.expired && matches!(e.status, 404 | 410 | 413 | 415) => Ok(()),
-        err => Err(audio_error(err)),
+        offline::Error::UnsupportedAudio => true,
+        offline::Error::NotDownloaded => kind.is_catalog_collection(),
+        offline::Error::Api(e) => {
+            kind.is_catalog_collection() && !e.expired && matches!(e.status, 404 | 410 | 413 | 415)
+        }
+        _ => false,
     }
 }
 
-#[derive(Clone, Copy)]
-enum Target<'a> {
-    Album(&'a str),
-    Artist(&'a str),
-    Playlist {
-        id: &'a str,
-        kind: PlaylistKind,
-        revision: Option<u64>,
-    },
-}
-impl<'a> Target<'a> {
-    fn new(route: &'a Route, page: &Page) -> Result<Self, ApiError> {
-        match route {
-            Route::Album(id) if valid_id(id) => Ok(Self::Album(id)),
-            Route::Artist(id) if valid_id(id) => Ok(Self::Artist(id)),
-            Route::Playlist(id) if valid_id(id) => {
-                // The account socket supplies the accepted basis; only the
-                // genuine offline manifest grants a consistent download view.
-                let playlist = page
-                    .playlist
-                    .as_ref()
-                    .filter(|p| p.id == *id)
-                    .ok_or(CHANGED)?;
-                Ok(Self::Playlist {
-                    id,
-                    kind: playlist.kind,
-                    revision: Some(playlist.revision),
-                })
-            }
-            _ => Err(UNSUPPORTED),
-        }
-    }
-    fn domain(self) -> &'static str {
-        match self {
-            Self::Album(_) => "albums",
-            Self::Artist(_) => "artists",
-            Self::Playlist { .. } => "playlists",
-        }
-    }
-    fn id(self) -> &'a str {
-        match self {
-            Self::Album(id) | Self::Artist(id) | Self::Playlist { id, .. } => id,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
-enum Kind {
+pub(crate) enum Kind {
     Album,
     Artist,
     Manual,
     Derived,
 }
 impl Kind {
-    fn is_catalog_collection(self) -> bool {
-        matches!(self, Self::Album | Self::Artist)
+    pub(crate) fn playlist(self) -> Option<PlaylistKind> {
+        match self {
+            Self::Manual => Some(PlaylistKind::Manual),
+            Self::Derived => Some(PlaylistKind::Derived),
+            Self::Album | Self::Artist => None,
+        }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn domain(self) -> &'static str {
+        match self {
+            Self::Album => "albums",
+            Self::Artist => "artists",
+            Self::Manual | Self::Derived => "playlists",
+        }
+    }
+
+    fn is_catalog_collection(self) -> bool {
+        self.playlist().is_none()
+    }
+
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Album => "Album",
             Self::Artist => "Artist",
@@ -568,23 +430,11 @@ impl From<PlaylistKind> for Kind {
     }
 }
 
-struct Snapshot {
-    kind: Kind,
-    title: String,
-    tracks: Vec<Item>,
-}
-
-async fn snapshot(access: &Access, target: Target<'_>) -> Result<Snapshot, ApiError> {
-    fetch_manifest::<Vec<Item>>(access, target, || Ok(()))
-        .await?
-        .finish()
-}
-
-async fn fetch_manifest<T: ManifestTracks>(
+async fn fetch_manifest(
     access: &Access,
-    target: Target<'_>,
+    target: &PinTarget,
     live: impl Fn() -> Result<(), ApiError>,
-) -> Result<ManifestState<T>, ApiError> {
+) -> Result<ManifestState, ApiError> {
     let mut state = ManifestState::default();
     let mut cursor = None;
     loop {
@@ -593,13 +443,13 @@ async fn fetch_manifest<T: ManifestTracks>(
             .api
             .offline_collection_manifest(
                 &access.session,
-                target.domain(),
-                target.id(),
+                target.kind.domain(),
+                &target.id,
                 cursor.as_deref(),
             )
             .await?;
         live()?;
-        cursor = state.append(target, &wire)?;
+        cursor = state.append(target.kind, &target.id, &wire)?;
         if cursor.is_none() {
             return Ok(state);
         }
@@ -623,9 +473,9 @@ pub(crate) async fn spool_search_source(
     id: &str,
     live: impl Fn() -> bool,
 ) -> Result<SearchSourceSpool, ApiError> {
-    let target = match (kind, valid_id(id)) {
-        ("album", true) => Target::Album(id),
-        ("artist", true) => Target::Artist(id),
+    let kind = match (kind, valid_id(id)) {
+        ("album", true) => Kind::Album,
+        ("artist", true) => Kind::Artist,
         _ => return Err(INVALID),
     };
     if access.offline {
@@ -657,17 +507,16 @@ pub(crate) async fn spool_search_source(
         result = async {
             let permit = tokio::time::timeout(SEARCH_SLOT_WAIT, SEARCH_SPOOL_SLOTS.acquire())
                 .await.map_err(|_| SEARCH_STORAGE)?.map_err(|_| SEARCH_STORAGE)?;
-            let domain = target.domain();
-            let id = target.id().to_owned();
+            let source_id = id.to_owned();
             let mut source = search_disk(move || {
                 let dir = local_storage::open_default("spofify-search-spool").map_err(search_errno)?;
-                SearchStaging::open(dir, domain, id, permit, cancelled)
+                SearchStaging::open(dir, kind, source_id, permit, cancelled)
             }).await?;
             let mut cursor: Option<String> = None;
             loop {
                 check()?;
                 let body = access.api.offline_collection_manifest(
-                    &access.session, target.domain(), target.id(), cursor.as_deref(),
+                    &access.session, kind.domain(), id, cursor.as_deref(),
                 ).await?;
                 check()?;
                 (source, cursor) = search_disk(move || {
@@ -758,7 +607,7 @@ impl SearchReplay {
 }
 
 struct SearchStaging {
-    domain: &'static str,
+    kind: Kind,
     id: String,
     progress: ManifestProgress,
     keys: SearchKeys,
@@ -768,7 +617,7 @@ struct SearchStaging {
 impl SearchStaging {
     fn open(
         dir: OwnedFd,
-        domain: &'static str,
+        kind: Kind,
         id: String,
         permit: tokio::sync::SemaphorePermit<'static>,
         cancelled: Arc<AtomicBool>,
@@ -778,7 +627,7 @@ impl SearchStaging {
         search_live(&cancelled)?;
         let slots = SearchSlots::open(&dir, 64)?;
         Ok(Self {
-            domain,
+            kind,
             id,
             progress: ManifestProgress::default(),
             keys: SearchKeys {
@@ -796,16 +645,12 @@ impl SearchStaging {
 
     fn append(&mut self, wire: &[u8]) -> Result<Option<String>, ApiError> {
         self.keys.live()?;
-        let target = match self.domain {
-            "albums" => Target::Album(&self.id),
-            "artists" => Target::Artist(&self.id),
-            _ => return Err(INVALID),
-        };
-        self.progress.append(target, wire, &mut self.keys)
+        self.progress
+            .append(self.kind, &self.id, wire, &mut self.keys)
     }
 
     fn finish(self) -> Result<SearchSourceSpool, ApiError> {
-        let (_, _, total) = self.progress.finish()?;
+        let (_, total) = self.progress.finish()?;
         self.keys.live()?;
         // Catch delayed allocation errors before handing replay to a writer.
         self.keys.records.sync_data().map_err(search_io)?;
@@ -1079,10 +924,18 @@ struct WireManifest {
 #[derive(Deserialize, PartialEq, Eq)]
 struct Header {
     id: String,
-    kind: String,
+    #[serde(deserialize_with = "manifest_kind")]
+    kind: Kind,
     name: String,
     revision: Option<u64>,
 }
+
+// The wire requires a string, not an externally tagged enum object.
+fn manifest_kind<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Kind, D::Error> {
+    let value = String::deserialize(de)?;
+    Kind::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(value))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WireOccurrence {
@@ -1163,21 +1016,23 @@ impl WireTrack {
 }
 
 #[derive(Default)]
-struct ManifestState<T = Vec<Item>> {
+struct ManifestState {
     progress: ManifestProgress,
-    memory: MemoryManifest<T>,
+    tracks: PinTracks,
 }
 
 #[derive(Default)]
-struct MemoryManifest<T> {
-    tracks: T,
+struct PinTracks {
+    order: Vec<(usize, String)>,
+    unique: Vec<(Item, usize)>,
+    by_id: HashMap<String, usize>,
     occurrences: HashSet<String>,
     cursors: HashSet<String>,
 }
 
 #[derive(Default)]
 struct ManifestProgress {
-    metadata: Option<(Header, String, u64, u64, Kind)>,
+    metadata: Option<(Header, String, u64, u64)>,
     position: u64,
     recorded: u64,
 }
@@ -1190,48 +1045,40 @@ trait ManifestSink {
     fn occurrence(&mut self, id: String, track: Item) -> Result<(), ApiError>;
 }
 
-trait ManifestTracks: Default {
-    fn push_track(&mut self, occurrence_id: &str, item: Item) -> Result<(), ApiError>;
-}
-
-impl ManifestTracks for Vec<Item> {
-    fn push_track(&mut self, _: &str, item: Item) -> Result<(), ApiError> {
-        self.push(item);
-        Ok(())
-    }
-}
-
-impl<T: ManifestTracks> ManifestSink for MemoryManifest<T> {
+impl ManifestSink for PinTracks {
     fn cursor(&mut self, cursor: &str) -> Result<(), ApiError> {
         self.cursors
             .insert(cursor.into())
             .then_some(())
             .ok_or(INVALID)
     }
-    fn occurrence(&mut self, id: String, track: Item) -> Result<(), ApiError> {
-        if self.occurrences.contains(id.as_str()) {
+    fn occurrence(&mut self, id: String, item: Item) -> Result<(), ApiError> {
+        if !self.occurrences.insert(id.clone()) {
             return Err(INVALID);
         }
-        self.tracks.push_track(&id, track)?;
-        self.occurrences.insert(id);
+        let index = if let Some(&i) = self.by_id.get(&item.id) {
+            let (previous, count) = &mut self.unique[i];
+            if *previous != item {
+                return Err(INVALID);
+            }
+            *count += 1;
+            i
+        } else {
+            let i = self.unique.len();
+            self.by_id.insert(item.id.clone(), i);
+            self.unique.push((item, 1));
+            i
+        };
+        self.order.push((index, id));
         Ok(())
-    }
-}
-
-impl<T: ManifestTracks> ManifestState<T> {
-    fn append(&mut self, target: Target<'_>, body: &[u8]) -> Result<Option<String>, ApiError> {
-        self.progress.append(target, body, &mut self.memory)
-    }
-    fn finish_parts(self) -> Result<(Header, Kind, T), ApiError> {
-        let (header, kind, _) = self.progress.finish()?;
-        Ok((header, kind, self.memory.tracks))
     }
 }
 
 impl ManifestProgress {
     fn append(
         &mut self,
-        target: Target<'_>,
+        kind: Kind,
+        id: &str,
         body: &[u8],
         sink: &mut impl ManifestSink,
     ) -> Result<Option<String>, ApiError> {
@@ -1239,44 +1086,33 @@ impl ManifestProgress {
             return Err(INVALID);
         }
         let wire: WireManifest = serde_json::from_slice(body).map_err(|_| INVALID)?;
-        let (header, kind, prefix) = match (target, wire.collection, wire.playlist) {
-            (Target::Album(_), Some(header), None)
-                if header.kind == "album" && header.revision.is_none() =>
+        let (header, prefix) = match (kind, wire.collection, wire.playlist) {
+            (Kind::Album | Kind::Artist, Some(header), None)
+                if header.kind == kind && header.revision.is_none() =>
             {
-                (header, Kind::Album, "ofc1_")
+                (header, "ofc1_")
             }
-            (Target::Artist(_), Some(header), None)
-                if header.kind == "artist" && header.revision.is_none() =>
+            (Kind::Manual | Kind::Derived, None, Some(header))
+                if header.kind.playlist().is_some()
+                    && matches!(header.revision, Some(1..=9_007_199_254_740_991)) =>
             {
-                (header, Kind::Artist, "ofc1_")
-            }
-            (Target::Playlist { kind, revision, .. }, None, Some(header)) => {
-                let playlist_kind = match header.kind.as_str() {
-                    "manual" => PlaylistKind::Manual,
-                    "derived" => PlaylistKind::Derived,
-                    _ => return Err(INVALID),
-                };
-                let actual = header
-                    .revision
-                    .filter(|r| (1..=9_007_199_254_740_991).contains(r))
-                    .ok_or(INVALID)?;
-                if playlist_kind != kind || revision.is_some_and(|expected| expected != actual) {
+                if header.kind != kind {
                     return Err(CHANGED);
                 }
-                (header, playlist_kind.into(), "of1_")
+                (header, "of1_")
             }
             _ => return Err(INVALID),
         };
         if wire.version != 1
             || wire.limit != PAGE_SIZE
             || wire.recorded_audio_total > wire.total
-            || header.id != target.id()
+            || header.id != id
             || !valid_title(&header.name)
             || !wire.fence.strip_prefix("f1_").is_some_and(hex_digest)
         {
             return Err(INVALID);
         }
-        if let Some((old, fence, total, recorded, _)) = &self.metadata {
+        if let Some((old, fence, total, recorded)) = &self.metadata {
             if *old != header
                 || *fence != wire.fence
                 || *total != wire.total
@@ -1310,86 +1146,46 @@ impl ManifestProgress {
             self.position += 1;
             self.recorded += recorded;
         }
-        self.metadata = Some((
-            header,
-            wire.fence,
-            wire.total,
-            wire.recorded_audio_total,
-            kind,
-        ));
+        self.metadata = Some((header, wire.fence, wire.total, wire.recorded_audio_total));
         Ok(wire.next_cursor)
     }
-    fn finish(self) -> Result<(Header, Kind, u64), ApiError> {
-        let (header, _, total, recorded, kind) = self.metadata.ok_or(INVALID)?;
+    fn finish(self) -> Result<(Header, u64), ApiError> {
+        let (header, _, total, recorded) = self.metadata.ok_or(INVALID)?;
         if total != self.position || recorded != self.recorded {
             return Err(INVALID);
         }
-        Ok((header, kind, total))
+        Ok((header, total))
     }
 }
 
 impl ManifestState {
-    fn finish(self) -> Result<Snapshot, ApiError> {
-        let (header, kind, tracks) = self.finish_parts()?;
-        Ok(Snapshot {
-            kind,
-            title: header.name,
-            tracks,
-        })
+    fn append(&mut self, kind: Kind, id: &str, body: &[u8]) -> Result<Option<String>, ApiError> {
+        self.progress.append(kind, id, body, &mut self.tracks)
     }
-}
 
-#[derive(Default)]
-struct PlaylistTracks {
-    order: Vec<(usize, String)>,
-    unique: Vec<(Item, usize)>,
-    by_id: HashMap<String, usize>,
-}
-impl ManifestTracks for PlaylistTracks {
-    fn push_track(&mut self, occurrence_id: &str, item: Item) -> Result<(), ApiError> {
-        let index = if let Some(&i) = self.by_id.get(&item.id) {
-            let (previous, count) = &mut self.unique[i];
-            if *previous != item {
-                return Err(INVALID);
-            }
-            *count += 1;
-            i
-        } else {
-            let i = self.unique.len();
-            self.by_id.insert(item.id.clone(), i);
-            self.unique.push((item, 1));
-            i
-        };
-        self.order.push((index, occurrence_id.into()));
-        Ok(())
+    fn finish_parts(self) -> Result<(Header, PinTracks), ApiError> {
+        let (header, _) = self.progress.finish()?;
+        Ok((header, self.tracks))
     }
-}
 
-impl ManifestState<PlaylistTracks> {
     async fn complete(
         self,
         access: &Access,
         mut progress: impl FnMut(usize, usize),
         live: impl Fn() -> Result<(), ApiError>,
         open: impl FnOnce() -> Result<OfflineStore, offline::Error> + Send + 'static,
-    ) -> Result<PlaylistSave, ApiError> {
-        let all_recorded = self.progress.position == self.progress.recorded;
-        let (
-            header,
-            _,
-            PlaylistTracks {
-                order,
-                unique,
-                by_id,
-            },
-        ) = self.finish_parts()?;
-        let revision = header.revision.ok_or(INVALID)?;
-        drop(by_id);
+    ) -> Result<PinSave, ApiError> {
+        let recorded = self.progress.recorded;
+        let (header, PinTracks { order, unique, .. }) = self.finish_parts()?;
         live()?;
         let total = order.len();
         progress(0, total);
         live()?;
-        if !all_recorded {
+        if header.kind.is_catalog_collection() {
+            if recorded == 0 {
+                return Err(EMPTY);
+            }
+        } else if recorded != total as u64 {
             return Err(UNRECORDED);
         }
         let mut verified_ids = Vec::with_capacity(unique.len());
@@ -1400,7 +1196,10 @@ impl ManifestState<PlaylistTracks> {
             let mut verified = 0;
             for (item, count) in &unique {
                 live()?;
-                let local = verify_track(&store, access, &item.id).await;
+                if !item.has_audio {
+                    continue;
+                }
+                let local = store.verify_for_pin(access, item).await;
                 live()?;
                 match local {
                     Ok(()) => (),
@@ -1411,11 +1210,10 @@ impl ManifestState<PlaylistTracks> {
                         live()?;
                         match download {
                             Ok(_) => (), // Download already verified, probed and committed.
-                            // A complete, checksum-matching file can still have no decodable
-                            // samples. Do not retry it for duplicates or waive integrity errors.
-                            Err(offline::Error::UnsupportedAudio) => continue,
+                            Err(err) if skip_download_error(header.kind, err) => continue,
                             Err(offline::Error::AlreadyDownloaded) => {
-                                verify_track(&store, access, &item.id)
+                                store
+                                    .verify_for_pin(access, item)
                                     .await
                                     .map_err(audio_error)?;
                             }
@@ -1433,28 +1231,33 @@ impl ManifestState<PlaylistTracks> {
                 return Err(EMPTY);
             }
         }
-        let (tracks, occurrence_ids) = order
-            .into_iter()
-            .map(|(index, occurrence_id)| (unique[index].0.id.clone(), occurrence_id))
-            .unzip();
+        // Only playlist headers have a revision. Keep their exact occurrence
+        // identities; catalog membership needs only the ordered track IDs.
+        let mut provenance = header.revision.map(|revision| Provenance {
+            revision,
+            occurrence_ids: Vec::with_capacity(total),
+        });
+        let mut tracks = Vec::with_capacity(total);
+        for (index, occurrence_id) in order {
+            tracks.push(unique[index].0.id.clone());
+            if let Some(source) = &mut provenance {
+                source.occurrence_ids.push(occurrence_id);
+            }
+        }
         live()?;
-        Ok(PlaylistSave {
+        Ok(PinSave {
             membership: Membership {
                 title: header.name,
                 tracks,
-                provenance: Some(Provenance {
-                    revision,
-                    occurrence_ids,
-                }),
+                provenance,
             },
             verified_ids,
         })
     }
 }
 
-// The private index stores only each collection's disjoint account/key
-// hashes, display title/kind and ordered opaque track IDs. No session, server
-// paths, cursor/fence or playback capabilities are serializable here.
+// Standalone snapshots have no source ID. Keep their original key and full
+// ordered membership through the undo window, independent of newer pins.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct StoredCollection {
@@ -1463,14 +1266,27 @@ struct StoredCollection {
     kind: Kind,
     title: String,
     tracks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    undo_until: Option<u64>,
 }
 impl StoredCollection {
+    fn standalone_in(&self, scope: &str) -> bool {
+        self.scope == scope && self.kind.is_catalog_collection()
+    }
+
+    fn retained(&self) -> bool {
+        self.undo_until.is_none_or(before_deadline)
+    }
+
     fn summary(&self, available: &HashMap<String, Download>) -> SaveSummary {
         SaveSummary::from_tracks(&self.tracks, available)
     }
 
     fn detail_page(self, available: &HashMap<String, Download>) -> Page {
-        detail_page(self.title, self.kind, &self.tracks, available)
+        Page {
+            snapshot_undo: self.undo_until,
+            ..detail_page(self.title, self.kind, &self.tracks, available)
+        }
     }
 }
 
@@ -1484,23 +1300,13 @@ impl Index {
     fn in_scope(self, scope: &str) -> impl Iterator<Item = StoredCollection> {
         self.entries
             .into_iter()
-            .filter(move |entry| entry.scope == scope)
+            .filter(move |entry| entry.standalone_in(scope) && entry.retained())
     }
     fn empty() -> Self {
         Self {
             version: 1,
             entries: Vec::new(),
         }
-    }
-    fn remove_entry(&mut self, scope: &str, key: &str) -> bool {
-        let before = self.entries.len();
-        self.entries
-            .retain(|entry| entry.scope != scope || entry.key != key);
-        self.entries.len() != before
-    }
-    fn replace_entry(&mut self, entry: StoredCollection) {
-        self.remove_entry(&entry.scope, &entry.key);
-        self.entries.push(entry);
     }
     fn validate(&self) -> Result<(), ApiError> {
         let mut seen = HashSet::new();
@@ -1572,6 +1378,50 @@ impl IndexDir {
         }
         value.validate()?;
         Ok(value)
+    }
+    fn remove(
+        &self,
+        scope: &str,
+        key: &str,
+        undo: Option<u64>,
+        live: impl Fn() -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
+        let _admission = self.admit()?;
+        let mut index = self.read()?;
+        live()?;
+        // Reads hide expired snapshots even across restarts. Reclaim them on
+        // write, without touching another account's records.
+        let before = index.entries.len();
+        index
+            .entries
+            .retain(|e| !e.standalone_in(scope) || e.retained());
+        let entry = index
+            .entries
+            .iter_mut()
+            .find(|e| e.standalone_in(scope) && e.key == key);
+        let changed = match (undo, entry) {
+            (Some(expected), Some(entry)) if entry.undo_until == Some(expected) => {
+                entry.undo_until = None;
+                true
+            }
+            (Some(_), _) => return Err(UNDO_UNAVAILABLE),
+            (None, Some(entry)) if entry.undo_until.is_none() => {
+                entry.undo_until = Some(undo_deadline()?);
+                true
+            }
+            (None, _) => false, // Never restart a pending removal.
+        };
+        if !changed && index.entries.len() == before {
+            return Ok(());
+        }
+        self.commit(&index, || {
+            live()?;
+            // Staging a large index can outlast the remaining undo window.
+            if undo.is_some_and(|deadline| !before_deadline(deadline)) {
+                return Err(UNDO_UNAVAILABLE);
+            }
+            Ok(())
+        })
     }
     /// Called while holding this directory's exclusive mutation admission.
     fn commit(
@@ -1700,11 +1550,26 @@ fn scope(access: &Access) -> Result<String, ApiError> {
         &[origin, principal],
     ))
 }
-pub(crate) fn playlist_key(access: &Access, id: &str) -> Result<String, ApiError> {
+pub(crate) fn pin_key(access: &Access, kind: Kind, id: &str) -> Result<String, ApiError> {
     if !valid_id(id) {
         return Err(UNSUPPORTED);
     }
-    Ok(collection_key(&scope(access)?, "playlists", id))
+    let scope = scope(access)?;
+    // Preserve playlist keys. An older standalone album or artist snapshot
+    // must remain independently addressable, even after the same source is pinned.
+    if kind.is_catalog_collection() {
+        Ok(hash_fields(
+            b"spofify-catalog-pin-key-v1",
+            &[&scope, kind.domain(), id],
+        ))
+    } else {
+        Ok(collection_key(&scope, kind.domain(), id))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn playlist_key(access: &Access, id: &str) -> Result<String, ApiError> {
+    pin_key(access, Kind::Manual, id)
 }
 
 fn collection_key(scope: &str, domain: &str, id: &str) -> String {
@@ -1802,18 +1667,16 @@ mod tests {
 
     fn append(
         state: &mut ManifestState,
-        target: Target<'_>,
+        kind: Kind,
         body: Value,
     ) -> Result<Option<String>, ApiError> {
-        state.append(target, &serde_json::to_vec(&body).unwrap())
+        state.append(kind, "fixture", &serde_json::to_vec(&body).unwrap())
     }
 
     #[test]
-    fn artist_route_uses_artist_manifest_and_checks_identity() {
-        let os_route = Route::Artist("fixture".into());
-        let target = Target::new(&os_route, &Page::default()).unwrap();
+    fn artist_pin_requires_its_own_catalog_manifest_without_a_playlist_revision() {
+        let target = Kind::Artist;
         assert_eq!(target.domain(), "artists");
-        assert_eq!(target.id(), "fixture");
         let mut state = ManifestState::default();
         assert_eq!(
             append(&mut state, target, wire_page("album", 1, 0..1, None)),
@@ -1822,26 +1685,21 @@ mod tests {
         let mut confused = wire_page("artist", 1, 0..1, None);
         confused["collection"]["id"] = json!("wrong");
         assert_eq!(append(&mut state, target, confused), Err(INVALID));
+        let mut with_revision = wire_page("artist", 1, 0..1, None);
+        with_revision["collection"]["revision"] = json!(7);
+        assert_eq!(append(&mut state, target, with_revision), Err(INVALID));
         assert_eq!(
             append(&mut state, target, wire_page("artist", 1, 0..1, None)),
             Ok(None)
         );
-        let snapshot = state.finish().unwrap();
-        assert!(matches!(snapshot.kind, Kind::Artist));
-        assert_eq!(snapshot.tracks[0].artists, "Fixture artist");
+        let (header, tracks) = state.finish_parts().unwrap();
+        assert_eq!(header.kind, Kind::Artist);
+        assert_eq!(tracks.unique[0].0.artists, "Fixture artist");
     }
 
     #[test]
     fn fenced_playlist_pages_preserve_occurrences_and_reject_malformed_or_oversize_input() {
-        for (kind, playlist_kind) in [
-            ("manual", PlaylistKind::Manual),
-            ("derived", PlaylistKind::Derived),
-        ] {
-            let target = Target::Playlist {
-                id: "fixture",
-                kind: playlist_kind,
-                revision: Some(7),
-            };
+        for (kind, target) in [("manual", Kind::Manual), ("derived", Kind::Derived)] {
             let page_size = PAGE_SIZE as usize;
             let total = 2 * page_size + 1;
             let first = wire_page(kind, total, 0..page_size, Some("of1_first.signature"));
@@ -1855,10 +1713,10 @@ mod tests {
             let mut state = ManifestState::default();
             let mut body = serde_json::to_vec(&first).unwrap();
             body.resize(MAX_PAGE_BYTES + 1, b' ');
-            assert_eq!(state.append(target, &body), Err(INVALID));
+            assert_eq!(state.append(target, "fixture", &body), Err(INVALID));
             body.pop();
             assert_eq!(
-                state.append(target, &body),
+                state.append(target, "fixture", &body),
                 Ok(Some("of1_first.signature".into()))
             );
 
@@ -1882,29 +1740,27 @@ mod tests {
             missing_cursor.as_object_mut().unwrap().remove("nextCursor");
             assert_eq!(append(&mut state, target, missing_cursor), Err(INVALID));
             assert_eq!(append(&mut state, target, last), Ok(None));
-            let snapshot = state.finish().unwrap();
-            assert_eq!(snapshot.tracks.len(), total);
-            assert_eq!(snapshot.tracks[0], snapshot.tracks[20]);
+            let (_, tracks) = state.finish_parts().unwrap();
+            assert_eq!(tracks.order.len(), total);
+            assert_eq!(tracks.order[0].0, tracks.order[20].0);
+            assert_ne!(tracks.order[0].1, tracks.order[20].1);
         }
     }
 
     #[test]
-    fn large_playlist_manifests_preserve_every_occurrence() {
+    fn large_pin_manifests_preserve_every_occurrence() {
         const TOTAL: usize = 1161;
-        for (kind, playlist_kind) in [
-            ("manual", PlaylistKind::Manual),
-            ("derived", PlaylistKind::Derived),
+        for (kind, target, prefix) in [
+            ("manual", Kind::Manual, "of1_"),
+            ("derived", Kind::Derived, "of1_"),
+            ("album", Kind::Album, "ofc1_"),
+            ("artist", Kind::Artist, "ofc1_"),
         ] {
-            let target = Target::Playlist {
-                id: "fixture",
-                kind: playlist_kind,
-                revision: Some(7),
-            };
             let mut state = ManifestState::default();
             let page_size = PAGE_SIZE as usize;
             for start in (0..TOTAL).step_by(page_size) {
                 let end = (start + page_size).min(TOTAL);
-                let cursor = format!("of1_page_{end}.signature");
+                let cursor = format!("{prefix}page_{end}.signature");
                 let next = (end < TOTAL).then_some(cursor);
                 assert_eq!(
                     append(
@@ -1915,11 +1771,12 @@ mod tests {
                     Ok(next)
                 );
             }
-            let snapshot = state.finish().unwrap();
-            assert_eq!(snapshot.tracks.len(), TOTAL);
-            for (i, item) in snapshot.tracks.iter().enumerate() {
+            let (_, tracks) = state.finish_parts().unwrap();
+            assert_eq!(tracks.order.len(), TOTAL);
+            for (i, (index, occurrence)) in tracks.order.iter().enumerate() {
+                assert_eq!(*occurrence, format!("entry_{i}"));
                 assert_eq!(
-                    item.id,
+                    tracks.unique[*index].0.id,
                     if matches!(i, 0 | 20) {
                         "repeat"
                     } else {
@@ -1931,49 +1788,31 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_manifest_members_and_per_track_failures_are_partial() {
-        let target = Target::Playlist {
-            id: "fixture",
-            kind: PlaylistKind::Manual,
-            revision: Some(7),
-        };
-        let mut body = wire_page("manual", 3, 0..3, None);
-        body["recordedAudioTotal"] = json!(1);
-        body["items"][0]["track"] = track("unavailable");
-        body["items"][0]["track"]["hasAudio"] = json!(false);
-        body["items"][2]["track"] = body["items"][0]["track"].clone();
-        let mut state = ManifestState::default();
-        assert_eq!(append(&mut state, target, body), Ok(None));
-        let snapshot = state.finish().unwrap();
-        assert_eq!(
-            snapshot
-                .tracks
-                .iter()
-                .map(|t| (t.id.as_str(), t.has_audio))
-                .collect::<Vec<_>>(),
-            [
-                ("unavailable", false),
-                ("track", true),
-                ("unavailable", false)
-            ]
-        );
-        for status in [404, 410, 413, 415] {
-            assert_eq!(
-                handle_track_error(offline::Error::Api(ApiError {
+    fn only_catalog_pins_can_skip_unavailable_tracks() {
+        for kind in [Kind::Album, Kind::Artist, Kind::Manual, Kind::Derived] {
+            let catalog = matches!(kind, Kind::Album | Kind::Artist);
+            for status in [404, 410, 413, 415] {
+                let err = offline::Error::Api(ApiError {
                     status,
                     ..NOT_FOUND
-                })),
-                Ok(())
-            );
-        }
-        assert_eq!(handle_track_error(offline::Error::UnsupportedAudio), Ok(()));
-        for err in [
-            offline::Error::Api(CHANGED),
-            offline::Error::InvalidMedia,
-            offline::Error::RecordingChanged,
-            offline::Error::Full,
-        ] {
-            assert_eq!(handle_track_error(err), Err(audio_error(err)));
+                });
+                assert_eq!(skip_download_error(kind, err), catalog);
+            }
+            assert!(skip_download_error(kind, offline::Error::UnsupportedAudio));
+            for err in [
+                offline::Error::Api(ApiError {
+                    expired: true,
+                    ..NOT_FOUND
+                }),
+                offline::Error::Api(CHANGED),
+                offline::Error::InvalidMedia,
+                offline::Error::RecordingChanged,
+                offline::Error::Full,
+                offline::Error::Busy,
+                offline::Error::Cancelled,
+            ] {
+                assert!(!skip_download_error(kind, err));
+            }
         }
     }
 
@@ -1993,11 +1832,11 @@ mod tests {
         }
     }
 
-    fn search_stage(dir: &Scratch, domain: &'static str, cancel: &Cancellation) -> SearchStaging {
+    fn search_stage(dir: &Scratch, kind: Kind, cancel: &Cancellation) -> SearchStaging {
         static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
         SearchStaging::open(
             local_storage::open_private(&dir.0).unwrap(),
-            domain,
+            kind,
             "fixture".into(),
             SLOT.try_acquire().unwrap(),
             cancel.0.clone(),
@@ -2028,8 +1867,8 @@ mod tests {
         let cancel = Cancellation::new();
         let total = 1161;
         let size = PAGE_SIZE as usize;
-        for (kind, domain) in [("artist", "artists"), ("album", "albums")] {
-            let mut stage = search_stage(&dir, domain, &cancel);
+        for (kind, target) in [("artist", Kind::Artist), ("album", Kind::Album)] {
+            let mut stage = search_stage(&dir, target, &cancel);
             for start in (0..total).step_by(size) {
                 let end = (start + size).min(total);
                 let cursor = (end < total).then(|| format!("ofc1_next_{end}.signature"));
@@ -2097,7 +1936,7 @@ mod tests {
             (Value::Null, "/nextCursor", INVALID),
         ];
         for (value, pointer, expected) in changes {
-            let mut stage = search_stage(&dir, "albums", &cancel);
+            let mut stage = search_stage(&dir, Kind::Album, &cancel);
             assert!(append_search(&mut stage, &first).unwrap().is_some());
             let mut bad = second.clone();
             *bad.pointer_mut(pointer).unwrap() = value;
@@ -2112,12 +1951,12 @@ mod tests {
         let dir = Scratch::new();
         let cancel = Cancellation::new();
         let mut empty = search_wire("artist", 0, 0..0, None);
-        let mut stage = search_stage(&dir, "artists", &cancel);
+        let mut stage = search_stage(&dir, Kind::Artist, &cancel);
         assert_eq!(append_search(&mut stage, &empty), Ok(None));
         assert_eq!(stage.finish().unwrap().total(), 0);
 
         empty.as_object_mut().unwrap().remove("nextCursor");
-        let mut stage = search_stage(&dir, "artists", &cancel);
+        let mut stage = search_stage(&dir, Kind::Artist, &cancel);
         assert_eq!(append_search(&mut stage, &empty), Err(INVALID));
 
         let mut page = search_wire("artist", 1, 0..1, None);
@@ -2143,13 +1982,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn collection_guards_preserve_cancellation_priority_across_offline_round_trips() {
+    async fn catalog_pin_keys_are_separate_from_each_other_and_legacy_snapshots() {
         let access = account("https://fixture.invalid");
-        let target = PinTarget {
+        let scope = scope(&access).unwrap();
+        let id = "fixture";
+        let playlist = playlist_key(&access, id).unwrap();
+        assert_eq!(playlist, pin_key(&access, Kind::Derived, id).unwrap());
+        let mut keys = HashSet::from([playlist]);
+        for (kind, domain) in [(Kind::Album, "albums"), (Kind::Artist, "artists")] {
+            assert_eq!(kind.domain(), domain);
+            assert_eq!(kind.playlist(), None);
+            assert!(keys.insert(collection_key(&scope, domain, id)));
+            assert!(keys.insert(pin_key(&access, kind, id).unwrap()));
+            assert_eq!(pin_key(&access, kind, ".."), Err(UNSUPPORTED));
+        }
+    }
+
+    fn pin_target(kind: Kind) -> PinTarget {
+        PinTarget {
             id: "fixture".into(),
             title: "Fixture".into(),
-            kind: PlaylistKind::Manual,
-        };
+            kind,
+        }
+    }
+
+    #[tokio::test]
+    async fn collection_guards_preserve_cancellation_priority_across_offline_round_trips() {
+        let access = account("https://fixture.invalid");
         for (active, search_error, pin_error) in [
             (true, SEARCH_OFFLINE, OFFLINE),
             (false, SEARCH_CANCELLED, CANCELLED),
@@ -2162,33 +2021,19 @@ mod tests {
             };
             let search = spool_search_source(&access, "album", "fixture", live).await;
             assert_eq!(search.err(), Some(search_error));
-            let pin = complete_playlist(
-                &access,
-                &target,
-                |_, _| {},
-                || {
-                    if live() { Ok(()) } else { Err(CANCELLED) }
-                },
-            )
-            .await;
-            assert_eq!(pin.err(), Some(pin_error));
+            for kind in [Kind::Manual, Kind::Album, Kind::Artist] {
+                let pin = complete_pin(
+                    &access,
+                    &pin_target(kind),
+                    |_, _| {},
+                    || {
+                        if live() { Ok(()) } else { Err(CANCELLED) }
+                    },
+                )
+                .await;
+                assert_eq!(pin.err(), Some(pin_error));
+            }
         }
-    }
-
-    fn pin_target(kind: PlaylistKind) -> Target<'static> {
-        Target::Playlist {
-            id: "fixture",
-            kind,
-            revision: None,
-        }
-    }
-
-    fn append_pin(
-        state: &mut ManifestState<PlaylistTracks>,
-        kind: PlaylistKind,
-        body: Value,
-    ) -> Result<Option<String>, ApiError> {
-        state.append(pin_target(kind), &serde_json::to_vec(&body).unwrap())
     }
 
     #[test]
@@ -2198,30 +2043,29 @@ mod tests {
         let first = wire_page("derived", total, 0..total - 1, Some("of1_next.signature"));
         let last = wire_page("derived", total, total - 1..total, None);
         assert_eq!(
-            append_pin(&mut state, PlaylistKind::Manual, first.clone()),
+            append(&mut state, Kind::Manual, first.clone()),
             Err(CHANGED)
         );
+        let mut malformed = first.clone();
+        malformed["playlist"]["kind"] = json!({"derived": null});
+        assert_eq!(append(&mut state, Kind::Derived, malformed), Err(INVALID));
         let mut invalid = first.clone();
         invalid["playlist"]["revision"] = json!(0);
-        assert_eq!(
-            append_pin(&mut state, PlaylistKind::Derived, invalid),
-            Err(INVALID)
-        );
-        assert!(
-            append_pin(&mut state, PlaylistKind::Derived, first)
-                .unwrap()
-                .is_some()
-        );
+        assert_eq!(append(&mut state, Kind::Derived, invalid), Err(INVALID));
+        let mut missing = first.clone();
+        missing["playlist"]
+            .as_object_mut()
+            .unwrap()
+            .remove("revision");
+        assert_eq!(append(&mut state, Kind::Derived, missing), Err(INVALID));
+        assert!(append(&mut state, Kind::Derived, first).unwrap().is_some());
         let mut changed_revision = last.clone();
         changed_revision["playlist"]["revision"] = json!(8);
         assert_eq!(
-            append_pin(&mut state, PlaylistKind::Derived, changed_revision),
+            append(&mut state, Kind::Derived, changed_revision),
             Err(CHANGED)
         );
-        assert_eq!(
-            append_pin(&mut state, PlaylistKind::Derived, last),
-            Ok(None)
-        );
+        assert_eq!(append(&mut state, Kind::Derived, last), Ok(None));
         assert!(state.finish_parts().is_ok());
     }
 
@@ -2233,28 +2077,41 @@ mod tests {
         last["items"][0]["track"] = first["items"][0]["track"].clone();
         last["items"][0]["track"]["name"] = json!("Conflicting name");
         let mut state = ManifestState::default();
-        assert!(
-            append_pin(&mut state, PlaylistKind::Manual, first)
-                .unwrap()
-                .is_some()
-        );
-        assert_eq!(
-            append_pin(&mut state, PlaylistKind::Manual, last),
-            Err(INVALID)
-        );
+        assert!(append(&mut state, Kind::Manual, first).unwrap().is_some());
+        assert_eq!(append(&mut state, Kind::Manual, last), Err(INVALID));
         assert_eq!(state.finish_parts().err(), Some(INVALID));
     }
 
     #[tokio::test]
-    async fn empty_pin_needs_no_audio_store_and_unrecorded_occurrences_do_not_transfer() {
+    async fn empty_or_entirely_unrecorded_catalog_pins_cannot_publish() {
+        let access = account("https://fixture.invalid");
+        for (source, kind) in [("album", Kind::Album), ("artist", Kind::Artist)] {
+            for total in [0, 1] {
+                let mut body = wire_page(source, total, 0..total, None);
+                body["recordedAudioTotal"] = json!(0);
+                if total != 0 {
+                    body["items"][0]["track"]["hasAudio"] = json!(false);
+                }
+                let mut state = ManifestState::default();
+                append(&mut state, kind, body).unwrap();
+                let result = state
+                    .complete(
+                        &access,
+                        |n, count| assert_eq!((n, count), (0, total)),
+                        || Ok(()),
+                        || panic!("no audio to transfer"),
+                    )
+                    .await;
+                assert_eq!(result.err(), Some(EMPTY));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_playlist_needs_no_audio_store_and_unrecorded_occurrences_do_not_transfer() {
         let access = account("https://fixture.invalid");
         let mut state = ManifestState::default();
-        append_pin(
-            &mut state,
-            PlaylistKind::Manual,
-            wire_page("manual", 0, 0..0, None),
-        )
-        .unwrap();
+        append(&mut state, Kind::Manual, wire_page("manual", 0, 0..0, None)).unwrap();
         let mut milestones = Vec::new();
         let save = state
             .complete(
@@ -2275,16 +2132,16 @@ mod tests {
         );
         assert_eq!(milestones, [(0, 0)]);
         assert!(
-            lock_playlist_members_with(&access, &save, || {
+            lock_pin_members_with(&access, &save, || {
                 panic!("empty playlist must not open the audio store at commit")
             })
             .unwrap()
             .is_none()
         );
-        let page = saved_playlist_page(
+        let page = saved_pin_page(
             &access,
             save.membership.title,
-            PlaylistKind::Manual,
+            Kind::Manual,
             save.membership.tracks,
         )
         .await
@@ -2296,14 +2153,14 @@ mod tests {
         body["items"][0]["track"]["hasAudio"] = json!(false);
         body["items"][2]["track"] = body["items"][0]["track"].clone();
         let mut state = ManifestState::default();
-        append_pin(&mut state, PlaylistKind::Manual, body.clone()).unwrap();
+        append(&mut state, Kind::Manual, body.clone()).unwrap();
         let result = state
             .complete(&access, |_, _| {}, || Ok(()), || panic!("wrong wire count"))
             .await;
         assert_eq!(result.err(), Some(INVALID));
         body["recordedAudioTotal"] = json!(1);
         let mut state = ManifestState::default();
-        append_pin(&mut state, PlaylistKind::Manual, body).unwrap();
+        append(&mut state, Kind::Manual, body).unwrap();
         milestones.clear();
         let result = state
             .complete(
@@ -2349,6 +2206,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repinning_restores_ownerless_artist_links_on_cold_offline_reuse() {
+        use crate::api::tests::{Wire, json as response};
+        let _slot = offline::DOWNLOAD_TEST.lock().await;
+        let mut body = wire_page("album", 1, 0..1, None);
+        let track = &mut body["items"][0]["track"];
+        track["albumId"] = json!("release");
+        track["albumName"] = json!("Release");
+        track["artists"] = json!([{"id": "author", "name": "Author"}, {"name": "Guest"}]);
+        let wire = Wire::new(vec![response(&body.to_string())]);
+        let api = Arc::new(wire.api());
+        let access = Access {
+            epoch: 0,
+            session: api.test_session(),
+            api,
+            offline: false,
+            personal: Default::default(),
+        };
+        let scratch = Scratch::new();
+        let root = scratch.0.join("audio");
+        let store = OfflineStore::open(&root).unwrap();
+        let path = install_audio(&root, &access, "repeat", b"verified fixture audio");
+        let original = stdfs::read(&path).unwrap();
+        let save = fetch_manifest(&access, &pin_target(Kind::Album), || Ok(()))
+            .await
+            .unwrap()
+            .complete(&access, |_, _| {}, || Ok(()), move || Ok(store))
+            .await
+            .unwrap();
+        assert_eq!(stdfs::read(path).unwrap(), original);
+        drop(access);
+
+        let api = wire.api();
+        let session = api.test_session();
+        session.set_offline(true);
+        let store = OfflineStore::open(&root).unwrap();
+        let [download]: [Download; 1] = store.list(&api, &session).unwrap().try_into().unwrap();
+        let input = store.read(&api, &session, "repeat").unwrap();
+        assert_eq!(input.item, download.item);
+        assert_eq!(input.item.album_id, "release");
+        let page = detail_page(
+            save.membership.title,
+            Kind::Album,
+            &save.membership.tracks,
+            &HashMap::from([("repeat".into(), download)]),
+        );
+        let music = &page.rows[0].music;
+        assert_eq!(music.credits[0].artist_id(), Some("author"));
+        assert_eq!(music.credits[1].target, None);
+        assert_eq!(music.album_artist, None);
+        assert_eq!(wire.request_count(), 1, "only the collection manifest");
+    }
+
+    #[tokio::test]
+    async fn catalog_pins_verify_and_lock_only_available_audio_but_keep_the_entire_order() {
+        use crate::api::tests::{Wire, json as response};
+        let _slot = offline::DOWNLOAD_TEST.lock().await;
+        for (source, kind) in [("album", Kind::Album), ("artist", Kind::Artist)] {
+            let ids = ["missing", "unrecorded", "present", "missing", "present"];
+            let mut body = wire_page(source, ids.len(), 0..ids.len(), None);
+            for (i, id) in ids.iter().enumerate() {
+                body["items"][i]["track"] = track(id);
+            }
+            body["recordedAudioTotal"] = json!(4);
+            body["items"][1]["track"]["hasAudio"] = json!(false);
+            let gone = b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let wire = Wire::new(vec![
+                response(&body.to_string()),
+                gone.to_vec(),
+                gone.to_vec(),
+            ]);
+            let api = Arc::new(wire.api());
+            let access = Access {
+                epoch: 0,
+                session: api.test_session(),
+                api,
+                offline: false,
+                personal: Default::default(),
+            };
+            let scratch = Scratch::new();
+            let root = scratch.0.join("audio");
+            let store = OfflineStore::open(&root).unwrap();
+            install_audio(&root, &access, "present", b"verified fixture audio");
+            let state = fetch_manifest(&access, &pin_target(kind), || Ok(()))
+                .await
+                .unwrap();
+            let mut milestones = Vec::new();
+            let test_store = store.clone();
+            let save = state
+                .complete(
+                    &access,
+                    |n, total| milestones.push((n, total)),
+                    || Ok(()),
+                    move || Ok(test_store),
+                )
+                .await
+                .unwrap();
+            assert_eq!(wire.request_count(), 2);
+            assert_eq!(milestones, [(0, 5), (2, 5)]);
+            assert_eq!(save.membership.title, "Fixture collection");
+            assert_eq!(save.membership.tracks, ids);
+            assert_eq!(save.membership.provenance, None);
+            assert_eq!(save.verified_ids, ["present"]);
+            let guard = lock_pin_members_with(&access, &save, || Ok(Some(store.clone()))).unwrap();
+            assert_eq!(
+                store.remove(&access.api, &access.session, "present"),
+                Err(offline::Error::Busy)
+            );
+            drop(guard);
+            let mut state = ManifestState::default();
+            append(&mut state, kind, wire_page(source, 1, 0..1, None)).unwrap();
+            let empty = state
+                .complete(&access, |_, _| {}, || Ok(()), move || Ok(store))
+                .await;
+            assert_eq!(empty.err(), Some(EMPTY));
+            assert_eq!(wire.request_count(), 3);
+        }
+    }
+
+    #[tokio::test]
     async fn queued_transfer_verifies_unique_files_and_preserves_large_ordered_membership() {
         const TOTAL: usize = 1161;
         let access = account("https://fixture.invalid");
@@ -2368,12 +2344,9 @@ mod tests {
                 // Use IDs deliberately unrelated to track or forward position.
                 item["occurrenceId"] = json!(format!("o1_fixture_{}", TOTAL - position));
             }
-            assert_eq!(
-                append_pin(&mut state, PlaylistKind::Derived, page),
-                Ok(next)
-            );
+            assert_eq!(append(&mut state, Kind::Derived, page), Ok(next));
         }
-        assert_eq!(state.memory.tracks.unique.len(), 2);
+        assert_eq!(state.tracks.unique.len(), 2);
         let mut milestones = Vec::new();
         let test_store = store.clone();
         let save = state
@@ -2414,16 +2387,11 @@ mod tests {
             key,
             "054c3638d07b51addb399dcad039d58d44ab9a4d7dd9a2e209cf5fa7729a7055"
         );
-        let row = saved_playlist_row(
-            &key,
-            &membership.title,
-            PlaylistKind::Derived,
-            "Saved".into(),
-        );
+        let row = saved_pin_row(&key, &membership.title, Kind::Derived, "Saved".into());
         assert_eq!(row.route, Some(Route::SavedCollection(key)));
         assert_eq!(row.subtitle, "Rule playlist");
         assert_eq!(row.detail, "Saved");
-        let guard = lock_playlist_members_with(&access, &save, || Ok(Some(store.clone()))).unwrap();
+        let guard = lock_pin_members_with(&access, &save, || Ok(Some(store.clone()))).unwrap();
         assert_eq!(
             store.remove(&access.api, &access.session, "track"),
             Err(offline::Error::Busy)
@@ -2431,7 +2399,7 @@ mod tests {
         drop(guard);
         assert!(store.remove(&access.api, &access.session, "track").unwrap());
         assert_eq!(
-            lock_playlist_members_with(&access, &save, || Ok(Some(store.clone()))).err(),
+            lock_pin_members_with(&access, &save, || Ok(Some(store.clone()))).err(),
             Some(audio_error(offline::Error::NotDownloaded))
         );
     }
@@ -2483,7 +2451,7 @@ mod tests {
                 body["items"][i]["track"] = track(id);
             }
             let mut state = ManifestState::default();
-            append_pin(&mut state, PlaylistKind::Derived, body).unwrap();
+            append(&mut state, Kind::Derived, body).unwrap();
             state
         };
         let ids = ["before", "broken", "after", "broken", "after"];
@@ -2502,10 +2470,15 @@ mod tests {
         assert_eq!(milestones, [(0, 5), (1, 5), (3, 5)]);
         assert_eq!(save.membership.tracks, ids);
         assert_eq!(save.verified_ids, ["before", "after"]);
-        let guard = lock_playlist_members_with(&access, &save, || Ok(Some(store.clone()))).unwrap();
+        let guard = lock_pin_members_with(&access, &save, || Ok(Some(store.clone()))).unwrap();
         assert!(guard.is_some());
         drop(guard);
-        let available = available_tracks(&access, &store).unwrap();
+        let available: HashMap<_, _> = store
+            .list(&access.api, &access.session)
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.item.id.clone(), d))
+            .collect();
         assert!(!available.contains_key("broken"));
         let page = detail_page(
             "Fixture".into(),
@@ -2551,7 +2524,7 @@ mod tests {
         let mut body = wire_page("manual", 3, 0..3, None);
         body["items"][2]["track"] = body["items"][0]["track"].clone();
         let mut state = ManifestState::default();
-        append_pin(&mut state, PlaylistKind::Manual, body).unwrap();
+        append(&mut state, Kind::Manual, body).unwrap();
         let mut milestones = Vec::new();
         let result = state
             .complete(
@@ -2582,12 +2555,11 @@ mod tests {
     }
 
     #[test]
-    fn large_catalog_collection_reopens_projects_updates_and_removes() {
+    fn large_catalog_snapshot_undo_preserves_order_availability_and_scope() {
         const TOTAL: usize = 1161;
         let scratch = Scratch::new();
         let path = scratch.0.join(ROOT);
         let disk = IndexDir::open(&path).unwrap();
-        let _admission = disk.admit().unwrap();
         let principal = "a".repeat(64);
         let foreign = "b".repeat(64);
         let key = collection_key(&principal, "artists", "known-source");
@@ -2648,39 +2620,80 @@ mod tests {
             assert!(row.playback.is_none());
         }
 
-        let mut index = disk.read().unwrap();
-        index.replace_entry(StoredCollection {
-            scope: principal.clone(),
-            key: key.clone(),
-            kind: Kind::Artist,
-            title: "Updated artist".into(),
-            tracks: vec!["saved".into(); TOTAL + 1],
-        });
-        disk.commit(&index, || Ok(())).unwrap();
-        let mut index = disk.read().unwrap();
-        assert_eq!(index.entries.len(), 3);
-        let updated = index
-            .entries
-            .iter()
-            .find(|e| e.scope == principal && e.key == key)
-            .unwrap();
-        assert_eq!(updated.title, "Updated artist");
-        assert_eq!(updated.tracks.len(), TOTAL + 1);
-        assert!(index.remove_entry(&principal, &key));
-        disk.commit(&index, || Ok(())).unwrap();
+        assert_eq!(page.snapshot_undo, None);
+        disk.remove(&principal, &key, None, || Ok(())).unwrap();
+        drop(disk);
 
-        let local = disk
-            .read()
-            .unwrap()
-            .in_scope(&principal)
-            .collect::<Vec<_>>();
-        assert_eq!(local.len(), 1);
-        assert_eq!(local[0].key, sibling_key);
-        assert_eq!(local[0].tracks, ["saved", "missing", "saved"]);
-        let other = disk.read().unwrap().in_scope(&foreign).collect::<Vec<_>>();
-        assert_eq!(other.len(), 1);
-        assert_eq!(other[0].key, key);
-        assert_eq!(other[0].tracks, vec!["foreign"; 40]);
+        let disk = IndexDir::open(&path).unwrap();
+        let index = disk.read().unwrap();
+        assert_eq!(index.entries.len(), 3);
+        let entry = &index.entries[2];
+        let deadline = entry.undo_until.unwrap();
+        assert!(before_deadline(deadline));
+        let row = list_row(entry.clone(), &available);
+        assert_eq!(row.snapshot_undo, Some(deadline));
+        assert_eq!(row.detail, "581 of 1161 songs available");
+        let pending = entry.clone().detail_page(&available);
+        assert_eq!(pending.snapshot_undo, Some(deadline));
+        assert_eq!(pending.total, page.total);
+        assert_eq!(pending.rows.len(), page.rows.len());
+        for sibling in &index.entries[..2] {
+            assert_eq!(sibling.undo_until, None);
+        }
+        assert_eq!(index.in_scope(&principal).count(), 2);
+
+        disk.remove(&principal, &key, None, || Ok(())).unwrap();
+        assert_eq!(
+            disk.remove(&principal, &key, Some(deadline - 1), || Ok(())),
+            Err(UNDO_UNAVAILABLE)
+        );
+        assert_eq!(
+            disk.remove(&foreign, &key, Some(deadline), || Ok(())),
+            Err(UNDO_UNAVAILABLE)
+        );
+        disk.remove(&principal, &key, Some(deadline), || Ok(()))
+            .unwrap();
+        assert_eq!(
+            disk.remove(&principal, &key, Some(deadline), || Ok(())),
+            Err(UNDO_UNAVAILABLE)
+        );
+        assert_eq!(serde_json::to_value(disk.read().unwrap()).unwrap(), fixture);
+    }
+
+    #[test]
+    fn snapshot_expiry_survives_reopen_and_duplicate_removals_never_restart_it() {
+        let scratch = Scratch::new();
+        let scope = "a".repeat(64);
+        let pending = "b".repeat(64);
+        let expired = "c".repeat(64);
+        let playlist = "d".repeat(64);
+        let deadline = undo_deadline().unwrap() - 1;
+        let fixture = json!({"version": 1, "entries": [
+            {"scope": scope, "key": pending, "kind": "album", "title": "Same",
+                "tracks": ["one"], "undo_until": deadline},
+            {"scope": scope, "key": expired, "kind": "artist", "title": "Same",
+                "tracks": ["one"], "undo_until": 1},
+            {"scope": scope, "key": playlist, "kind": "manual", "title": "Same",
+                "tracks": ["one"]},
+        ]});
+        write_index_fixture(&scratch.0, &fixture);
+        let disk = IndexDir::open(&scratch.0).unwrap();
+        let index = disk.read().unwrap();
+        assert_eq!(index.entries.len(), 3);
+        let mut visible = index.in_scope(&scope);
+        assert_eq!(visible.next().unwrap().key, pending);
+        assert!(visible.next().is_none());
+        assert_eq!(
+            disk.remove(&scope, &expired, Some(1), || Ok(())),
+            Err(UNDO_UNAVAILABLE)
+        );
+        disk.remove(&scope, &pending, None, || Ok(())).unwrap();
+        disk.remove(&scope, &expired, None, || Ok(())).unwrap();
+        disk.remove(&scope, &playlist, None, || Ok(())).unwrap();
+        let pruned = serde_json::to_value(disk.read().unwrap()).unwrap();
+        assert_eq!(pruned["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(pruned["entries"][0], fixture["entries"][0]);
+        assert_eq!(pruned["entries"][1], fixture["entries"][2]);
     }
 
     #[test]
@@ -2688,7 +2701,7 @@ mod tests {
         let scratch = Scratch::new();
         let path = scratch.0.join(ROOT);
         let disk = IndexDir::open(&path).unwrap();
-        let _admission = disk.admit().unwrap();
+        let admission = disk.admit().unwrap();
         let scope = "a".repeat(64);
         let mut index = Index::empty();
         for i in 0..68 {
@@ -2698,17 +2711,18 @@ mod tests {
                 kind: Kind::Album,
                 title: format!("Album {i}"),
                 tracks: vec!["x".repeat(512); 128],
+                undo_until: (i == 0).then_some(1),
             });
         }
         disk.commit(&index, || Ok(())).unwrap();
-        let mut index = disk.read().unwrap();
-        assert_eq!(index.entries.len(), 68);
-        let removed_key = index.entries[0].key.clone();
-        assert!(index.remove_entry(&scope, &removed_key));
-        disk.commit(&index, || Ok(())).unwrap();
+        drop(admission);
+        disk.remove(&scope, &index.entries[1].key, None, || Ok(()))
+            .unwrap();
         // The remaining index still exceeds both former product quotas.
         assert!(stdfs::metadata(path.join(INDEX)).unwrap().len() > 4 * 1024 * 1024);
-        assert_eq!(disk.read().unwrap().in_scope(&scope).count(), 67);
+        let pruned = disk.read().unwrap();
+        assert_eq!(pruned.entries.len(), 67);
+        assert_eq!(pruned.in_scope(&scope).count(), 67);
     }
 
     #[test]
@@ -2773,6 +2787,7 @@ mod tests {
             title: "Fixture".into(),
             kind: Kind::Album,
             tracks: vec!["two".into(), "one".into(), "two".into()],
+            undo_until: None,
         });
         disk.commit(&index, || check_live(&first)).unwrap();
         assert_eq!(
@@ -2866,12 +2881,19 @@ mod tests {
 
         let foreign = account("https://other.invalid");
         let foreign_scope = scope(&foreign).unwrap();
-        let mut index = disk.read().unwrap();
-        assert!(!index.remove_entry(&foreign_scope, &key));
+        disk.remove(&foreign_scope, &key, None, || check_live(&foreign))
+            .unwrap();
         assert_eq!(disk.read().unwrap().in_scope(&foreign_scope).count(), 0);
-        assert!(index.remove_entry(&scope(&next).unwrap(), &key));
-        let _admission = disk.admit().unwrap();
-        disk.commit(&index, || check_live(&next)).unwrap();
-        assert_eq!(disk.read().unwrap().in_scope(&principal).count(), 0);
+        assert_eq!(disk.read().unwrap().entries[0].undo_until, None);
+        let remove = |undo| disk.remove(&principal, &key, undo, || check_live(&next));
+        let admission = disk.admit().unwrap();
+        assert_eq!(remove(None), Err(BUSY));
+        drop(admission);
+        remove(None).unwrap();
+        let deadline = disk.read().unwrap().entries[0].undo_until.unwrap();
+        remove(Some(deadline)).unwrap();
+        let restored = disk.read().unwrap().in_scope(&principal).next().unwrap();
+        assert_eq!(restored.undo_until, None);
+        assert_eq!(restored.tracks, ["two", "one", "two"]);
     }
 }

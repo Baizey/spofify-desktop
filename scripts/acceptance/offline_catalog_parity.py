@@ -27,16 +27,18 @@ import shutil
 import signal
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
 from time import sleep
 
 sys.dont_write_bytecode = True
-from audio_smoke import heard_tone, output as private_pcm
+from audio_smoke import heard_tone, output as private_pcm, silence
 from catalog_continuity import View, query
 from fixture import Failure, check, private_env
 from native import (ALT, DOWN, END, ESCAPE, LEFT, RETURN, assert_playlist_spacing, bounds, contains,
                     desktop, element_id, element_type, player_bar, verify, visible_playlist_lines, wait)
-from offline_catalog_parity_wire import ALBUM, COUNT, FREQUENCIES, MANUAL, ORDER, RULES, TITLES, Wire
+from offline_catalog_parity_wire import (ALBUM, ALBUM_FALLBACK, ARTIST, BUNDLE_COLORS, COUNT, FREQUENCIES,
+                                         HTTP_COLORS, MANUAL, OFFLINE_SONG, ONLINE_SONG, ORDER, RULES,
+                                         TITLES, TRACKS, Wire, art_path)
 from settings import resize
 
 MODE = (1280, 840)
@@ -132,17 +134,22 @@ class Review(View):
             return {}
         lines = visible_playlist_lines(elements, viewport)
         result = {}
+        links = {}
         for face in elements:
-            match = SONG.fullmatch(face.get("accessibleDescription", ""))
+            description = face.get("accessibleDescription", "")
             label = face.get("accessibleLabel", "")
-            if not match or not (face.get("accessibleRole") == "Text" or label.startswith("Play track: ")):
+            album_link = label.startswith("Open album for ")
+            match = SONG.fullmatch(description.partition(", Album: ")[0] if album_link else description)
+            if not match or not (face.get("accessibleRole") == "Text" or album_link or label.startswith("Play track: ")):
                 continue
             line = next((e for e in lines if contains(e, face)), None)
             if line is not None:
                 number = int(match[1])
-                check(number not in result, f"duplicate native occurrence face Song {number}")
-                result[number] = (line, face)
-        return result
+                # Unavailable recordings keep the album link, not a Play face.
+                faces = links if album_link else result
+                check(number not in faces, f"duplicate native occurrence face Song {number}")
+                faces[number] = (line, face)
+        return links | result
 
     def song(self, number, timeout=4):
         return wait(f"fully visible Song {number}", lambda: self.visible_songs().get(number), timeout)
@@ -205,14 +212,78 @@ class Review(View):
     def nav(self, name):
         self.window.open_section(name)
 
+    def rendered_art(self, tag, owner, kind, color, *, catalog=True):
+        self.park()
+        def visible_cover():
+            cover = element_type(self.window.subtree(owner), kind)
+            if cover and contains(owner, cover) and (not catalog or contains(self.scroll_node(), cover)):
+                return bounds(cover)
+        try:
+            box = wait(f"{tag} visible {kind}", visible_cover, 5)
+        except Failure:
+            self.frame(tag + "-missing")
+            raise
+        png, matches, area = None, 0, 0
+
+        def painted():
+            nonlocal png, matches, area
+            png = self.frame()
+            rgb, width, height = self.rgb(png, box)
+            area = width * height
+            matches = sum(rgb[i:i+3] == color for i in range(0, len(rgb), 3))
+            # The PNG's corner patch and circular portrait mask leave well
+            # over half of each real cover painted in its own unique color.
+            return matches > area / 2
+
+        try:
+            wait(f"{tag} rendered {color.hex()} artwork", painted, 5)
+        finally:
+            if png:
+                with (self.output / (tag + ".png")).open("xb") as file:
+                    file.write(png)
+                self.event(artwork=tag, bounds=box, expected=color.hex(), pixels=matches, area=area,
+                           sha256=sha256(png).hexdigest())
+
+    def row_art(self, number, *, bundled):
+        track = TRACKS[ORDER[number - 1]]
+        source = "bundle" if bundled else "http"
+        tag = f"{self.wire.phase}-{source}-song-{number}"
+        with verify(self.failures, tag):
+            line, face = self.song(number)
+            check(face.get("accessibleLabel") == "Play track: " + track["name"],
+                  f"Song {number} is not {track['name']}")
+            color = BUNDLE_COLORS[track["id"]] if bundled else HTTP_COLORS[art_path(track)]
+            self.rendered_art(tag, line, "Cover", color)
+
+    def player_art(self, tag, index, color):
+        dock = player_bar(self.window)
+        self.window.find("Open album for " + name_filter(TITLES[index]), roles=("Button",), within=dock)
+        card = wait("Queue current card", lambda: element_type(self.window.elements(), "CurrentCard"))
+        self.rendered_art(f"{tag}-queue-{index}", card, "Cover", color, catalog=False)
+        self.rendered_art(f"{tag}-player-{index}", dock, "Cover", color, catalog=False)
+
+    def hero_art(self, item):
+        tag = f"{self.wire.phase}-{item['kind']}-hero"
+        with verify(self.failures, tag):
+            header = element_type(self.window.elements(), "SpotlightHeader")
+            check(header and contains(header, self.window.title(item["name"])), f"{tag}: wrong native header")
+            color = ALBUM_FALLBACK if item["kind"] == "album" else HTTP_COLORS[art_path(item)]
+            self.rendered_art(tag, header, "SpotlightCover", color)
+
     def pin(self, title):
         self.open_detail(title)
         self.find("Save offline")
+        self.row_art(1, bundled=False)
+        self.row_art(3, bundled=False)
         self.window.click("Save offline")
         def committed():
             return next((e for e in self.window.elements() if self.window.matches(e, "Remove offline save") and
                          e.get("accessibleChecked") and e.get("accessibleDescription") == "Saved on this device"), None)
         wait(f"committed offline audio for {title}", committed, 28)
+        # No navigation or mode change: the bundle must replace even a warm
+        # HTTP image on the still-visible first occurrence.
+        self.row_art(1, bundled=True)
+        self.wire.check_downloads(TRACKS[:-1])
         check("Saved" in self.window.rail_playlist(title).get("accessibleDescription", ""),
               "missing sidebar download state")
 
@@ -346,11 +417,16 @@ class Review(View):
         top = self.detail_top(tag, title, saved=saved)
         self.window.absent(FORBIDDEN, roles=("Button",))
         if tag == "offline-rules":
-            self.window.absent(r"Play(?: track:)? " + name_filter(TITLES[4]), roles=("Button",))
-            check(self.song(5)[1].get("accessibleLabel") != "Play track: " + TITLES[4],
-                  "the local detail made the intentionally unsaved coda playable")
-        last = COUNT - (tag == "offline-rules")
+            self.window.absent(r"Play(?: track:)? " + name_filter(TITLES[-1]), roles=("Button",))
+            check(self.song(5)[1].get("accessibleLabel") == "Open album for " + TITLES[-1],
+                  "the unsaved coda must keep its album link but not a Play action")
+        if tag == "offline-manual":
+            self.near(OFFLINE_SONG, OFFLINE_SONG)
+            self.row_art(OFFLINE_SONG, bundled=True)
+        last = COUNT
         rows = self.near(99, 102)
+        if tag in ("online-manual", "offline-manual"):
+            self.row_art(ONLINE_SONG, bundled=True)
         boxes = [bounds(rows[n][0]) for n in range(99, 103)]
         assert_playlist_spacing(boxes)
         self.park()
@@ -371,7 +447,10 @@ class Review(View):
             self.window.saved_tab()
         else:
             self.window.back_control(enabled=False)
-            self.window.title(title)
+            # The hero title is offscreen at End. Back on a root must leave
+            # both the selected playlist and the exact focused occurrence intact.
+            check(self.window.rail_playlist(title).get("accessibleChecked") and self.focused_song(last),
+                  f"{tag}: Back changed the selected playlist or its tail focus")
         return top
 
     def focused_song(self, number):
@@ -427,6 +506,115 @@ class Review(View):
         self.sample_search("title-back-offline" if offline else "title-back-online")
         self.window.shortcut(ALT, LEFT)
         self.window.section("History")
+
+    def open_credit(self):
+        line, _ = self.song(1)
+        self.window.click("Open artist: " + name_filter(ARTIST["name"]), within=line)
+        self.window.title(ARTIST["name"])
+        self.find("Open " + name_filter(ALBUM["name"]))
+
+    def background_pin(self, target):
+        kind, title = target["kind"], target["name"]
+        self.open_detail(MANUAL)
+        if kind == "artist":
+            self.open_credit()
+            self.window.title("Your plays")
+        else:
+            self.window.click("Open album for " + name_filter(TITLES[0]), within=self.song(1)[0])
+        self.window.title(title)
+        self.hero_art(target)
+        self.wire.release_catalog.clear()
+        try:
+            self.window.click("Save offline")
+            wait("held " + kind, lambda: self.wire.matches("catalog-held", kind=kind + "s"), 4)
+            self.nav("History")
+            self.wire.record("navigated-during-save", kind=kind)
+        finally:
+            self.wire.release_catalog.set()
+        self.open_detail(title, saved=True)
+        wait("committed " + kind, lambda: any(self.window.matches(e, "Remove offline save") and
+             e.get("accessibleChecked") for e in self.window.elements()), 10)
+        self.frame(kind + "-committed")
+
+    def offline_undo(self, title, tag):
+        self.open_detail(title, saved=True)
+        self.find("Remove offline save")
+        self.window.click("Remove offline save")
+        self.find("Undo removal")
+        self.window.title(title)
+        self.song_face(1, TITLES[0])
+        self.frame(tag + "-pending-removal")
+        self.open_detail(title, saved=True)
+        self.find("Undo removal")
+        self.song_face(1, TITLES[0])
+        self.window.click("Undo removal")
+        wait("restored " + title, lambda: any(self.window.matches(e, "Remove offline save") and
+             e.get("accessibleChecked") for e in self.window.elements()), 4)
+        self.song_face(1, TITLES[0])
+        self.frame(tag + "-restored")
+
+    def collection_pins(self):
+        for target in (ALBUM, ARTIST):
+            self.background_pin(target)
+        # The album adds the Coda; the artist reuses every download.
+        self.wire.check_downloads(TRACKS)
+        self.go_offline("collections")
+        for title, tag in ((MANUAL, "playlist"), (ALBUM["name"], "album"), (ARTIST["name"], "artist")):
+            self.offline_undo(title, tag)
+        self.open_credit()
+        self.hero_art(ARTIST)
+        self.frame("offline-credit-to-artist")
+        self.window.click("Open " + name_filter(ALBUM["name"]))
+        self.window.title(ALBUM["name"])
+        self.window.title("Tracks")
+        self.find("Play track: " + name_filter(TITLES[-1]))
+        self.hero_art(ALBUM)
+        self.window.click("Back")
+        self.window.title(ARTIST["name"])
+        self.find("Open " + name_filter(ALBUM["name"]))
+        self.window.click("Back")
+        self.song_face(1, TITLES[0])
+        print("PASS background saves, shared audio, offline Undo and artist/album Back", flush=True)
+
+    def replay_after_reconnect(self, pcm, *, keep_playing):
+        def search_track():
+            self.nav("History")
+            query(self.window, ROW_TITLE)
+            self.window.search_filter()
+            self.find("Play track: " + ROW_TITLE)
+
+        def play():
+            self.window.click_element(self.find("Play track: " + ROW_TITLE), double=True)
+
+        def audible(phase):
+            start = pcm.stat().st_size
+            wait(phase + " 330 Hz PCM", lambda: heard_tone(pcm, hz=FREQUENCIES[ROW_TITLE], start=start), 6)
+            self.window.find("Pause", roles=("Button",), within=player_bar(self.window))
+            self.event(replay_phase=phase, pcm_witness_hz=FREQUENCIES[ROW_TITLE], sample_bytes_from=start)
+
+        search_track()
+        play()
+        audible("offline")
+        if not keep_playing:
+            self.window.click("Pause", within=player_bar(self.window))
+            self.window.find("Play", roles=("Button",), within=player_bar(self.window))
+            silence(pcm, "paused offline")
+        self.frame("same-track-before-reconnect")
+        self.reconnect("same-track", success=True)
+        search_track()
+        if keep_playing:
+            audible("private playback after reconnect")
+        else:
+            silence(pcm, "reconnect kept the offline pause")
+        self.wire.allow_replay.set()
+        play()
+        wait("same-track Play settlement", lambda: self.wire.matches("replay-applied"), 4)
+        wait("advancing shared visit", lambda: self.wire.matches("replay-playing"), 5)
+        # Never count samples from the private run as proof of the shared one.
+        audible("online replay")
+        self.frame("first-online-play-same-track")
+        state = "playing" if keep_playing else "paused"
+        print(f"PASS reconnected while {state}; first online Play of same track applied and audible", flush=True)
 
     def fixture_offline_intent(self, root):
         path = root / "parity-mode-intent"
@@ -492,13 +680,17 @@ class Review(View):
         try:
             self.window.click("Go online")
             wait("the explicit reconnect validation GET is held", lambda: len(self.wire.matches("probe-held")) > count, 2.5)
-            self.find("Stay offline", timeout=1)
+            self.find("Reconnecting…", roles=("Text",), timeout=1)
+            self.find("Work offline", timeout=1)
             self.frame(tag + "-held-validation")
             if not success:
-                self.window.click("Stay offline")
+                self.window.click("Work offline")
+                self.find("Go online", timeout=1)
+                self.wire.record("reconnect-cancelled")
         finally:
             self.wire.finish_probe(success)
         self.find("Work offline" if success else "Go online")
+        self.find("Online" if success else "Offline", roles=("Text",))
         self.window.section("Settings")
         if success:
             wait("reconnected authenticated account socket", lambda: len(self.wire.matches("socket-open")) >
@@ -639,16 +831,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--desktop", required=True, type=Path)
     parser.add_argument("--capture-dir", required=True, type=Path)
+    artwork = parser.add_mutually_exclusive_group()
+    artwork.add_argument("--cold-artwork", action="store_true", help="restart offline using a private Secret Service (stock app only)")
+    artwork.add_argument("--queue-artwork", action="store_true", help="compare current Queue, player and row with missing or delayed player artwork")
     parser.add_argument("--pcm", action="store_true", help="also witness actual local decoder output on an owned monitor")
+    parser.add_argument("--keep-playing", action="store_true", help="with --pcm, reconnect without pausing the private track")
     parser.add_argument("--wire-port", type=int, default=0, help="owned fixture port (default: ephemeral)")
     parser.add_argument("--mcp-port", type=int, default=0, help="owned Slint MCP port (default: ephemeral)")
     parser.add_argument("--in-place-fixture", action="store_true", help="binary is the fixture example; exercise its private mode intent")
     parser.add_argument("--frames-first", action="store_true", help="short run: capture Playlists and partial Rules before deeper input checks")
-    parser.add_argument("--scratch-dir", type=Path, default=Path("/tmp"),
+    parser.add_argument("--scratch-dir", type=Path, default=Path(gettempdir()),
                         help="parent for temporary private HOME/XDG/store; use /dev/shm in a FUSE worker")
     args = parser.parse_args()
+    if (args.cold_artwork or args.queue_artwork) and (args.in_place_fixture or args.pcm or args.frames_first):
+        parser.error("artwork checks run a stock journey without --pcm, --frames-first or --in-place-fixture")
+    if args.keep_playing and not args.pcm:
+        parser.error("--keep-playing requires --pcm")
     scratch = args.scratch_dir.resolve(strict=True)
-    check(scratch in (Path("/tmp").resolve(), Path("/dev/shm").resolve()), "choose /tmp or /dev/shm for the isolated profile")
+    temporary = Path(gettempdir()).resolve()
+    check(scratch in (Path("/tmp").resolve(), Path("/dev/shm").resolve()) or scratch.is_relative_to(temporary),
+          "choose /tmp, /dev/shm or a private directory under TMPDIR for the isolated profile")
     check(all(0 <= port <= 65535 for port in (args.wire_port, args.mcp_port))
           and (not args.wire_port or args.wire_port != args.mcp_port), "ports must be distinct or ephemeral")
     binary = args.desktop.resolve(strict=True)
@@ -656,19 +858,19 @@ def main():
     check(magick, "ImageMagick is needed for rendered ink and focus measurements")
     output = args.capture_dir.resolve()
     allowed = Path.home() / "repos/spofify-desktop-temporary"
-    check(output.is_relative_to(Path("/tmp")) or output.is_relative_to(allowed.resolve()),
-          "use a new capture directory under /tmp or ~/repos/spofify-desktop-temporary")
+    check(any(output.is_relative_to(root) for root in (temporary, Path("/tmp").resolve(), allowed.resolve())),
+          "use a new capture directory under TMPDIR, /tmp or ~/repos/spofify-desktop-temporary")
     check(output.name.startswith("offline_catalog_parity"), "use a task-specific offline_catalog_parity* capture directory")
     output.mkdir(mode=0o700)
     (output / "binary.sha256").write_text(sha256(binary.read_bytes()).hexdigest() + "\n")
     print(f"Native evidence: {output}", flush=True)
-    wire = Wire(output, args.wire_port)
+    wire = Wire(output, args.wire_port, queue_artwork=args.queue_artwork)
     failures = []
     with (TemporaryDirectory(prefix="spofify-offline-catalog-", dir=scratch) as name,
-          TemporaryDirectory(prefix="spofify-offline-binary-", dir="/tmp") as binary_dir):
+          TemporaryDirectory(prefix="spofify-offline-binary-", dir=temporary) as binary_dir):
         root = Path(name)
         # /dev/shm can be noexec outside the worker. Keep all private profile
-        # directories beneath scratch, but launch the owned /tmp binary copy.
+        # directories beneath scratch, but launch the owned temporary binary copy.
         private_binary = Path(binary_dir) / "spofify-desktop"
         shutil.copy2(binary, private_binary)
         private_binary.chmod(0o700)
@@ -676,11 +878,15 @@ def main():
         no_bus = "unix:path=" + env["XDG_RUNTIME_DIR"] + "/no-bus"
         env.update(DBUS_SESSION_BUS_ADDRESS=no_bus, DBUS_SYSTEM_BUS_ADDRESS=no_bus)
         try:
-            with (private_pcm(root, env) if args.pcm else nullcontext(None)) as pcm, wire.serve() as ready:
+            with (private_pcm(root, env) if args.pcm or args.cold_artwork else nullcontext(None)) as pcm, wire.serve() as ready:
                 if args.in_place_fixture:
                     env["SPOFIFY_OFFLINE_PARITY_WIRE_ORIGIN"] = ready["origin"]
-                with desktop(private_binary, root, env, multisize=True, mcp_port=args.mcp_port) as window:
-                    failures = journey(window, output, magick, wire, ready, args, root, pcm)
+                if args.cold_artwork:
+                    failures = cold_artwork(private_binary, root, env, output, magick, wire, ready, args.mcp_port)
+                else:
+                    with desktop(private_binary, root, env, multisize=True, mcp_port=args.mcp_port) as window:
+                        failures = journey(window, output, magick, wire, ready, args, root, pcm)
+                wire.check_artwork()
         finally:
             log = root / "desktop.log"
             if log.exists():
@@ -689,23 +895,111 @@ def main():
     print(f"PASS offline catalog rendered and wire parity: {output}", flush=True)
 
 
-def journey(window, output, magick, wire, ready, args, root, pcm):
+def cold_artwork(binary, root, env, output, magick, wire, ready, port):
+    from offline_session_relaunch import private_keyring, store_metadata
+    with private_keyring(root, env, sys.executable) as (private, receipts):
+        # The keyring harness normally uses a non-clocked null sink. Keep the
+        # monitored output here so a two-minute song lasts two minutes.
+        private.update({k: env[k] for k in ("ALSA_CONFIG_PATH", "PULSE_SERVER")})
+
+        def launch():
+            return desktop(binary, root, private, multisize=True, mcp_port=port)
+
+        initial = output / "initial"
+        initial.mkdir()
+        with launch() as window:
+            review = sign_in(window, initial, magick, wire, ready)
+            review.pin(MANUAL)
+            review.open_credit()
+            review.hero_art(ARTIST)
+            check(not review.failures, "; ".join(review.failures))
+        # Online again, but with no process-local cache. Re-read the same
+        # bundled cover, audio-only track thumbnail and artist portrait.
+        with launch() as window:
+            review = sign_in(window, output, magick, wire, ready, remember=True)
+            review.open_detail(MANUAL)
+            review.row_art(1, bundled=True)
+            review.row_art(3, bundled=False)
+            review.open_credit()
+            review.hero_art(ARTIST)
+            review.go_offline("restart")
+            # Work offline persists a device preference, not a new secret.
+            mode = Path(private["XDG_CONFIG_HOME"]) / "spofify-desktop" / "offline-mode-v2.json"
+            check(json.loads(mode.read_bytes())["manual_offline"] and store_metadata(private).get("active")
+                  and receipts() == ["store online"], "missing remembered account or manual offline preference")
+            check(not review.failures, "; ".join(review.failures))
+        # Same profile and wire, brand new process. No session validation,
+        # account socket or image GET is permitted, including during startup.
+        mark = len(wire.events)
+        with launch() as window:
+            resize(window, MODE)
+            window.section("History")
+            review = Review(window, output, magick, wire)
+            review.open_detail(MANUAL)
+            review.row_art(1, bundled=True)
+            review.row_art(3, bundled=False)
+            review.open_credit()
+            review.hero_art(ARTIST)
+            window.click("Open " + name_filter(ALBUM["name"]))
+            window.title(ALBUM["name"])
+            review.hero_art(ALBUM)
+            review.open_detail(MANUAL)
+            for i in (0, 2):
+                window.click_element(review.song_face(i + 1, TITLES[i]), double=True)
+                color = BUNDLE_COLORS.get(TRACKS[i]["id"], HTTP_COLORS[art_path(TRACKS[i])])
+                review.player_art("cold", i, color)
+            window.click("Open Now Playing", within=player_bar(window))
+            now = wait("Now Playing page", lambda: element_type(window.elements(), "NowPlaying"))
+            review.rendered_art("cold-now-playing", now, "Cover", color, catalog=False)
+        check(not wire.events[mark:], "unexpected wire traffic during cold offline launch")
+        check(receipts() == ["store online", "lookup"], "cold launch did not restore the synthetic account")
+        return review.failures
+
+
+def sign_in(window, output, magick, wire, ready, *, remember=False):
     resize(window, MODE)
     check(window.window_properties()["scaleFactor"] == 1, "expected one scale-1 display")
     window.find("Sign in")
-    window.fill("Server( origin| URL| address)?", ready["origin"])
-    window.fill("Username", ready["username"])
+    if remember:
+        from native import REMEMBER_LOGIN
+        window.click(REMEMBER_LOGIN)
+    else:
+        window.fill("Server( origin| URL| address)?", ready["origin"])
+        window.fill("Username", ready["username"])
     window.fill("Password", ready["password"])
     window.click("Sign in")
     window.section("History")
     review = Review(window, output, magick, wire)
-    failures = review.failures
     # The wide shell may start with its Queue lane open. Keep comparison
     # captures in one layout and make later queue clicks genuine transitions.
     close_queue = next((e for e in window.elements() if window.matches(e, "Close play queue")
                         and e.get("accessibleRole") == "Button" and e.get("accessibleEnabled")), None)
     if close_queue:
         window.click_element(close_queue)
+    return review
+
+
+def journey(window, output, magick, wire, ready, args, root, pcm):
+    review = sign_in(window, output, magick, wire, ready)
+    failures = review.failures
+    if args.queue_artwork:
+        wait("first player lookup missed", lambda: wire.matches("player-cover-missed"))
+        window.click("Play queue")
+        review.open_detail(MANUAL)
+        review.row_art(1, bundled=False)
+        review.row_art(2, bundled=False)
+        review.player_art("late-row", 0, HTTP_COLORS[art_path(TRACKS[0])])
+        # Only the disposable profile loses its disk cache. The displayed row
+        # must immediately supply the correct cover for the next shared cursor.
+        cache = root / "data" / "spofify-artwork-v1"
+        cache.rename(cache.with_name("evicted"))
+        wire.next_cover.set()
+        try:
+            wait("second player lookup held", lambda: wire.matches("player-cover-held"))
+            review.player_art("late-player", 1, HTTP_COLORS[art_path(TRACKS[1])])
+        finally:
+            wire.release_cover.set()
+        return failures
     with verify(failures, f"online save {MANUAL}"):
         review.pin(MANUAL)
     if args.frames_first:
@@ -769,6 +1063,10 @@ def journey(window, output, magick, wire, ready, args, root, pcm):
             if wire.phase == "offline":
                 with verify(failures, f"reconnect after in-place mode change of {title or 'Search'}"):
                     review.reconnect("in-place-return-" + ("manual" if title else "search"), success=True)
+    with verify(failures, "background catalog pins and offline Undo"):
+        review.collection_pins()
+        if pcm is not None:
+            review.replay_after_reconnect(pcm, keep_playing=args.keep_playing)
     return failures
 
 

@@ -45,7 +45,7 @@ def playlist_option_trigger(title):
 EDITORS = {"Rename": ("Rename playlist", "Playlist name"),
            "Edit rules": ("Edit playlist rules", None),
            "Delete": ("Delete “{}”?", None)}
-DETAIL_ACTIONS = ("Play", "Add to queue", "Save offline", "Remove offline save",
+DETAIL_ACTIONS = ("Play", "Add to queue", "Save offline", "Remove offline save", "Undo removal",
                   "Remove from Saved", "Find in playlist", "Add songs", "Playlist actions", *EDITORS)
 
 
@@ -309,16 +309,14 @@ def real_playlist_actions(window, api, ready):
           flush=True)
 
 
-def cancel_remove_confirmation(window, title, action="Remove offline save"):
-    window.click(action)
-    heading = f"Remove offline save for “{title}”?" if action == "Remove offline save" else f"Remove from Saved: “{title}”?"
-    window.title(heading)
-    window.find(action, roles=("Button",), within=element_type(window.elements(), "Editor"))
-    window.find("Cancel", roles=("Button",))
-    window.key(RETURN)  # The default must cancel, never remove the pin.
+def undo_removal(window, title):
+    window.click("Remove offline save")
     window.title(title)
-    window.find(action, roles=("Button",))
+    window.find("Undo removal", roles=("Button",))
     window.absent("Cancel", roles=("Button",))
+    window.click("Undo removal")
+    window.find("Remove offline save", roles=("Button",))
+    window.title(title)
 
 
 def real_playlist_offline_actions(window, ready, *, offline_mode):
@@ -393,9 +391,9 @@ def real_playlist_offline_actions(window, ready, *, offline_mode):
     print("PASS sidebar Save created durable intent visible in Saved offline and its online detail", flush=True)
     row_toggle(saved=True)
     detail_toggle(saved=True)
-    cancel_remove_confirmation(window, name)
+    undo_removal(window, name)
     detail_actions(window, pinned, menu=menu)
-    print("PASS online row reflects durable pin; direct detail removal asks for confirmation with Cancel first", flush=True)
+    print("PASS online removal and Undo keep the playlist in place", flush=True)
 
     work_offline()
     window.open_saved()
@@ -411,59 +409,44 @@ def real_playlist_offline_actions(window, ready, *, offline_mode):
     print("PASS explicit Work offline keeps the checked Saved row action and direct detail removal", flush=True)
     if window.output:
         window.pixels("playlist-actions-real-offline-detail-saved")
-    cancel_remove_confirmation(window, name)
-    window.key(RETURN)  # Reopen from the restored direct removal action.
-    window.title(f"Remove offline save for “{name}”?")
-    window.click("Remove offline save", within=element_type(window.elements(), "Editor"))
-    window.saved_tab()  # A successful removal returns to the listing itself.
-    window.back_control(enabled=True)
-
-    def only_independent_save_remains():
-        buttons = [e for e in window.elements() if e.get("accessibleRole") == "Button"]
-        return (any(window.matches(e, f"Play track: {TRACK}") for e in buttons)
-                and not any(window.matches(e, f"Open {label}") for e in buttons))
-
-    wait("offline listing drops playlist but keeps the independently saved track", only_independent_save_remains)
-    print("PASS offline detail unpin removed the playlist and retained the independent track", flush=True)
-    window.click("Settings")
-    window.reveal_connection()
+    window.click("Remove offline save")
+    saved_detail_actions("Undo removal", offline=True)
+    window.open_saved()
+    window.reveal_saved_button(f"Open {label}")
+    window.click(f"Open {label}")
+    window.click("Undo removal")
+    saved_detail_actions("Remove offline save", offline=True)
+    print("PASS removal retains the playlist and allows offline Undo after navigation", flush=True)
+    window.open_saved()
+    window.reveal_saved_button("Go online")
     window.click("Go online")
     window.find("Work offline", roles=("Button",))
-    window.section("Settings")
-    window.find("Create playlist", roles=("Button",))  # Account actions are live again.
-    row_toggle(saved=False)
-    detail_toggle(saved=False)
-    print("PASS real Go fixture: online row/detail reflect durable Save; offline detail removes only the playlist; "
-          "both online toggles return to Save offline", flush=True)
+    window.find("Create playlist", roles=("Button",))
+    row_toggle(saved=True)
+    detail_toggle(saved=True)
 
-    # The Go fixture has no legacy saved playlist. Save its stock album through
-    # the UI to reach the same legacy Saved Collection detail/remove path.
     album = next(t["name"] for t in ready["targets"] if t["kind"] == "album")
     album_label = re.escape(album)
     open_manual(window)
     window.click_element(track_link(window, title_link(TRACK)))
     window.title(album)
     window.click("Save offline")
-    window.find(r"Saved (?:all \d+ tracks on this device\.|\d+ of \d+ tracks\. Some audio is unavailable\.)",
-                roles=("Text",), timeout=60)
-    window.open_saved()
+    window.open_saved()  # No waiting for a foreground save or success notice.
+    window.reveal_saved_button(f"Open {album_label}")
     window.click(f"Open {album_label}")
     window.title(album)
-    saved_detail_actions("Remove from Saved", offline=False)
+    wait("album committed", lambda: any(window.matches(e, "Remove offline save") and
+         e.get("accessibleChecked") for e in window.elements()), timeout=60)
+    undo_removal(window, album)
     work_offline()
-    window.open_saved()
+    window.reveal_saved_button(f"Open {album_label}")
     window.click(f"Open {album_label}")
     window.title(album)
-    saved_detail_actions("Remove from Saved", offline=True)
-    cancel_remove_confirmation(window, album, "Remove from Saved")
-    window.key(RETURN)
-    window.title(f"Remove from Saved: “{album}”?")
-    window.click("Remove from Saved", within=element_type(window.elements(), "Editor"))
-    window.saved_tab()
-    window.back_control(enabled=True)
-    window.find(f"Play track: {TRACK}", roles=("Button",))
-    window.absent(f"Open {album_label}", roles=("Button",))
-    print("PASS legacy Saved detail confirms removal and retains the independently saved track", flush=True)
+    saved_detail_actions("Remove offline save", offline=True)
+    undo_removal(window, album)
+    window.open_saved()
+    window.reveal_saved_button(f"Play track: {TRACK}")
+    print("PASS catalog pins, navigation, offline Undo and independent audio", flush=True)
 
 
 def playlist_row_menu(window):
@@ -1017,7 +1000,7 @@ def disabled_back_input(window):
     window.shortcut(ALT, LEFT)
     window.key(ESCAPE)
     window.section("Settings")
-    window.find("Player & device", roles=("Button",))
+    window.find("Customization", roles=("Button",))
     window.click("Settings")  # Re-anchor focus before counting Tab stops.
     window.key(TAB)
     window.key("Synthetic")

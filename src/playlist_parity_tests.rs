@@ -6,7 +6,7 @@ use serde_json::Value;
 use tokio::{sync::watch, time::timeout};
 
 use crate::{
-    api::{Api, Origin, library::PlaylistKind},
+    api::{Api, Origin},
     collections,
     desk::{Access, playback_fixture::DeskHarness},
     engine::Command,
@@ -292,7 +292,7 @@ async fn real_go_offline_track_content() {
     let target = Target {
         id: pid.clone(),
         title: part.summary.name,
-        kind: PlaylistKind::Manual,
+        kind: collections::Kind::Manual,
     };
     let (_access_out, access_in) = watch::channel(Some(access.clone()));
     let (controller, mut view) = playlist_pins::start(access_in, epoch);
@@ -566,7 +566,7 @@ async fn real_go_playlist_parity() {
             Target {
                 id: pid.clone(),
                 title: online.title,
-                kind: PlaylistKind::Manual,
+                kind: collections::Kind::Manual,
             },
             true,
         )

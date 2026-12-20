@@ -1,4 +1,4 @@
-//! Downloaded collections and playlist pins. Normal playlist browsing uses personal_cache.
+//! Downloaded collections and their pins. Normal playlist browsing uses personal_cache.
 
 use crate::{
     api::{ApiError, library::PlaylistKind},
@@ -6,7 +6,6 @@ use crate::{
     desk::Access,
     pages::{Page, Route, Row, RowKey},
     playlist_pin_store::{Provenance, Record, Store, Target},
-    playlist_pins::Controller,
 };
 
 fn playlist_row_key(kind: PlaylistKind, playlist_id: &str, occurrence_id: &str) -> RowKey {
@@ -37,8 +36,32 @@ fn apply_saved_provenance(page: &mut Page, id: &str, kind: PlaylistKind, source:
     }
 }
 
+impl Target {
+    pub(crate) fn route(&self) -> Route {
+        use collections::Kind;
+        match self.kind {
+            Kind::Album => Route::Album(self.id.clone()),
+            Kind::Artist => Route::Artist(self.id.clone()),
+            Kind::Manual | Kind::Derived => Route::Playlist(self.id.clone()),
+        }
+    }
+}
+
 pub(crate) fn target(route: &Route, page: &Page, row: Option<&Row>) -> Option<Target> {
     let meta = match (route, row) {
+        (Route::Album(id) | Route::Artist(id), None)
+            if page.kind == route.kind() && !page.local_audio && !page.title.is_empty() =>
+        {
+            return Some(Target {
+                id: id.clone(),
+                title: page.title.clone(),
+                kind: if matches!(route, Route::Album(_)) {
+                    collections::Kind::Album
+                } else {
+                    collections::Kind::Artist
+                },
+            });
+        }
         (Route::Playlists, Some(r)) if matches!(&r.route, Some(Route::Playlist(id)) if id == &r.id) => {
             r.playlist.as_ref().filter(|m| m.id == r.id)
         }
@@ -48,23 +71,50 @@ pub(crate) fn target(route: &Route, page: &Page, row: Option<&Row>) -> Option<Ta
     Some(Target {
         id: meta.id.clone(),
         title: meta.name.clone(),
-        kind: meta.kind,
+        kind: meta.kind.into(),
     })
 }
 
-fn pin_rows(records: Vec<Record>) -> impl Iterator<Item = Row> {
-    records.into_iter().filter(|r| r.wanted).map(|r| {
-        let (title, status) = r
-            .committed
-            .as_ref()
-            .map_or((r.target.title.as_str(), "Pending"), |m| {
-                (m.title.as_str(), "Saved")
-            });
-        collections::saved_playlist_row(&r.key, title, r.target.kind, status.into())
-    })
+fn pin_rows<'a>(
+    records: Vec<Record>,
+    available: &'a std::collections::HashSet<&str>,
+) -> impl Iterator<Item = Row> + 'a {
+    records
+        .into_iter()
+        .filter(|r| r.wanted || r.undoable())
+        .map(|r| {
+            let (title, detail) = match &r.committed {
+                Some(m) => {
+                    let count = m
+                        .tracks
+                        .iter()
+                        .filter(|id| available.contains(id.as_str()))
+                        .count();
+                    let detail = if count == m.tracks.len() {
+                        "Saved".into()
+                    } else {
+                        format!("{count} of {} available", m.tracks.len())
+                    };
+                    (m.title.as_str(), detail)
+                }
+                None => (r.target.title.as_str(), "Pending".into()),
+            };
+            let mut row = collections::saved_pin_row(&r.key, title, r.target.kind, detail);
+            // Artwork follows the catalog identity; navigation and removal
+            // retain the account-scoped Saved key in row.route and row.id.
+            row.key = match r.target.kind {
+                collections::Kind::Album => RowKey::Album(r.target.id),
+                collections::Kind::Artist => RowKey::Artist(r.target.id),
+                _ => RowKey::None,
+            };
+            row
+        })
 }
 
-pub(crate) async fn saved_rows(access: &Access) -> Result<(Vec<Row>, Option<ApiError>), ApiError> {
+pub(crate) async fn saved_rows(
+    access: &Access,
+    tracks: &[Row],
+) -> Result<(Vec<Row>, Option<ApiError>), ApiError> {
     let disk_access = access.clone();
     let pins = disk(move || Store::open_default(&disk_access)?.scan(&disk_access)).await;
     let collections = collections::list(access).await;
@@ -75,12 +125,17 @@ pub(crate) async fn saved_rows(access: &Access) -> Result<(Vec<Row>, Option<ApiE
         Ok((records, unreadable)) => {
             if !unreadable.is_empty() {
                 warning = Some(ApiError {
-                    message: "Some offline playlists could not be loaded.",
+                    message: "Some saved collections could not be loaded.",
                     status: 0,
                     expired: false,
                 });
             }
-            rows.extend(pin_rows(records));
+            let available = tracks
+                .iter()
+                .filter(|r| r.playable)
+                .map(|r| r.id.as_str())
+                .collect();
+            rows.extend(pin_rows(records, &available));
         }
         Err(error) => warning = Some(error),
     }
@@ -88,12 +143,11 @@ pub(crate) async fn saved_rows(access: &Access) -> Result<(Vec<Row>, Option<ApiE
     Ok((rows, warning))
 }
 
-/// Resolve the owner of a Saved playlist without consulting local audio.
-/// Legacy Saved catalog collections do not have a playlist target.
+/// Resolve the online source of a pin without consulting local audio.
 pub(crate) async fn online_target(access: &Access, id: &str) -> Result<Option<Target>, ApiError> {
     Ok(record(access, id)
         .await?
-        .filter(|r| r.wanted)
+        .filter(|r| r.wanted || r.undoable())
         .map(|r| r.target))
 }
 
@@ -101,9 +155,9 @@ pub(crate) async fn detail(access: &Access, id: &str) -> Result<Page, ApiError> 
     let Some(record) = record(access, id).await? else {
         return collections::detail(access, id).await;
     };
-    if !record.wanted {
+    if !record.wanted && !record.undoable() {
         return Err(ApiError {
-            message: "This playlist is not saved on this device.",
+            message: "This collection is not saved on this device.",
             status: 404,
             expired: false,
         });
@@ -111,10 +165,9 @@ pub(crate) async fn detail(access: &Access, id: &str) -> Result<Page, ApiError> 
     let target = record.target;
     let mut page = if let Some(member) = record.committed {
         let mut page =
-            collections::saved_playlist_page(access, member.title, target.kind, member.tracks)
-                .await?;
-        if let Some(source) = member.provenance {
-            apply_saved_provenance(&mut page, &target.id, target.kind, &source);
+            collections::saved_pin_page(access, member.title, target.kind, member.tracks).await?;
+        if let (Some(kind), Some(source)) = (target.kind.playlist(), member.provenance) {
+            apply_saved_provenance(&mut page, &target.id, kind, &source);
         }
         page
     } else {
@@ -128,29 +181,19 @@ pub(crate) async fn detail(access: &Access, id: &str) -> Result<Page, ApiError> 
     Ok(page)
 }
 
-pub(crate) async fn remove_collection(access: &Access, id: &str) -> Result<(), ApiError> {
+pub(crate) async fn change_snapshot(
+    access: &Access,
+    id: &str,
+    undo: Option<u64>,
+) -> Result<(), ApiError> {
     if record(access, id).await?.is_some() {
         return Err(ApiError {
-            message: "This saved collection changed. Close the confirmation and open it again.",
+            message: "This saved collection changed.",
             expired: false,
             status: 409,
         });
     }
-    collections::remove(access, id).await
-}
-
-pub(crate) async fn remove(
-    access: &Access,
-    controller: &Controller,
-    id: &str,
-) -> Result<(), ApiError> {
-    if let Some(r) = record(access, id).await? {
-        if r.wanted {
-            controller.set(access, r.target, false).await?;
-        }
-        return Ok(());
-    }
-    collections::remove(access, id).await
+    collections::remove(access, id, undo).await
 }
 
 async fn record(access: &Access, id: &str) -> Result<Option<Record>, ApiError> {
@@ -162,7 +205,7 @@ async fn disk<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(f).await.map_err(|_| ApiError {
-        message: "Unable to access saved playlists.",
+        message: "Unable to access saved collections.",
         status: 0,
         expired: false,
     })?
@@ -243,7 +286,7 @@ mod tests {
             let page = Page::default();
             let selected = target(&Route::Playlists, &page, Some(&row)).unwrap();
             assert_eq!(selected.id, id);
-            assert_eq!(selected.kind, kind);
+            assert_eq!(selected.kind.playlist(), Some(kind));
             assert!(target(&Route::Playlist(id), &page, None).is_none());
             row.id = "different-id".into();
             assert!(target(&Route::Playlists, &page, Some(&row)).is_none());
@@ -256,10 +299,11 @@ mod tests {
             target: Target {
                 id: key.into(),
                 title: "Pin intent".into(),
-                kind: PlaylistKind::Manual,
+                kind: collections::Kind::Manual,
             },
             key: key.into(),
             token: "test".into(),
+            undo_until: None,
             wanted,
             committed,
         };
@@ -268,11 +312,14 @@ mod tests {
             tracks: vec!["track".into()],
             provenance: None,
         };
-        let rows: Vec<_> = pin_rows(vec![
-            pin("pending", true, None),
-            pin("saved", true, Some(committed)),
-            pin("retired", false, None),
-        ])
+        let rows: Vec<_> = pin_rows(
+            vec![
+                pin("pending", true, None),
+                pin("saved", true, Some(committed)),
+                pin("retired", false, None),
+            ],
+            &std::collections::HashSet::from(["track"]),
+        )
         .collect();
         assert_eq!(rows.len(), 2);
         assert_eq!(

@@ -31,6 +31,7 @@ TRACK = "Synthetic Tone 001"
 PLAYLIST = "Synthetic Manual Duplicates"
 OFFLINE_SWITCH = r"Work offline|Go online|Stay offline"
 OLD_NAV = r"Liked|Like|Unlike|Home|Search|Albums|Artists|Downloads"
+CUSTOMIZATION = "Customization"
 SAVED = "Saved offline"
 ESCAPE, CONTROL, ALT, LEFT, DOWN, RETURN = "\x1b", "\x11", "\x12", "\uf702", "\uf701", "\n"
 END, TAB, SHIFT, F10 = "\uf72b", "\t", "\x10", "\uf70d"
@@ -211,8 +212,8 @@ class Window:
     def settings_tab(self, label):
         self.section("Settings")
         viewport = wait("Settings viewport", lambda: element_id(self.elements(), "catalog-scroll"))
-        # The previous visit may have scrolled down to the connection controls.
-        self.scroll_catalog(1600, within=viewport)
+        # The previous visit may have scrolled down into the saved collection list.
+        self.scroll_catalog(100000, within=viewport)
 
         def selected():
             tab = named(self, self.elements(), label)
@@ -225,13 +226,28 @@ class Window:
 
     def open_saved(self):
         self.click("Settings")
-        self.settings_tab("Player & device")
+        self.settings_tab(CUSTOMIZATION)
         self.click(SAVED)
         self.saved_tab()
 
+    def reveal_saved_button(self, label):
+        viewport = self.settings_tab(SAVED)
+        _, top, _, bottom = bounds(viewport)
+
+        def visible():
+            for button in self.elements():
+                if (button.get("accessibleRole") == "Button" and self.matches(button, label)
+                        and contains(viewport, button)):
+                    return button
+            # Fully clipped controls aren't in the tree. Don't jump over the
+            # connection row or first download on a short, populated page.
+            self.scroll_catalog((top - bottom) / 2, within=viewport)
+        return wait(f"visible Saved offline button: {label}", visible)
+
     def reveal_connection(self):
-        # Connection follows the seekbar gallery, which wraps on narrow displays.
-        self.scroll_catalog(-1600, within=self.settings_tab("Player & device"))
+        self.section("Settings")
+        self.click(SAVED)
+        self.reveal_saved_button(OFFLINE_SWITCH)
 
     def dimensions(self):
         props = self.window_properties()
@@ -808,7 +824,7 @@ def save_fixture_track(window):
     window.open_saved()
     window.back_control(enabled=True)
     window.find(f"Play track: {TRACK}", roles=("Button",))
-    window.absent(OFFLINE_SWITCH, roles=("Button", "Checkbox"))
+    window.find("Work offline", roles=("Button",))
     print("PASS independently saved fixture track is in the Saved offline listing", flush=True)
 
 
@@ -919,7 +935,8 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
             manual_actions(window, capture="05-playlist-actions-640")
             typed_catalog(window, COMPACT[0], capture=True, check_compact_targets=True)
             window.click("Settings")
-            window.find("Player & device", roles=("Button",))
+            window.settings_tab(CUSTOMIZATION)
+            window.absent(OFFLINE_SWITCH, roles=("Button", "Checkbox"))
             window.find("Capsule bars", roles=("Button",))
             window.pixels("06-settings-compact", COMPACT[0])
             # Give the duplicate-row gestures room to clear the metadata links.
@@ -1045,14 +1062,10 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
         print("PASS native album metadata link opens the real Go catalog detail", flush=True)
 
         save_fixture_track(window)
-        window.click("Settings")
-        window.reveal_connection()
+        window.pixels("10-online-settings")
         window.click("Work offline")
         window.find("Go online", roles=("Button",))
-        window.section("Settings")
-        window.pixels("10-offline-settings")
-        window.open_saved()
-        window.absent(OFFLINE_SWITCH, roles=("Button", "Checkbox"))
+        window.saved_tab()
         pane_layout(window, wide=True, can_go_back=True)
         before_saved_play = assert_empty_dock(window)
         window.find(f"Play {TRACK}", timeout=15, roles=("Button",))
@@ -1073,11 +1086,9 @@ def native_checks(binary, root, env, ready=None, api=None, pixels=None, pcm=None
         window.click("Back")
         window.saved_tab()
         check(dock_identity(window) == before_saved_play, "Back to Saved offline moved or replaced the dock")
-        window.click("Settings")
-        window.reveal_connection()
         window.click("Go online")
         window.find("Work offline", roles=("Button",))
-        window.section("Settings")
+        window.saved_tab()
         print("PASS Settings returns to online mode without navigating away", flush=True)
         committed_playlist_edits(window, api)
     check(not failures, "; ".join(failures))
