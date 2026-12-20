@@ -1,12 +1,14 @@
 //! The sidebar is an account projection, independent of the current content page.
 use super::*;
-use crate::{RailDestination, RailPlaylist};
+use crate::RailPlaylist;
 
 struct Organization {
     scope: String,
     undo: bool,
     entries: Vec<rail_layout::Entry>,
-    folders: Vec<rail_layout::Folder>,
+    editable: bool,
+    custom: bool,
+    order: rail_layout::Order,
 }
 
 #[derive(Default)]
@@ -16,6 +18,8 @@ struct Sidebar {
     authority: String,
     mode: u64,
     observed: Option<Status>,
+    shared: rail_layout::Shared,
+    played: HashMap<String, u64>,
 }
 
 impl Sidebar {
@@ -28,12 +32,21 @@ impl Sidebar {
         let view = access
             .personal
             .browse_view(access.epoch, &Route::Playlists, None);
+        let online = !local
+            && view.live
+            && view.status.epoch == access.epoch
+            && view.status.link == Link::Ready;
         Self {
             page: view.page.unwrap_or_default(),
-            online: !local
-                && view.live
-                && view.status.epoch == access.epoch
-                && view.status.link == Link::Ready,
+            online,
+            shared: rail_layout::Shared::new(
+                view.layout,
+                view.status,
+                mode,
+                view.snapshot_serial,
+                online,
+            ),
+            played: view.playlist_played_at,
             authority: format!(
                 "{}:{mode}:{local}:{}:{}",
                 access.epoch, view.status.generation, view.status.interruption
@@ -58,13 +71,17 @@ impl Sidebar {
         row_actions(&self.page, row, !self.online, self.online, pinned)
     }
 
-    fn ids(&self) -> Vec<String> {
-        self.page
-            .rows
-            .iter()
-            .filter_map(playlist_list_target)
-            .map(|meta| meta.id.clone())
-            .collect()
+    fn library(&self, pins: &PinDisplay<'_>) -> rail_layout::Library {
+        rail_layout::Library::new(self.page.rows.iter().filter_map(|row| {
+            let meta = playlist_list_target(row)?;
+            Some(rail_layout::Item {
+                id: meta.id.clone(),
+                name: meta.name.clone(),
+                played_at: self.played.get(&meta.id).copied().unwrap_or_default(),
+                saved: playlist_list_offline(pins.row(row)).mark == PlaylistOfflineMark::Saved,
+                rules: meta.kind == PlaylistKind::Derived,
+            })
+        }))
     }
 
     fn publish(
@@ -82,15 +99,16 @@ impl Sidebar {
             .filter(|row| playlist_list_target(row).is_some())
             .map(|row| (row.id.as_str(), row))
             .collect();
-        let editable = !layout.scope.is_empty();
+        ui.set_rail_account(
+            access
+                .map_or_else(String::new, |a| a.epoch.to_string())
+                .into(),
+        );
+        ui.set_rail_editable(layout.editable);
+        ui.set_rail_order(layout.order.label().into());
         ui.set_rail_can_create(self.online);
         ui.set_rail_count(canonical.len() as i32);
         ui.set_rail_undo(layout.undo);
-        let paths: HashMap<_, _> = layout
-            .folders
-            .iter()
-            .map(|f| (f.key.as_str(), f.path.as_str()))
-            .collect();
         let displayed = ui.get_rail_playlists();
         let reuse = displayed.row_count() == layout.entries.len()
             && displayed
@@ -110,8 +128,7 @@ impl Sidebar {
                 item.count = entry.count.to_string().into();
                 item.expanded = entry.open;
                 item.contains_active = entry.selected;
-                item.folder_path = paths[entry.key.as_str()].into();
-                if editable {
+                if layout.editable {
                     vec!["subfolder", "rename-folder"]
                 } else {
                     Vec::new()
@@ -126,8 +143,10 @@ impl Sidebar {
                 item.offline = playlist_list_offline(pin);
                 self.actions(row, PinState::of(pin))
             };
-            if editable {
-                actions.extend(["reorder", "move-to"]);
+            if layout.editable {
+                if layout.custom {
+                    actions.push("reorder");
+                }
                 if item.folder {
                     actions.push("dissolve");
                 }
@@ -150,21 +169,57 @@ impl Sidebar {
         if !reuse {
             ui.set_rail_playlists(ModelRc::new(VecModel::from(rows)));
         }
-        if ui.get_rail_scope() != layout.scope {
-            let destinations = std::iter::once(RailDestination {
-                title: "Playlists".into(),
-                ..Default::default()
-            })
-            .chain(layout.folders.into_iter().map(|folder| RailDestination {
-                key: folder.key.into(),
-                title: folder.title.into(),
-                parent: folder.path.into(),
-            }))
-            .collect::<Vec<_>>();
-            ui.set_rail_destinations(ModelRc::new(VecModel::from(destinations)));
-            ui.set_rail_scope(layout.scope.into());
-        }
+        ui.set_rail_scope(layout.scope.into());
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rail_layout_admission_tracks_live_revision_without_navigating_or_watching_detail() {
+    use crate::personal::{Change, PersonalUpdate};
+    let (hub, mut desk) = super::tests::sidebar_fixture(Route::Appearance);
+    desk.browser.layout = rail_layout::Layout::fixture();
+    let access = desk.browser.access.clone().unwrap();
+    let scope = || Sidebar::current(Some(&access));
+    let first = desk.browser.layout_scope(&scope());
+    let edit = || rail_layout::Edit::Create {
+        parent: String::new(),
+        name: "  Road trips  ".into(),
+    };
+    desk.browser.organize(&access, first.clone(), edit());
+    let Some(Command::Personal {
+        epoch: 7,
+        generation: 17,
+        command: PersonalCommand::SetPlaylistLayout { mut layout },
+    }) = desk.command()
+    else {
+        panic!("expected a scoped create-only command");
+    };
+    assert_eq!(layout.revision, 0);
+    assert_eq!(layout.rows[0].name.as_deref(), Some("Road trips"));
+    assert!(!desk.browser.writing);
+    layout.revision += 1;
+    hub.receive(
+        7,
+        17,
+        PersonalUpdate::Change(Change {
+            layout: Some(layout.clone()),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    desk.browser.refresh_rail();
+    let current = scope();
+    assert_eq!(current.shared.layout, layout);
+    assert!(desk.browser.layout.can_undo(&current.shared));
+    desk.browser.organize(&access, first, edit());
+    hub.disconnect(7, 17);
+    let offline = scope();
+    assert_eq!(offline.shared.layout, layout);
+    let stale = desk.browser.layout_scope(&offline);
+    desk.browser.organize(&access, stale, edit());
+    assert_eq!(*desk.route(), Route::Appearance);
+    assert!(desk.command().is_none());
 }
 
 #[cfg(test)]
@@ -190,19 +245,17 @@ impl Browser {
         }
     }
 
-    fn layout_scope(&self) -> String {
-        match self
-            .access
-            .as_ref()
-            .filter(|a| a.usable() && self.layout.ready())
-        {
-            Some(a) => format!("{}:{}", a.epoch, self.layout_version),
-            None => String::new(),
+    fn layout_scope(&self, sidebar: &Sidebar) -> String {
+        if sidebar.observed.is_none() || !self.layout.ready() {
+            return String::new();
         }
+        format!(
+            "{}:{}:{}",
+            sidebar.authority, sidebar.shared.layout.revision, self.layout_version
+        )
     }
 
     pub(super) fn layout_changed(&mut self, result: Result<(), &'static str>) {
-        self.layout_version = self.layout_version.wrapping_add(1);
         self.refresh_rail();
         if let Err(message) = result {
             self.message = message.into();
@@ -212,23 +265,47 @@ impl Browser {
     }
 
     pub(super) fn organize(&mut self, access: &Access, scope: String, edit: rail_layout::Edit) {
-        if scope.is_empty() || scope != self.layout_scope() {
+        let sidebar = Sidebar::current(Some(access));
+        // Text input can outrun UI publication. It is local to this account,
+        // while a structural operation must refer to the exact displayed CAS.
+        let current = if matches!(edit, rail_layout::Edit::Filter { .. }) {
+            scope.starts_with(&format!("{}:", access.epoch))
+        } else {
+            !scope.is_empty() && scope == self.layout_scope(&sidebar)
+        };
+        if !current {
             return;
         }
-        let ids = Sidebar::current(Some(access)).ids();
-        let result = self.layout.edit(&ids, edit);
+        let library = sidebar.library(&PinDisplay::new(&self.pin_view, Some(access)));
+        let result = self
+            .layout
+            .edit(&sidebar.shared, &library, edit, &self.engine);
+        self.layout_version = self.layout_version.wrapping_add(1);
         self.layout_changed(result);
     }
 
-    pub(super) fn refresh_rail(&self) {
+    pub(super) fn refresh_rail(&mut self) {
         let access = self.access.clone();
         let sidebar = Sidebar::current(access.as_ref());
         let pins = self.pin_view.clone();
+        let library = sidebar.library(&PinDisplay::new(&pins, access.as_ref()));
+        if let Err(message) = self.layout.refresh(&sidebar.shared, &library, &self.engine) {
+            self.message = message.into();
+            self.error = true;
+            self.render(false);
+        }
         let layout = Organization {
-            entries: self.layout.visible(&sidebar.ids(), self.rail_selection()),
-            folders: self.layout.folders(),
-            scope: self.layout_scope(),
-            undo: self.layout.can_undo(),
+            entries: if sidebar.observed.is_some() {
+                self.layout
+                    .visible(&sidebar.shared, &library, self.rail_selection())
+            } else {
+                Vec::new()
+            },
+            scope: self.layout_scope(&sidebar),
+            undo: self.layout.can_undo(&sidebar.shared),
+            editable: self.layout.editable(&sidebar.shared),
+            custom: self.layout.custom(),
+            order: self.layout.order(),
         };
         self.scoped_ui(move |ui| sidebar.publish(&ui, &pins, access.as_ref(), layout));
     }

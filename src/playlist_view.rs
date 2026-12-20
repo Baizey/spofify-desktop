@@ -74,7 +74,7 @@ fn cover_seed(id: &str) -> i32 {
     i32::from(digest(&SHA256, id.as_bytes()).as_ref()[0])
 }
 
-// Nested items use shorter rows. Painting, focus reveal, drag insertion and
+// Folders use shorter rows. Painting, focus reveal, drag insertion and
 // keyboard moves must all agree on the same row and subtree boundaries.
 fn rail_slots(rows: ModelRc<RailPlaylist>, compact: bool) -> ModelRc<RailSlot> {
     let mut slots: Vec<RailSlot> = Vec::with_capacity(rows.row_count());
@@ -92,10 +92,8 @@ fn rail_slots(rows: ModelRc<RailPlaylist>, compact: bool) -> ModelRc<RailSlot> {
             36.
         } else if row.folder {
             44.
-        } else if row.depth > 0 {
-            48.
         } else {
-            56.
+            51.
         };
         slots.push(RailSlot {
             top,

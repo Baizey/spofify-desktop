@@ -2474,6 +2474,7 @@ impl Browser {
             detail_nonready,
             unavailable,
             confirmed,
+            ..
         } = a.personal.browse_view(
             a.epoch,
             &route,
