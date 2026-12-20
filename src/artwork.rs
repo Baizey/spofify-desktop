@@ -52,7 +52,7 @@ pub(crate) struct Request {
     pub filtered: Option<Vec<usize>>,
 }
 
-type Requests = watch::Receiver<Option<Request>>;
+pub(crate) type Requests = watch::Receiver<Option<Request>>;
 type AccessRx = watch::Receiver<Option<Access>>;
 
 fn filtered_window(matches: &impl Model<Data = i32>, window: &Range<usize>) -> Vec<usize> {
@@ -130,6 +130,7 @@ pub(crate) struct Handle {
     // Drop in this order: queued UI callbacks lose authority before worker shutdown.
     _lifetime: Arc<()>,
     _worker: Worker,
+    pub(crate) requests: Requests,
 }
 
 /// Install on the UI thread; keep the handle alive through the Slint event loop.
@@ -164,14 +165,16 @@ pub(crate) fn install(
         requests: requests.clone(),
         pending: Arc::default(),
     };
+    let reader = requests.clone();
     let worker = Worker::start("desktop-catalog-artwork", move || async move {
-        run(access, requests, |update| publisher.post(update), fetch).await;
+        run(access, reader, |update| publisher.post(update), fetch).await;
     });
     (
         art,
         Handle {
             _lifetime: lifetime,
             _worker: worker,
+            requests,
         },
     )
 }
@@ -197,6 +200,57 @@ pub(crate) fn retain_covers(ui: &AppWindow, before: Option<&Request>, after: Opt
     if let Some(model) = displayed.as_any().downcast_ref::<VecModel<Image>>() {
         remap_covers(model, offset, ranked, before, after);
     }
+}
+
+// Both arrival orders matter: selecting an already painted recording, and a
+// thumbnail arriving after the player has selected that recording. This is a
+// UI-thread copy of a shared image, not a second disk read or network demand.
+pub(crate) fn preview_current(ui: &AppWindow, access: &AccessRx, requests: &Requests) {
+    if !ui.get_signed_in()
+        || !crate::presentation::live_details(ui)
+        || ui.get_saved_playback()
+        || ui.get_cover_art().size().width != 0
+        || ui.get_now_track_id().is_empty()
+    {
+        return;
+    }
+    let Some(account) = Account::current(access).filter(|a| !a.offline) else {
+        return;
+    };
+    let Some(request) = requests
+        .borrow()
+        .clone()
+        .filter(|r| r.epoch == account.epoch)
+    else {
+        return;
+    };
+    if let Some(cover) = visible_track(
+        &request,
+        &ui.get_browse_artwork(),
+        ui.get_artwork_offset() as usize,
+        ui.get_artwork_ranked(),
+        ui.get_now_track_id().as_str(),
+    ) && account.matches(access)
+        && request.current(requests)
+    {
+        ui.set_cover_art(cover);
+    }
+}
+
+fn visible_track(
+    request: &Request,
+    images: &impl Model<Data = Image>,
+    offset: usize,
+    ranked: bool,
+    track: &str,
+) -> Option<Image> {
+    let wanted = Key::new(CatalogKind::Track, track)?;
+    (0..images.row_count()).find_map(|i| {
+        let image = images.row_data(i)?;
+        (image.size().width > 0
+            && request.display_key(ranked, offset + i).as_ref() == Some(&wanted))
+        .then_some(image)
+    })
 }
 
 fn remap_covers(
@@ -573,6 +627,7 @@ impl Publisher {
                             ui.set_artwork_ranked(ranked);
                             ui.set_browse_artwork(ModelRc::new(VecModel::from(rows)));
                         }
+                        preview_current(&ui, &access, &requests);
                     }
                 }
                 Some(Update::Invalidate) if !ui.get_signed_in() || !active(&access, &requests) => {
@@ -837,6 +892,40 @@ mod tests {
         remap_covers(&model, 2, false, &old, &new);
         assert_eq!(model.row_data(0), Some(shared));
         assert_eq!(model.row_data(1).unwrap().size().width, 0);
+    }
+
+    #[test]
+    fn player_preview_uses_only_visible_recordings_in_display_order() {
+        let rows = [
+            RowKey::Track("other".into()),
+            RowKey::Artist("current".into()),
+            RowKey::Album("current".into()),
+            RowKey::Track("current".into()),
+        ]
+        .into_iter()
+        .map(|key| Row {
+            key,
+            ..Row::default()
+        })
+        .collect();
+        let mut page = request(1, 1, Route::Playlist("p".into()), rows);
+        page.window = 1146..1151;
+        page.filtered = Some(vec![2, 1, 3, 0, 3]);
+        let image = Image::from_rgba8(Pixels::new(1, 1));
+        let art = VecModel::from(vec![
+            image.clone(),
+            image.clone(),
+            Image::default(),
+            image,
+            Image::default(),
+        ]);
+        let preview = |track| visible_track(&page, &art, 1146, false, track);
+        assert!(preview("current").is_none());
+        let loaded = Image::from_rgba8(Pixels::new(2, 2));
+        art.set_row_data(4, loaded.clone());
+        assert_eq!(preview("current"), Some(loaded));
+        assert!(preview("missing").is_none());
+        assert!(visible_track(&page, &art, 1146, true, "current").is_none());
     }
 
     #[test]

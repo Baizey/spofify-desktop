@@ -84,7 +84,10 @@ def wav(hz):
 
 
 class Wire:
-    def __init__(self, output, port=0):
+    def __init__(self, output, port=0, *, queue_artwork=False):
+        self.queue_artwork = queue_artwork
+        self.next_cover = Event()
+        self.release_cover = Event()
         self.port = port
         check(len(ORDER) == COUNT, "wrong offline parity fixture occurrence count")
         self.log = output / "wire.jsonl"
@@ -142,8 +145,11 @@ class Wire:
         seen = Counter(e["path"] for e in self.matches("http") if e["path"].endswith("/artwork"))
         local = {art_path(ALBUM), *(art_path(TRACKS[ORDER[n - 1]]) for n in (ONLINE_SONG, OFFLINE_SONG))}
         check(not local.intersection(seen), f"bundled covers requested over HTTP: {local.intersection(seen)}")
+        # The Queue-only journey deliberately fails one lookup and evicts
+        # the other from disk. Keep the unmodified totals in the wire log.
+        expected = {art_path(track): 2 for track in TRACKS[:2]} if self.queue_artwork else {}
         duplicates = {path: count for path, count in seen.items() if count > 1}
-        check(not duplicates, f"duplicate artwork requests: {duplicates}")
+        check(duplicates == expected, f"unexpected repeated artwork requests: {duplicates}")
         self.record("artwork-counts", requests=seen)
 
     def begin_probe(self):
@@ -223,6 +229,15 @@ class Wire:
                     if opcode == 137:
                         self.frame(10, payload)
 
+            def select_cover(self, index):
+                track = TRACKS[index]
+                key = 10 + index
+                row = dict(id=track["id"], name=track["name"], artists=track["artists"], albumId=ALBUM["id"],
+                           albumName=ALBUM["name"], duration=SECONDS, key=key, order=1, intent="low")
+                cursor = dict(key=key, occurrence=f"cover-{index}", positionMs=0, desiredPlaying=False)
+                self.snapshot.update(revision=1 + index, serverTimeMs=int(time() * 1000))
+                self.snapshot["player"].update(queue=[row], cursor=cursor)
+
             def replay(self, command):
                 track = TRACKS[1]
                 action = command["action"]
@@ -257,11 +272,17 @@ class Wire:
                                          revision=1, owner=owner, devices=[device], serverTimeMs=int(time() * 1000),
                                          player=dict(queue=[], repeat="off", shuffle=False,
                                                      cursor=dict(key=0, positionMs=0, desiredPlaying=False)))
+                    if wire.queue_artwork:
+                        self.select_cover(0)
                     self.initial()
                     self.replay_id = None
                     while True:
                         msg = self.message()
                         kind = msg["type"]
+                        if wire.next_cover.is_set():
+                            wire.next_cover.clear()
+                            self.select_cover(1)
+                            self.send(self.snapshot)
                         if kind == "ping":
                             self.send(dict(type="pong", clientTimeMs=msg["clientTimeMs"], serverTimeMs=int(time() * 1000)))
                         elif kind == "sync":
@@ -346,6 +367,16 @@ class Wire:
                             if path not in HTTP_COLORS or self.path != path:
                                 wire.bad("unexpected catalog artwork request")
                                 return self.error(404)
+                            if wire.queue_artwork:
+                                reads = len(wire.matches("http", path=path))
+                                if path == art_path(TRACKS[0]) and reads == 1:
+                                    wire.record("player-cover-missed")
+                                    return self.error(404)
+                                if path == art_path(TRACKS[1]) and reads == 2:
+                                    wire.record("player-cover-held")
+                                    if not wire.release_cover.wait(20):
+                                        wire.bad("cover was not shown before the player read completed")
+                                        return self.error(504)
                             return self.binary("image/png", artwork(HTTP_COLORS[path]))
                         if path == "/api/me/history/v1/recent":
                             if self.trusted() and self.owned():

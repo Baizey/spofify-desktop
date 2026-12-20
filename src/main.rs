@@ -160,7 +160,7 @@ fn main() -> Result<(), slint::PlatformError> {
         auth_tx.clone(),
         output,
     );
-    let (art, _covers) = artwork::install(&ui, access.clone());
+    let (art, covers) = artwork::install(&ui, access.clone());
     let _tokens = tokens::install(&ui, access.clone(), epoch.clone());
     let (desk, browser) = desk::start(&ui, epoch.clone(), access.clone(), tx.clone(), art);
     rule_editor::install(
@@ -174,6 +174,7 @@ fn main() -> Result<(), slint::PlatformError> {
             &ui,
             access.clone(),
             saved_playback,
+            covers.requests.clone(),
             epoch.clone(),
             move |ui, room, snapshot, start_ms| {
                 send(

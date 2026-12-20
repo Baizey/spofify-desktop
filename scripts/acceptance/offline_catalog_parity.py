@@ -255,6 +255,13 @@ class Review(View):
             color = BUNDLE_COLORS[track["id"]] if bundled else HTTP_COLORS[art_path(track)]
             self.rendered_art(tag, line, "Cover", color)
 
+    def player_art(self, tag, index, color):
+        dock = player_bar(self.window)
+        self.window.find("Open album for " + name_filter(TITLES[index]), roles=("Button",), within=dock)
+        card = wait("Queue current card", lambda: element_type(self.window.elements(), "CurrentCard"))
+        self.rendered_art(f"{tag}-queue-{index}", card, "Cover", color, catalog=False)
+        self.rendered_art(f"{tag}-player-{index}", dock, "Cover", color, catalog=False)
+
     def hero_art(self, item):
         tag = f"{self.wire.phase}-{item['kind']}-hero"
         with verify(self.failures, tag):
@@ -824,7 +831,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--desktop", required=True, type=Path)
     parser.add_argument("--capture-dir", required=True, type=Path)
-    parser.add_argument("--cold-artwork", action="store_true", help="restart offline using a private Secret Service (stock app only)")
+    artwork = parser.add_mutually_exclusive_group()
+    artwork.add_argument("--cold-artwork", action="store_true", help="restart offline using a private Secret Service (stock app only)")
+    artwork.add_argument("--queue-artwork", action="store_true", help="compare current Queue, player and row with missing or delayed player artwork")
     parser.add_argument("--pcm", action="store_true", help="also witness actual local decoder output on an owned monitor")
     parser.add_argument("--keep-playing", action="store_true", help="with --pcm, reconnect without pausing the private track")
     parser.add_argument("--wire-port", type=int, default=0, help="owned fixture port (default: ephemeral)")
@@ -834,8 +843,8 @@ def main():
     parser.add_argument("--scratch-dir", type=Path, default=Path(gettempdir()),
                         help="parent for temporary private HOME/XDG/store; use /dev/shm in a FUSE worker")
     args = parser.parse_args()
-    if args.cold_artwork and (args.in_place_fixture or args.pcm or args.frames_first):
-        parser.error("--cold-artwork runs its own stock journey without --pcm, --frames-first or --in-place-fixture")
+    if (args.cold_artwork or args.queue_artwork) and (args.in_place_fixture or args.pcm or args.frames_first):
+        parser.error("artwork checks run a stock journey without --pcm, --frames-first or --in-place-fixture")
     if args.keep_playing and not args.pcm:
         parser.error("--keep-playing requires --pcm")
     scratch = args.scratch_dir.resolve(strict=True)
@@ -855,7 +864,7 @@ def main():
     output.mkdir(mode=0o700)
     (output / "binary.sha256").write_text(sha256(binary.read_bytes()).hexdigest() + "\n")
     print(f"Native evidence: {output}", flush=True)
-    wire = Wire(output, args.wire_port)
+    wire = Wire(output, args.wire_port, queue_artwork=args.queue_artwork)
     failures = []
     with (TemporaryDirectory(prefix="spofify-offline-catalog-", dir=scratch) as name,
           TemporaryDirectory(prefix="spofify-offline-binary-", dir=temporary) as binary_dir):
@@ -937,13 +946,9 @@ def cold_artwork(binary, root, env, output, magick, wire, ready, port):
             review.open_detail(MANUAL)
             for i in (0, 2):
                 window.click_element(review.song_face(i + 1, TITLES[i]), double=True)
-                dock = player_bar(window)
-                window.find("Open album for " + name_filter(TITLES[i]), roles=("Button",), within=dock)
                 color = BUNDLE_COLORS.get(TRACKS[i]["id"], HTTP_COLORS[art_path(TRACKS[i])])
-                review.rendered_art(f"cold-player-{i}", dock, "Cover", color, catalog=False)
-                card = wait("Queue current card", lambda: element_type(window.elements(), "CurrentCard"))
-                review.rendered_art(f"cold-queue-{i}", card, "Cover", color, catalog=False)
-            window.click("Open Now Playing", within=dock)
+                review.player_art("cold", i, color)
+            window.click("Open Now Playing", within=player_bar(window))
             now = wait("Now Playing page", lambda: element_type(window.elements(), "NowPlaying"))
             review.rendered_art("cold-now-playing", now, "Cover", color, catalog=False)
         check(not wire.events[mark:], "unexpected wire traffic during cold offline launch")
@@ -977,6 +982,24 @@ def sign_in(window, output, magick, wire, ready, *, remember=False):
 def journey(window, output, magick, wire, ready, args, root, pcm):
     review = sign_in(window, output, magick, wire, ready)
     failures = review.failures
+    if args.queue_artwork:
+        wait("first player lookup missed", lambda: wire.matches("player-cover-missed"))
+        window.click("Play queue")
+        review.open_detail(MANUAL)
+        review.row_art(1, bundled=False)
+        review.row_art(2, bundled=False)
+        review.player_art("late-row", 0, HTTP_COLORS[art_path(TRACKS[0])])
+        # Only the disposable profile loses its disk cache. The displayed row
+        # must immediately supply the correct cover for the next shared cursor.
+        cache = root / "data" / "spofify-artwork-v1"
+        cache.rename(cache.with_name("evicted"))
+        wire.next_cover.set()
+        try:
+            wait("second player lookup held", lambda: wire.matches("player-cover-held"))
+            review.player_art("late-player", 1, HTTP_COLORS[art_path(TRACKS[1])])
+        finally:
+            wire.release_cover.set()
+        return failures
     with verify(failures, f"online save {MANUAL}"):
         review.pin(MANUAL)
     if args.frames_first:

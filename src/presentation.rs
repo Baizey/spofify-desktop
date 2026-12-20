@@ -312,7 +312,7 @@ impl LyricDemand {
     }
 }
 
-fn live_details(ui: &AppWindow) -> bool {
+pub(crate) fn live_details(ui: &AppWindow) -> bool {
     // A selected private queue can be paused or verifying a saved input while
     // the account is online. Track-ID network details are not proof for it.
     !ui.get_local_mode() && !ui.get_local_playback()
@@ -368,6 +368,7 @@ pub(crate) fn install(
     ui: &AppWindow,
     access: AccessRx,
     playback: PlaybackRx,
+    covers: crate::artwork::Requests,
     epoch: Arc<AtomicU64>,
     seek: impl Fn(&AppWindow, String, LyricSnapshot, i32) + 'static,
 ) -> Presentation {
@@ -440,6 +441,7 @@ pub(crate) fn install(
                 ui.set_lyrics_status(Default::default());
             }
             if update_demand(&tx, next) {
+                crate::artwork::preview_current(&ui, &access, &covers);
                 ui.set_download_rail(Default::default());
             }
         });

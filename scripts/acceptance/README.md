@@ -14,6 +14,8 @@ Use the inspection build above with `python3 -B scripts/acceptance/offline_catal
 
 For artwork, run the stock command again with a fresh capture directory and `--cold-artwork` instead of `--pcm`. This starts three independent processes against the same disposable profile: initial downloads, fresh online sign-in, and remembered offline startup. It checks rendered cover and portrait pixels, rejects repeated image requests and requires a silent wire on the offline launch. It also needs the private PipeWire tools, dbus-daemon, dbus-python and PyGObject.
 
+Use `--queue-artwork` instead to verify the current Queue card and player bar reuse a matching playlist cover, both after the player image misses and while its next response is held.
+
 ## Historical v1 wire scenarios (not working with v3)
 
 These Python scenarios are kept for their test designs. They still speak or inspect v1 JSON; a successful HTTP upgrade does not make them compatible with the current socket. Do not use them to verify v3 playback or account state.

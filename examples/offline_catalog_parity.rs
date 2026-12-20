@@ -151,7 +151,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         auth_tx.clone(),
         output,
     );
-    let (art, _covers) = artwork::install(&ui, access.clone());
+    let (art, covers) = artwork::install(&ui, access.clone());
     // Use the ordinary room- and account-guarded transport for the PCM
     // witness. A paused private run must remain silent across reconnect.
     let (window, transport, account) = (ui.as_weak(), tx.clone(), epoch.clone());
@@ -167,7 +167,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let (desk, browser) = desk::start(&ui, epoch.clone(), access.clone(), tx, art);
     desk.bind(&ui, mode, access.clone());
-    let _media = presentation::install(&ui, access, saved_playback, epoch.clone(), |_, _, _, _| {});
+    let _media = presentation::install(
+        &ui,
+        access,
+        saved_playback,
+        covers.requests.clone(),
+        epoch.clone(),
+        |_, _, _, _| {},
+    );
 
     let window = ui.as_weak();
     let login = auth_tx.clone();
