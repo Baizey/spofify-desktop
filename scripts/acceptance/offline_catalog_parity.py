@@ -225,7 +225,8 @@ class Review(View):
                 geometry[key] = bounds(element)
         # Use the native header's subtree so Play in the dock or any row
         # cannot accidentally serve as the collection Play witness.
-        header = element_type(self.window.elements(), "PlaylistDetailHeader")
+        elements = self.window.elements()
+        header = element_type(elements, "SpotlightHeader") or element_type(elements, "PlaylistDetailHeader")
         if header:
             geometry["header"] = bounds(header)
             children = self.window.subtree(header, max_elements=500)
@@ -386,14 +387,17 @@ class Review(View):
         return any(gold(i) for i in range(3)) and any(gold(height-1-i) for i in range(3))
 
     def sample_search(self, tag):
-        self.window.title("Search")
+        self.window.search_filter()
+        self.find("Search", roles=("List",))
         face = self.find("Play track: " + ROW_TITLE)
         search = self.find(r"Search.*", roles=("TextInput",))
         check(search.get("accessibleValue") == ROW_TITLE, f"{tag}: Search query lost or rewritten")
         line = next((e for e in self.window.elements() if element_type([e], "MediaLine") and contains(e, face)), None)
-        check(line, f"{tag}: search result missing an ordinary catalog row")
+        check(line and element_type(self.window.subtree(line), "TrackCover"),
+              f"{tag}: single Search result missing its featured artwork slot")
         self.event(search=tag, input_name=search.get("accessibleLabel"), query=ROW_TITLE)
-        return self.sample(tag + "-search", "Search", {ROW_TITLE: line}), search.get("accessibleLabel")
+        return self.sample(tag + "-search", "Top result", {ROW_TITLE: line},
+                           ("All", "Tracks", "Albums", "Artists")), search.get("accessibleLabel")
 
     def search(self, tag):
         self.nav("History")
@@ -406,9 +410,11 @@ class Review(View):
     def album_from_search(self, *, offline):
         self.nav("History")
         query(self.window, ROW_TITLE)
-        self.window.title("Search")
+        self.window.search_filter()
+        self.window.title("Top result")
         self.clicked("recording title opens its album", lambda: self.find("Open album for " + name_filter(ROW_TITLE)))
         self.window.title(ALBUM["name"])
+        self.window.title("Tracks")
         for name in TITLES[:-1]:
             self.find("Play track: " + name_filter(name))
         unsaved_play = "Play track: " + name_filter(TITLES[-1])

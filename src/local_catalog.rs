@@ -5,8 +5,14 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    api::{Item, catalog::segment_id, library::PlaylistKind},
-    pages::{Credit, MusicMetadata, Page, Route, Row, RowKey, duration_label, ui_text},
+    api::{
+        Item,
+        catalog::{CatalogKind, segment_id},
+        library::PlaylistKind,
+    },
+    pages::{
+        Credit, MusicMetadata, Page, Route, Row, RowKey, SearchRoute, duration_label, ui_text,
+    },
 };
 
 /// `accepted` contains only current-session accepted online pages (catalog or
@@ -26,10 +32,10 @@ pub(crate) fn project(
     let recent = accepted_recent(recent);
     let known = Known::new(verified, accepted, recent);
     let (title, music, rows): (_, _, Vec<Row>) = match route {
-        Route::Search(query) => (
+        Route::Search(search) => (
             "Search".into(),
             MusicMetadata::default(),
-            known.search(verified, query),
+            known.search(verified, search),
         ),
         Route::History => (
             "History".into(),
@@ -759,12 +765,10 @@ impl<'a> Known<'a> {
         })
     }
 
-    fn search(&self, verified: &HashMap<String, Item>, query: &str) -> Vec<Row> {
+    fn search(&self, verified: &HashMap<String, Item>, search: &SearchRoute) -> Vec<Row> {
         // Match the ordinary search input bound; never reinterpret a partial query.
-        if query.chars().count() > 200
-            || query.chars().any(char::is_control)
-            || query.trim().is_empty()
-        {
+        let query = &search.query;
+        if query.chars().count() > 200 || query.chars().any(char::is_control) || search.is_empty() {
             return Vec::new();
         }
         let query = query.to_lowercase();
@@ -772,19 +776,34 @@ impl<'a> Known<'a> {
             let text = fields.join(" ").to_lowercase();
             query.split_whitespace().all(|term| text.contains(term))
         };
-        let mut rows: Vec<_> = verified
-            .keys()
-            .filter_map(|id| local_track(verified, id))
-            .filter(|item| matches([&item.name, &item.artists, &item.album_name]))
-            .map(|item| self.track_row(item))
-            .collect();
-        rows.extend(
-            self.albums
-                .keys()
-                .filter_map(|id| self.album_card(id))
-                .chain(self.artists.keys().filter_map(|id| self.artist_card(id)))
-                .filter(|row| matches([&row.title, &row.subtitle, ""])),
-        );
+        let include = |kind| search.kind.is_none_or(|selected| selected == kind);
+        let matches_card = |row: &Row| matches([&row.title, &row.subtitle, ""]);
+        let mut rows = Vec::new();
+        if include(CatalogKind::Track) {
+            rows.extend(
+                verified
+                    .keys()
+                    .filter_map(|id| local_track(verified, id))
+                    .filter(|item| matches([&item.name, &item.artists, &item.album_name]))
+                    .map(|item| self.track_row(item)),
+            );
+        }
+        if include(CatalogKind::Album) {
+            rows.extend(
+                self.albums
+                    .keys()
+                    .filter_map(|id| self.album_card(id))
+                    .filter(matches_card),
+            );
+        }
+        if include(CatalogKind::Artist) {
+            rows.extend(
+                self.artists
+                    .keys()
+                    .filter_map(|id| self.artist_card(id))
+                    .filter(matches_card),
+            );
+        }
         sort_rows(&mut rows);
         rows
     }
@@ -1000,6 +1019,34 @@ mod tests {
             );
         }
         assert!(project(&Route::Offline, &verified, &pages, None).is_none());
+    }
+
+    #[test]
+    fn search_kind_scopes_the_verified_inventory_not_the_online_prefix() {
+        let tracks = Route::Search(SearchRoute {
+            query: "fixture".into(),
+            kind: Some(CatalogKind::Track),
+        });
+        let online = accepted(
+            &tracks,
+            "Search",
+            vec![known_track("one", Some("release"), Some("artist"))],
+        );
+        let verified = verified([recording("one", 1), recording("two", 2)]);
+        for (kind, expected) in [
+            (None, vec!["artist", "release", "one", "two"]),
+            (Some(CatalogKind::Track), vec!["one", "two"]),
+            (Some(CatalogKind::Album), vec!["release"]),
+            (Some(CatalogKind::Artist), vec!["artist"]),
+        ] {
+            let route = Route::Search(SearchRoute {
+                query: "fixture".into(),
+                kind,
+            });
+            let page = project(&route, &verified, &[(&tracks, &online)], None).unwrap();
+            assert_local(&page);
+            assert_eq!(ids(&page), expected);
+        }
     }
 
     #[test]

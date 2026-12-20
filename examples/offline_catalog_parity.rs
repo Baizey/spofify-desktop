@@ -83,6 +83,8 @@ mod socket;
 mod storage;
 
 slint::include_modules!();
+#[path = "../src/spotlight.rs"]
+mod spotlight;
 use api::preferences;
 use engine::AuthCommand;
 use slint::{ComponentHandle, Timer, TimerMode};
@@ -124,6 +126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let trigger = private.join("parity-mode-intent");
     let ui = AppWindow::new()?;
+    spotlight::install(&ui);
     playlist_view::install(&ui);
     queue_view::install(&ui);
     motion::install(&ui);

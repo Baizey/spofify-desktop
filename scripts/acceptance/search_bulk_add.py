@@ -45,8 +45,14 @@ class BulkView(Review):
         check(contains(viewport, action) and contains(viewport, menu), "source actions are clipped")
         assert_disjoint([("collection add", action), ("overflow", menu)])
         box, more = bounds(action), bounds(menu)
-        aligned(midpoint(box)[1], midpoint(more)[1], "collection add / overflow centers")
-        aligned(midpoint(more)[0] - midpoint(box)[0], 40, "collection / overflow slot spacing")
+        if entity == ARTIST:
+            # The artist tile overlays Add on the art and puts More below it.
+            tile = self.require("Open " + entity["name"], "Button")
+            check(contains(tile, action) and contains(tile, menu) and box[3] < more[1], "misplaced tile actions")
+            aligned(bounds(tile)[2] - box[2], 8, "tile add inset")
+        else:
+            aligned(midpoint(box)[1], midpoint(more)[1], "collection add / overflow centers")
+            aligned(midpoint(more)[0] - midpoint(box)[0], 40, "collection / overflow slot spacing")
         return box
 
     def progress_nodes(self):
@@ -136,7 +142,7 @@ def success(view, wire):
     toolbar = view.layout("bulk search before start", LONG)
     view.bulk_skip(False)
     album = wire.arm(ALBUM, skip=False, gate_terminal=True, hold=(1,), hold_primary=(2,))
-    scroll_past_album = view.viewport()[1] - bounds(view.row_menu(ALBUM))[3] - 4
+    scroll_past_album = bounds(view.part("spotlight"))[3] - bounds(view.row_menu(ALBUM))[3] - 4
     slot = view.start(ALBUM, keyboard=True)
     wait("terminal album page reached before edits",
          lambda: wire.seen("manifest-read", serial=album.serial, terminal=True), 10)
@@ -347,7 +353,8 @@ def main():
         try:
             with wire.serve() as ready, desktop(binary, root, env, multisize=True, mcp_port=args.mcp_port) as window:
                 wire.preflight()
-                resize(window, (args.width, TYPICAL[1]))
+                # Fit both the featured album and the artist tile's overflow.
+                resize(window, (args.width, 1020))
                 check(window.window_properties()["scaleFactor"] == 1, "require scale-1 native geometry")
                 login(window, ready)
                 wait("dedicated synthetic account on main socket", lambda: wire.seen("socket-open", role="main"))

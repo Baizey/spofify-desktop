@@ -85,9 +85,9 @@ impl Trail {
     }
 
     fn visit_with_source(&mut self, old: &Route, new: &Route, preserve_title_source: bool) {
-        // Editing in Search replaces the query, but following a credit to
-        // filtered Search retains the originating results for Back.
-        if old == new || (old.is_search() && matches!(new, Route::Search(_))) {
+        // Query edits and kind changes replace the current search together.
+        // Back still goes to its original source (including Add songs).
+        if old == new || (old.is_search() && new.is_search()) {
             return;
         }
         let empty_search = matches!(old, Route::Search(q) if q.is_empty());
@@ -148,7 +148,7 @@ mod tests {
     fn title_navigation_retains_source_even_if_the_album_was_the_previous_route() {
         let album = Route::Album("release".into());
         for source in [
-            Route::Search(String::new()),
+            Route::Search(Default::default()),
             Route::Search("song".into()),
             Route::Playlist("list".into()),
         ] {
@@ -167,7 +167,7 @@ mod tests {
     #[test]
     fn bounded_trail_and_search_edits() {
         let mut t = Trail::default();
-        let blank = Route::Search(String::new());
+        let blank = Route::Search(Default::default());
         let first = Route::Search("a".into());
         let query = Route::Search("ab".into());
         t.visit(&Route::History, &blank);
@@ -190,7 +190,7 @@ mod tests {
         t.visit(&artist, &album);
         assert!(!t.can_back());
 
-        let blank = Route::Search(String::new());
+        let blank = Route::Search(Default::default());
         t.visit(&album, &blank);
         t.visit(&blank, &artist);
         assert_eq!(t.pop(), Some(album));

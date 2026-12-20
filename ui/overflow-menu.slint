@@ -81,7 +81,7 @@ export component OverflowMenu inherits Rectangle {
     trigger := Action {
         width: parent.width; height: parent.height;
         visible: !root.context-only && root.actions.length > 0;
-        enabled: self.visible;
+        enabled: self.visible; click-scope: root.context-key;
         text: root.text; icon: menu.is-open ? root.open-icon : root.closed-icon;
         quiet: root.text == ""; selected: menu.is-open;
         accessible-label: menu.is-open ? root.open-label : root.label;

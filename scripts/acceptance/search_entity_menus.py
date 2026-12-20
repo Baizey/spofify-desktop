@@ -41,7 +41,8 @@ from settings import resize
 import wire_ui as base
 
 
-MODE = (1280, 840)
+# Include both card grids and the opening tracks in one artwork sample.
+MODE = (1280, 1200)
 QUERY = "Prism"
 EXPIRY = "2099-01-01T00:00:00Z"
 
@@ -269,7 +270,7 @@ class Search(View):
     def frame(self, name=None):
         png = super().frame(name)
         check(png.startswith(b"\x89PNG\r\n\x1a\n") and png[12:16] == b"IHDR" and
-              struct.unpack("!II", png[16:24]) == MODE, "expected a 1280×840 native PNG")
+              struct.unpack("!II", png[16:24]) == MODE, f"expected a {MODE} native PNG")
         if name:
             print(f"CAPTURE {self.output / (name + '.png')}", flush=True)
         return png
@@ -311,9 +312,9 @@ class Search(View):
         self.window.mcp.call("move_pointer", {"windowHandle": self.window.handle,
             "position": {"x": (x + right) / 2, "y": (y + bottom) / 2}})
 
-    def assert_query(self, *, heading=True):
-        if heading:
-            self.window.title("Search")
+    def assert_query(self, *, populated=True):
+        if populated:
+            self.window.find("Search", roles=("List",))
         field = self.window.find(r"Search.*", roles=("TextInput",))
         check(field.get("accessibleValue") == QUERY, "Search no longer holds the exact mixed query")
 
@@ -322,7 +323,8 @@ class Search(View):
         boxes = {}
         for item in TOP:
             row = self.result(item)
-            cover = element_type(self.window.subtree(row), "TrackCover")
+            kind = "Cover" if mode == "after" and item["kind"] == "track" else "TrackCover"
+            cover = element_type(self.window.subtree(row), kind)
             check(cover and contains(row, cover), f"missing wide artwork/fallback slot: {item['name']}")
             boxes[item["name"]] = dict(row=bounds(row), cover=bounds(cover))
         def measurements(png):
@@ -355,11 +357,10 @@ class Search(View):
         artist_corner = report[ARTIST["name"]]["corner_own_color"]
         album_corner = report[ALBUM["name"]]["corner_own_color"]
         track_corner = report[TRACK["name"]]["corner_own_color"]
-        # Before: artist only. After: both typed images have marks, while
-        # artwork on a track with audio must still occupy this whole patch.
+        # Artist tiles crop to a circle; the featured album and numbered
+        # track show the art itself, without the old corner type badge.
         (self.output / "geometry.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
-        check(artist_corner < 30 and track_corner > 45 and
-              (album_corner > 45 if mode == "before" else album_corner < 30),
+        check(artist_corner < 30 and track_corner > 45 and album_corner > 45,
               f"unexpected {mode} artwork corner pixels: album {album_corner}/64, "
               f"artist {artist_corner}/64, track {track_corner}/64")
         print(f"PASS {mode} typed artwork and artless fallbacks; artist/album corner pixels {artist_corner}/{album_corner}",
@@ -402,6 +403,8 @@ class Search(View):
 
 def capture_cases(view, wire, mode):
     w = view.window
+    if mode == "after":
+        w.search_filter()
     view.assert_query()
     try:
         view.artwork_evidence(mode)
@@ -510,7 +513,7 @@ def capture_cases(view, wire, mode):
         # Watch a row that survives virtualization at either scroll position.
         anchor = NO_ART
         top = bounds(view.result(anchor))[1]
-        view.scroll(-320)
+        view.scroll(-100)
         closed = r".+ · " + re.escape(item["name"])
         def moved():
             row = view.line(anchor, visible=False)
@@ -519,8 +522,8 @@ def capture_cases(view, wire, mode):
         try:
             wait("wheel moved the actual Search list", moved, 3)
             w.absent(closed, roles=("Button",))
-            # The Search heading scrolls away; the sticky input stays visible.
-            view.assert_query(heading=False)
+            w.search_filter()
+            view.assert_query()
             view.frame(tag + "-dismissed")
             print(f"PASS wheel moved Search and dismissed the {item['kind']} menu", flush=True)
         except Failure as error:
@@ -541,10 +544,10 @@ def capture_cases(view, wire, mode):
     view.scroll(100000)
     view.result(ALBUM)
     view.menu(ALBUM, ["Play", "Add to queue"])
-    outside = w.title("Search")
+    outside = w.title("Top result")
     x, y = w.pointer_position_for_click("outside Search popup", element=outside)
     left, top, right, bottom = bounds(outside)
-    check(left <= x < right and top <= y < bottom, "outside click missed the Search heading")
+    check(left <= x < right and top <= y < bottom, "outside click missed the Top result heading")
     view.dismissed(ALBUM)
     view.frame("after-07-outside-click-dismissed")
     check(wire.commands() == expected, "track ellipsis, wheel, or outside click issued a playback command")
@@ -558,7 +561,8 @@ def capture_cases(view, wire, mode):
     wire.offline = True
     offline_search_count = len(wire.matches("search"))
     query(w, QUERY)
-    view.assert_query()
+    w.search_filter()
+    view.assert_query(populated=False)
     # Don't equate a transient loading or empty-query frame with a projection.
     w.title("No matching results", timeout=5)
     for item in TOP:

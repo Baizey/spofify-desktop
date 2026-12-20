@@ -18,6 +18,8 @@ use slint::{
 use std::{cell::RefCell, os::unix::fs::DirBuilderExt, rc::Rc, time::Duration};
 
 slint::include_modules!();
+#[path = "../src/spotlight.rs"]
+mod spotlight;
 
 #[path = "../src/motion.rs"]
 mod motion;
@@ -126,11 +128,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::path::PathBuf::from(std::env::args_os().nth(1).expect("new output directory"));
     std::fs::DirBuilder::new().mode(0o700).create(&output)?;
     let ui = AppWindow::new()?;
+    spotlight::install(&ui);
     queue_view::install(&ui);
     ui.set_inspection_width(1280.);
     ui.set_inspection_height(720.);
     ui.set_signed_in(true);
     ui.set_page_kind("search".into());
+    ui.set_search_kind("track".into());
     ui.set_page_key("fixture-search".into());
     ui.set_page_title("Search".into());
     ui.set_page_subtitle("1 result".into());

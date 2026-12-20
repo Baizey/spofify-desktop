@@ -4,6 +4,7 @@ import { ScrollView } from "std-widgets.slint";
 import { AccountProfile, Action, Caption, Divider, Eyebrow, Field, Notice, Theme } from "theme.slint";
 export { AccountProfile }
 import { Copy, EmptyState, Hero, MediaLine, TrackPlayback } from "catalog.slint";
+import { SpotlightHeader } from "spotlight-header.slint";
 import { PlaylistDetailHeader } from "playlist-detail.slint";
 import { PlaylistListOffline, PlaylistOfflineMark } from "playlist-list-offline.slint";
 import { ReorderList, ReorderRow } from "reorder.slint";
@@ -65,6 +66,18 @@ component MediaSlot inherits Rectangle {
     min-width: 0px;
 }
 
+export struct SpotlightSlot {
+    source: int, left: length, top: length, width: length, height: length,
+    tile: bool, featured: bool, number: int, anchor: bool,
+}
+export struct SpotlightHeading { title: string, action: string, left: length, top: length, width: length }
+export struct SpotlightLayout { height: length, slots: [SpotlightSlot], headings: [SpotlightHeading], sources: [int] }
+export struct SpotlightViewport { first: int, end: int, source: int, top: length }
+export struct SpotlightSpec {
+    page: string, filter: string, count: int, initial: int, plays: int,
+    width: length, face: length, gap: length,
+}
+
 component BrowseLine inherits MediaLine {
     in property <BrowseRow> entry;
     in property <bool> show-offline-status;
@@ -80,8 +93,7 @@ component BrowseLine inherits MediaLine {
     track-id: entry.track-id; title: entry.title; subtitle: entry.subtitle; kind: entry.kind;
     availability-status: entry.track-unavailable;
     property <string> download-separator: entry.detail == "" ? "" : self.trailing-detail ? "\n" : " · ";
-    detail: self.availability-status ? (self.trailing-detail && entry.detail != "" ? entry.detail + "\n" : "") + "Unavailable"
-        : page-kind == "search" ? ""
+    detail: self.availability-status ? (self.trailing-detail && entry.detail != "" && entry.detail != "Unavailable" ? entry.detail + "\n" : "") + "Unavailable"
         : self.show-offline-status && entry.download-missing ? entry.detail + self.download-separator + "Not downloaded"
         : entry.detail;
     title-opens-album: entry.kind == "track" && (page-kind == "search" || self.numbered-row);
@@ -173,6 +185,13 @@ export component AppWindow inherits Window {
     callback seek(float);
 
     in property <[BrowseRow]> browse-rows;
+    in property <string> search-kind;
+    in property <int> search-opening: 20;
+    callback filter-search(string);
+    pure callback spotlight-layout(SpotlightSpec, [BrowseRow]) -> SpotlightLayout;
+    pure callback spotlight-viewport([SpotlightSlot], length, length) -> SpotlightViewport;
+    out property <[int]> spotlight-sources;
+    private property <int> spotlight-end;
     in property <[RailPlaylist]> rail-playlists;
     in property <RailWeek> rail-week;
     in property <[RailDestination]> rail-destinations;
@@ -209,7 +228,9 @@ export component AppWindow inherits Window {
     in property <bool> artwork-ranked;
     private property <int> artwork-first;
     out property <int> artwork-start: max(0, floor(root.artwork-first / 8) * 8 - 2);
-    out property <int> artwork-end: root.artwork-start + ceil(root.height / 48px) + 12;
+    out property <int> artwork-end: max(root.artwork-start + ceil(root.height / 48px) + 12,
+        ceil(root.spotlight-end / 8) * 8 + 4);
+    changed artwork-start => { root.artwork-viewport(); }
     callback artwork-viewport();
     changed artwork-end => { root.artwork-viewport(); }
     changed history-show-top => {
@@ -1035,7 +1056,7 @@ export component AppWindow inherits Window {
                         function set-scroll(y: length) {
                             self.content-y = clamp(y, min(0px, self.visible-height - self.content-height), 0px);
                         }
-                        property <length> pinned: root.playlist-detail ? playlist-header.pinned-height : 0px;
+                        property <length> pinned: root.playlist-detail ? playlist-header.pinned-height : root.is-search ? spotlight.height : 0px;
                         function reveal(y: length, h: length) {
                             if y < self.pinned - self.content-y { self.set-scroll(self.pinned - y); }
                             else if y + h > -self.content-y + self.visible-height { self.set-scroll(self.visible-height - y - h); }
@@ -1043,34 +1064,39 @@ export component AppWindow inherits Window {
                         catalog := VerticalLayout {
                             x: 0px; y: 0px; width: catalog-scroll.visible-width;
                             padding-left: main.inset; padding-right: main.inset;
-                            padding-top: root.playlist-detail || root.is-history ? 0px : main.narrow ? 14px : 23px; padding-bottom: 24px;
+                            padding-top: root.playlist-detail || root.is-history || catalog-scroll.catalog-results-route ? 0px : main.narrow ? 14px : 23px; padding-bottom: 24px;
                             spacing: root.is-history ? 0px : 8px; alignment: start;
                             header-slot := Rectangle {
-                                z: root.playlist-detail ? 1 : 0;
+                                z: root.playlist-detail || root.is-search ? 1 : 0;
                                 visible: !root.is-history;
-                                min-height: root.is-history ? 0px : root.playlist-detail ? playlist-header.min-height : hero-layout.preferred-height;
+                                min-height: root.is-history ? 0px : root.playlist-detail ? playlist-header.min-height
+                                    : catalog-scroll.catalog-results-route ? spotlight.min-height : hero-layout.preferred-height;
                                 preferred-height: self.min-height;
                                 vertical-stretch: 0;
-                                detail-hero := Rectangle {
-                                    visible: !root.playlist-detail;
-                                    property <bool> with-art: root.page-kind == "album" || root.page-kind == "artist";
-                                    border-radius: Theme.container-radius;
-                                    background: self.with-art ? Theme.panel : transparent;
-                                    border-width: self.with-art ? 1px : 0px;
-                                    border-color: Theme.line;
-                                    hero-layout := VerticalLayout {
-                                        padding: detail-hero.with-art ? (main.narrow ? 12px : 20px) : 0px;
-                                        Hero {
-                                            title: root.is-settings ? "Settings" : root.catalog-title;
-                                            subtitle: root.is-settings || root.is-history ? "" : root.page-subtitle;
-                                            section: root.page-kind == "album" ? "ALBUM" : root.page-kind == "artist" ? "ARTIST" : "";
-                                            glyph: Copy.mark(root.page-kind);
-                                            artwork: root.page-artwork; compact: main.narrow; show-art: detail-hero.with-art;
-                                            credits: root.page-credits; metadata-enabled: true;
-                                            focused(y, h) => { catalog-scroll.reveal(catalog.y + header-slot.y + self.y + y, h); }
-                                            page-action(op, id) => { shell.entity(op, id, -1); }
-                                        }
+                                hero-layout := VerticalLayout {
+                                    visible: !root.playlist-detail && !catalog-scroll.catalog-results-route;
+                                    Hero {
+                                        title: root.is-settings ? "Settings" : root.catalog-title;
+                                        subtitle: root.is-settings || root.is-history ? "" : root.page-subtitle;
+                                        compact: main.narrow;
+                                        credits: root.page-credits; metadata-enabled: true;
+                                        focused(y, h) => { catalog-scroll.reveal(catalog.y + header-slot.y + self.y + y, h); }
+                                        page-action(op, id) => { shell.entity(op, id, -1); }
                                     }
+                                }
+                                spotlight := SpotlightHeader {
+                                    visible: catalog-scroll.catalog-results-route;
+                                    x: -main.inset; y: root.is-search ? -catalog-scroll.content-y : 0px;
+                                    width: catalog-scroll.visible-width; height: parent.height;
+                                    inset: main.inset; short: root.height < 500px;
+                                    kind: root.page-kind; title: root.catalog-title; subtitle: root.page-subtitle;
+                                    scope: root.page-key + "|" + root.browse-model-key;
+                                    artwork: root.page-artwork; credits: root.page-credits; actions: root.page-actions;
+                                    search-kind: root.search-kind; active: self.visible && !root.editor-open && !root.compact-queue-open;
+                                    filter(kind) => { root.filter-search(kind); }
+                                    action(op) => { root.catalog-action(op); }
+                                    entity(op, id) => { shell.entity(op, id, -1); }
+                                    focused(y, h) => { if !root.is-search { catalog-scroll.reveal(header-slot.y + y, h); } }
                                 }
                                 playlist-header := PlaylistDetailHeader {
                                     visible: root.playlist-detail;
@@ -1198,7 +1224,7 @@ export component AppWindow inherits Window {
                                     focused(y, h) => { catalog-scroll.reveal(self.absolute-position.y - catalog.absolute-position.y + y, h); }
                                 }
                             }
-                            if !root.history-show-top && root.page-actions.length > 0: FlexboxLayout {
+                            if !root.history-show-top && !catalog-scroll.catalog-results-route && root.page-actions.length > 0: FlexboxLayout {
                                 flex-wrap: wrap; spacing: 6px;
                                 for action in root.page-actions: Action {
                                     text: Copy.action-label(action); icon: Copy.action-mark(action); primary: action == "play" || action == "new-manual";
@@ -1252,11 +1278,9 @@ export component AppWindow inherits Window {
                                 Eyebrow { text: "YOUR PLAYS"; }
                                 Caption { text: root.artist-play-status; }
                             }
-                            if !root.is-history && !root.is-search && root.browse-rows.length > 0 && !root.playlist-detail: Eyebrow {
+                            if !root.is-history && !catalog-scroll.catalog-results-route && root.browse-rows.length > 0 && !root.playlist-detail: Eyebrow {
                                 height: 30px; color: Theme.muted;
-                                text: root.page-kind == "artist" ? (root.artist-play-rows > 0 ? "YOUR PLAYS" : "DISCOGRAPHY")
-                                    : root.page-kind == "album" ? "TRACKS" : root.page-kind == "picker" ? "MANUAL PLAYLISTS"
-                                    : root.saved-view ? "DOWNLOADED MUSIC" : "";
+                                text: root.page-kind == "picker" ? "MANUAL PLAYLISTS" : root.saved-view ? "DOWNLOADED MUSIC" : "";
                             }
                             catalog-list := FocusScope {
                                 visible: !root.history-show-top && !catalog-scroll.catalog-results-route;
@@ -1466,53 +1490,80 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
-                            catalog-results := VerticalLayout {
+                            catalog-results := Rectangle {
                                 visible: catalog-scroll.catalog-results-route && root.browse-rows.length > 0;
                                 accessible-role: list;
                                 accessible-label: root.catalog-title;
-                                accessible-item-count: root.browse-rows.length;
+                                accessible-item-count: self.flow.slots.length;
                                 accessible-orientation: vertical;
-                                spacing: 2px;
-                                // Layout slots give the one scroll surface exact geometry. Only
-                                // mount rich row controls around the viewport and keyboard focus.
-                                for i in (catalog-scroll.catalog-results-route ? root.browse-rows.length : 0): slot := Rectangle {
-                                    property <BrowseRow> browse-entry: root.browse-rows[i];
-                                    property <bool> album-line: Copy.show-browse-album(root.page-kind, browse-entry.kind, browse-entry.album-name);
-                                    property <length> section-height: root.page-kind == "artist" && i > 0 && i == root.artist-play-rows ? 30px : 0px;
-                                    height: self.section-height + Copy.row-height(browse-entry.credits.length > 0 || browse-entry.subtitle != "", self.album-line);
-                                    if self.section-height > 0px: Eyebrow {
-                                        x: 0px; y: 0px; text: "DISCOGRAPHY"; height: slot.section-height; width: parent.width;
+                                height: self.flow.height;
+                                property <SpotlightLayout> flow: catalog-scroll.catalog-results-route ? root.spotlight-layout({
+                                    page: root.page-kind, filter: root.search-kind, count: root.browse-rows.length,
+                                    initial: root.search-opening, plays: root.artist-play-rows,
+                                    width: self.width, face: Copy.numbered-row-height, gap: Copy.numbered-row-gap,
+                                }, root.browse-rows) : { };
+                                property <length> origin: catalog.y + self.y - catalog-scroll.pinned;
+                                property <SpotlightViewport> band: catalog-scroll.catalog-results-route ? root.spotlight-viewport(
+                                    self.flow.slots, -self.origin - catalog-scroll.content-y, catalog-scroll.visible-height - catalog-scroll.pinned) : { };
+                                function publish-anchor() {
+                                    root.spotlight-end = self.band.end;
+                                    if catalog-scroll.catalog-results-route {
+                                        root.catalog-anchor-row = self.band.source;
+                                        root.catalog-anchor-y = (self.origin + self.band.top) / 1px;
+                                        root.artwork-first = self.band.first;
                                     }
+                                }
+                                changed origin => { self.publish-anchor(); }
+                                changed band => { self.publish-anchor(); }
+                                changed flow => {
+                                    root.spotlight-sources = self.flow.sources;
+                                    if catalog-scroll.catalog-results-route { root.artwork-viewport(); }
+                                }
+                                for h in self.flow.headings: section := Rectangle {
+                                    x: h.left; y: h.top; width: h.width; height: 44px;
+                                    Text {
+                                        x: 0px; width: parent.width - (h.action == "" ? 0px : 98px); height: parent.height;
+                                        text: h.title; font-size: main.narrow ? 16px : 18px; font-weight: 700;
+                                        vertical-alignment: center; overflow: elide; color: Theme.text;
+                                    }
+                                    if h.action != "": Action {
+                                        x: parent.width - self.width; y: (parent.height - self.height) / 2;
+                                        width: 96px; height: 30px; quiet: true; round: true; label-font-size: 12px;
+                                        text: "See all ›";
+                                        accessible-label: self.text + " " + h.title; click-scope: root.page-key + "|" + h.action;
+                                        keyboard-focus-changed(owns) => { if owns { catalog-scroll.reveal(catalog-results.y + section.y, section.height); } }
+                                        clicked => { root.filter-search(h.action); }
+                                    }
+                                }
+                                // Keep delegates stable on cursor append. Only rich controls near
+                                // the viewport or a keyboard / Back target need to be mounted.
+                                for display in self.flow.slots.length: slot := Rectangle {
+                                    property <SpotlightSlot> cell: catalog-results.flow.slots[display];
+                                    property <int> i: self.cell.source;
+                                    x: self.cell.left; y: self.cell.top; width: self.cell.width; height: self.cell.height;
                                     property <length> row-y: catalog.y + catalog-results.y + self.y;
                                     property <length> visible-y: self.row-y + catalog-scroll.content-y;
                                     property <bool> near-viewport: self.visible-y + self.height >= -catalog-scroll.visible-height
                                         && self.visible-y <= 2 * catalog-scroll.visible-height;
-                                    property <bool> near-focus: root.catalog-focused-row >= 0 && abs(i - root.catalog-focused-row) <= 2;
-                                    property <bool> restoring: catalog-scroll.restore-catalog && i == root.catalog-return-row;
-                                    property <bool> is-anchor: self.visible-y <= 0px && self.visible-y + self.height + catalog-results.spacing > 0px;
-                                    function publish-anchor() {
-                                        if self.is-anchor {
-                                            root.catalog-anchor-row = i;
-                                            root.catalog-anchor-y = self.row-y / 1px;
-                                        }
-                                    }
-                                    changed is-anchor => { self.publish-anchor(); }
-                                    changed row-y => { self.publish-anchor(); }
+                                    property <bool> near-focus: root.catalog-focused-row >= 0 && abs(self.i - root.catalog-focused-row) <= 2;
+                                    property <bool> restoring: catalog-scroll.restore-catalog && self.i == root.catalog-return-row;
                                     property <int> restore-anchor: catalog-scroll.return-anchor-serial;
                                     changed restore-anchor => {
-                                        if i == root.catalog-return-anchor {
-                                            catalog-scroll.set-scroll(clamp(root.catalog-return-offset * 1px, -self.height, 0px) - self.row-y);
+                                        if self.i == root.catalog-return-anchor {
+                                            catalog-scroll.set-scroll(clamp(root.catalog-return-offset * 1px, -self.height - 60px, 0px) - self.row-y + catalog-scroll.pinned);
                                         }
                                     }
                                     if slot.near-viewport || slot.near-focus || slot.restoring: BrowseLine {
-                                        y: slot.section-height; width: parent.width; height: parent.height - self.y;
-                                        entry: slot.browse-entry; index: i; page-kind: root.page-kind;
+                                        x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                        entry: root.browse-rows[slot.i]; index: slot.i; page-kind: root.page-kind;
+                                        featured: slot.cell.featured; tile: slot.cell.tile;
+                                        sequence: slot.cell.number; numbered-row: slot.cell.number > 0;
+                                        catalog-result: true; catalog-track: self.numbered-row; album-track: root.page-kind == "album";
+                                        trailing-detail: self.numbered-row; current-album-id: root.page-album-id;
                                         show-offline-status: root.show-offline-status;
                                         align-credit-fallback: true;
-                                        paint-left: main.inset; paint-right: main.inset;
-                                        artwork: root.row-cover(self.index, false);
-                                        first-artwork-row(index) => { root.artwork-first = index; }
-                                        compact: main.width < 435px;
+                                        artwork: root.row-cover(display, false);
+                                        compact: self.width < 435px;
                                         window-height: root.height;
                                         menu-key: root.page-key + "|" + root.browse-model-key + "|" + self.index;
                                         quick-add-visible: root.show-search-add && root.search-add-selection.id != "" && !root.local-mode;
@@ -1530,17 +1581,17 @@ export component AppWindow inherits Window {
                                         }
                                         quick-add => { root.quick-add-search-result(root.search-add-selection.id, self.entry.kind, self.add-row.id, self.index); }
                                         title-focus-key: root.page-key + "/" + self.entry.track-id;
-                                        menu-scroll-window-width: root.is-search ? root.width : 0px;
+                                        menu-scroll-window-width: root.width;
                                         menu-scrolled(delta) => { catalog-scroll.set-scroll(catalog-scroll.content-y + delta); }
                                         // A retained Back anchor must not keep a clipped Play action active.
-                                        row-viewport-y: slot.visible-y + self.y;
+                                        row-viewport-y: slot.visible-y - catalog-scroll.pinned;
                                         play-viewport-height: history-pane.visible && catalog-scroll.visible && !catalog-scroll.restore-catalog
-                                            ? catalog-scroll.visible-height : 0px;
+                                            ? catalog-scroll.visible-height - catalog-scroll.pinned : 0px;
                                         play-focus-evicted => { history-pane.focus(); root.catalog-focused-row = -1; }
                                         property <int> return-focus: catalog-scroll.return-focus-serial;
                                         changed return-focus => {
-                                            let title-link = root.is-search && root.catalog-return-part == "album" && self.album-id == root.catalog-return-credit;
-                                            if slot.restoring && (title-link || (slot.visible-y + slot.height > 0px && slot.visible-y < catalog-scroll.visible-height)) {
+                                            let title-link = root.catalog-return-part == "album" && self.album-id == root.catalog-return-credit;
+                                            if slot.restoring && (title-link || (slot.visible-y + slot.height > catalog-scroll.pinned && slot.visible-y < catalog-scroll.visible-height)) {
                                                 if title-link { catalog-scroll.reveal(slot.row-y, slot.height); }
                                                 root.catalog-focused-row = self.index;
                                                 root.catalog-focused-part = root.catalog-return-part;

@@ -57,36 +57,20 @@ export global Copy {
 export component Hero inherits Rectangle {
     in property <string> title;
     in property <string> subtitle;
-    in property <string> section;
-    in property <string> glyph;
-    in property <image> artwork;
     in property <bool> compact;
-    in property <bool> show-art: true;
-    in property <bool> large;
     in property <[ArtistCredit]> credits;
     in property <bool> metadata-enabled: true;
     callback page-action(string, string);
     callback focused(length, length);
     min-width: 0px;
-    min-height: max(copy.preferred-height + 12px,
-        large ? (compact ? 155px : 216px) : show-art ? (compact ? 108px : 134px) : subtitle == "" ? 61px : 77px);
+    min-height: max(copy.preferred-height + 12px, subtitle == "" ? 61px : 77px);
     vertical-stretch: 0;
     HorizontalLayout {
-        spacing: root.compact ? 16px : 22px;
-        if root.show-art: Rectangle {
-            width: root.large ? (root.compact ? 134px : 194px) : root.compact ? 86px : 116px;
-            Cover {
-                y: (parent.height - self.height) / 2;
-                width: parent.width; height: self.width;
-                artwork: root.artwork; mark: root.glyph;
-            }
-        }
         copy := VerticalLayout {
             min-width: 0px;
             horizontal-stretch: 1;
             alignment: center;
             spacing: 4px;
-            if root.section != "": Eyebrow { text: root.section; }
             Text {
                 text: root.title; color: Theme.text; font-size: root.compact ? 28px : 37px;
                 font-weight: 700; letter-spacing: -1px; overflow: elide; wrap: word-wrap; max-height: root.compact ? 61px : 86px;
@@ -167,7 +151,20 @@ export component TrackState inherits Rectangle {
     }
 }
 
-component TrackCover inherits Cover {
+export component SpotlightCover inherits Cover {
+    in property <color> surface: transparent;
+    // The software renderer gives images a rectangular clip. Cover just the
+    // corners with the surrounding surface, including on circular portraits.
+    if root.artwork.width > 0 && root.surface != transparent: Rectangle {
+        border-width: root.width / 4; border-color: root.surface;
+        x: -self.border-width; y: self.x;
+        width: root.width + 2 * self.border-width; height: self.width;
+        border-radius: root.border-radius + self.border-width;
+        accessible-role: none;
+    }
+}
+
+component TrackCover inherits SpotlightCover {
     in property <bool> current-track;
     in property <bool> playing-track;
     in property <bool> state-motion;
@@ -175,7 +172,7 @@ component TrackCover inherits Cover {
     in property <length> viewport-height;
     width: 39px; height: self.width;
     if root.current-track: badge := Rectangle {
-        x: parent.width - self.width; y: parent.height - self.height;
+        x: parent.width - self.width - (root.width > 39px ? 4px : 0px); y: self.x;
         width: 20px; height: self.width; border-radius: 5px; background: Theme.bg;
         TrackState {
             x: 2px; y: 2px; playing: root.playing-track;
@@ -197,14 +194,27 @@ export component MediaLine inherits Rectangle {
     in property <bool> can-open;
     in property <bool> selectable;
     in property <bool> numbered-row;
+    in property <bool> catalog-track;
+    in property <bool> album-track;
+    in property <bool> featured;
+    in property <bool> tile;
+    // The slot owns the dimensions. Reflow the same controls when the
+    // top result moves from beside the track list to a shorter, full row.
+    property <bool> card: root.featured || root.tile;
+    in property <bool> catalog-result;
+    property <bool> short-feature: root.featured && root.height < 180px;
+    property <length> feature-inset: root.short-feature && root.width < 350px ? 12px : 16px;
+    property <length> card-art: root.tile ? root.width : root.short-feature ? clamp(root.width - 206px, 74px, 104px) : 98px;
+    property <bool> small-track: root.catalog-track && root.width < 490px;
+    property <bool> album-column: root.catalog-track && !root.card && !root.album-track && root.width > 655px;
     in property <string> restore-control;
     in property <string> open-label: "Open " + root.title;
     in property <int> sequence;
     in property <bool> compact;
     in property <bool> queue-row;
-    property <bool> leading-cover: root.sequence == 0 && !root.queue-row && !root.compact;
+    property <bool> leading-cover: !root.card && root.sequence == 0 && !root.queue-row && !root.compact;
     property <bool> played-marker: root.queue-row && root.sequence == 0;
-    property <bool> leading-marker: root.sequence == 0 && root.compact && !root.queue-row
+    property <bool> leading-marker: !root.card && root.sequence == 0 && root.compact && !root.queue-row
         && (root.kind == "track" || root.type-mark != "");
     // Numbered lists keep the Play target separate from the artwork.
     property <length> leading-slot: root.numbered-row ? 31px : root.sequence > 0 ? (root.compact ? 26px : 33px)
@@ -215,7 +225,7 @@ export component MediaLine inherits Rectangle {
     property <bool> row-pointer-focus;
     property <bool> play-focused;
     property <bool> state-motion-visible: TrackPlayback.motion-enabled && root.marked
-        && !(root.playable && !root.queue-row && (root.row-reveals-play || root.play-focused)
+        && !(root.playable && !root.card && !root.queue-row && (root.row-reveals-play || root.play-focused)
             && (!root.leading-cover || root.artwork.width == 0));
     // The scroll owner supplies the row's viewport position and receives
     // focus before a clipped Play action (or Queue face) can handle another key.
@@ -227,13 +237,14 @@ export component MediaLine inherits Rectangle {
             || root.row-viewport-y + root.play-top >= root.play-viewport-height);
     changed play-scrolled-out => { if root.play-scrolled-out { root.play-focus-evicted(); } }
     property <string> focused-occurrence;
-    property <bool> queue-body-clipped: root.queue-row && row-keys.has-focus && root.play-viewport-height > 0px
+    property <bool> body-clipped: (root.queue-row || root.catalog-result) && row-keys.has-focus && root.play-viewport-height > 0px
         && (root.row-viewport-y + root.height <= 0px || root.row-viewport-y >= root.play-viewport-height
-            || (root.play-viewport-height >= root.height && (root.row-viewport-y < 0px || root.row-viewport-y + root.height > root.play-viewport-height)));
-    changed queue-body-clipped => { if root.queue-body-clipped { root.play-focus-evicted(); } }
+            || (root.queue-row && root.play-viewport-height >= root.height && (root.row-viewport-y < 0px || root.row-viewport-y + root.height > root.play-viewport-height)));
+    changed body-clipped => { if root.body-clipped { root.play-focus-evicted(); } }
     changed menu-key => {
-        // Repeated rows can be reused for a different occurrence in a new Queue snapshot.
-        if root.queue-row && ((row-keys.has-focus && root.focused-occurrence != root.menu-key) || root.play-focused) { root.play-focus-evicted(); }
+        // A queue update or a responsive regrouping can reuse a delegate for another source.
+        if (root.queue-row || root.catalog-result) && root.focused-occurrence != root.menu-key
+            && (row-keys.has-focus || root.play-focused || root.menu-focused) { root.play-focus-evicted(); }
     }
     changed playable => {
         // A removed conditional control need not send a FocusOut event.
@@ -249,7 +260,9 @@ export component MediaLine inherits Rectangle {
     in property <length> menu-scroll-window-width;
     callback menu-scrolled(length);
     property <bool> menu-focused;
-    property <length> menu-top: (root.height - 38px) / 2;
+    property <length> menu-top: root.featured ? (root.short-feature ? 4px : 12px)
+        : root.tile ? root.card-art + 10px : (root.height - 38px) / 2;
+    property <length> menu-inset: root.featured ? 12px : 0px;
     property <bool> menu-scrolled-out: root.menu-scroll-window-width > 0px && root.menu-focused && root.play-viewport-height > 0px
         && (root.row-viewport-y + root.menu-top + 38px <= 0px
             || root.row-viewport-y + root.menu-top >= root.play-viewport-height);
@@ -284,13 +297,16 @@ export component MediaLine inherits Rectangle {
     property <bool> quick-add-member: root.quick-add-state == "member";
     property <bool> quick-add-unconfirmed: root.quick-add-state == "unconfirmed";
     property <bool> has-quick-add: root.quick-add-visible && root.quick-add-state != "";
-    property <length> quick-add-width: (root.quick-add-unconfirmed || root.quick-add-not-sent) && !root.compact ? 100px : 37px;
+    property <bool> compact-add: root.compact || root.card || root.small-track;
+    property <length> quick-add-width: (root.quick-add-unconfirmed || root.quick-add-not-sent) && !root.compact-add ? 100px : 37px;
+    // Keep the entire caption available on tiles, even with a playlist selected.
+    property <length> quick-add-top: root.tile ? 8px : root.menu-top;
     property <bool> quick-add-focused;
     property <string> quick-add-focus-scope;
     property <string> quick-add-subject: root.kind == "album" ? "album " + root.title
         : root.kind == "artist" ? "songs by " + root.title : root.title;
     property <bool> quick-add-clipped: root.play-viewport-height > 0px
-        && (root.row-viewport-y + root.menu-top + 38px <= 0px || root.row-viewport-y + root.menu-top >= root.play-viewport-height);
+        && (root.row-viewport-y + root.quick-add-top + 38px <= 0px || root.row-viewport-y + root.quick-add-top >= root.play-viewport-height);
     property <bool> quick-add-evicted: root.quick-add-focused
         && (!root.has-quick-add || root.quick-add-focus-scope != root.quick-add-scope || root.quick-add-clipped);
     changed quick-add-evicted => {
@@ -310,16 +326,16 @@ export component MediaLine inherits Rectangle {
     callback focused();
     callback keyboard-focus-changed(bool /* owns */, bool /* body */);
     property <bool> has-credits: root.credits.length > 0 || root.subtitle != "";
-    property <bool> show-album-line: root.show-separate-album && !root.numbered-row && !root.title-opens-album && root.album-name != "";
+    property <bool> show-album-line: root.show-separate-album && !root.card && !root.numbered-row && !root.title-opens-album && root.album-name != "";
     out property <bool> title-focused;
     in property <string> title-focus-key: root.menu-key;
     property <string> focused-title-key;
     // Album IDs are validated path segments; the final slash separates them
     // from any occurrence identifier without a delimiter collision.
     property <string> title-identity: root.title-focus-key + "/" + root.album-id;
+    property <length> title-top: root.row-viewport-y + line.y + words.y + song-title.y;
     property <bool> title-unavailable: root.title-focused && (!song-title.interactive || root.focused-title-key != root.title-identity ||
-        (root.play-viewport-height > 0px && (root.row-viewport-y + words.y + song-title.y + song-title.height <= 0px
-            || root.row-viewport-y + words.y + song-title.y >= root.play-viewport-height)));
+        (root.play-viewport-height > 0px && (root.title-top + song-title.height <= 0px || root.title-top >= root.play-viewport-height)));
     changed title-unavailable => { if root.title-unavailable { root.title-focused = false; root.play-focus-evicted(); } }
     min-width: 0px;
     min-height: root.numbered-row ? Copy.numbered-row-height : Copy.row-height(root.has-credits, root.show-album-line);
@@ -332,8 +348,9 @@ export component MediaLine inherits Rectangle {
     property <string> previous-body-key;
     property <bool> previous-body-release;
     property <bool> accept-body-double;
-    property <length> play-height: root.leading-cover ? 39px : clamp(root.height - 4px, 0px, 46px);
-    property <length> play-top: (root.height - root.play-height) / 2;
+    property <length> play-height: root.card ? 40px : root.leading-cover ? 39px : clamp(root.height - 4px, 0px, 46px);
+    property <length> play-top: root.tile ? root.card-art - root.play-height - 8px
+        : root.featured ? root.height - root.play-height - 14px : (root.height - root.play-height) / 2;
     in property <string> occurrence-description;
     property <string> track-state-label: !root.current-track ? root.occurrence-description
         : (root.occurrence-description == "" ? "" : root.occurrence-description + ", ")
@@ -357,7 +374,7 @@ export component MediaLine inherits Rectangle {
     function activate-row() {
         if root.can-open { root.action("open"); }
         else if root.play-on-activate && (!root.queue-row ||
-            (!root.queue-body-clipped && root.focused-occurrence == root.menu-key)) { root.action("play"); }
+            (!root.body-clipped && root.focused-occurrence == root.menu-key)) { root.action("play"); }
     }
     function click-row() {
         root.row-pointer-focus = true;
@@ -368,24 +385,34 @@ export component MediaLine inherits Rectangle {
         if root.play-on-activate { root.activate-row(); }
     }
 
-    // Keep numbered highlights close to the content without narrowing the
-    // interactive face or changing the accessibility bounds.
+    property <bool> engaged: root.body-focusable && (row-face.pressed || row-face.has-hover || row-keys.has-focus);
+    property <color> card-base: root.tile ? Theme.bg : root.kind == "album" ? #37282e : #30252e;
+    property <color> card-surface: root.current-track ? Theme.primary.mix(root.card-base, root.engaged ? 0.16 : 0.10)
+        : !root.engaged ? root.card-base : row-face.pressed ? Theme.line : Theme.raised.mix(root.card-base, 0.55);
+    if root.featured: Rectangle {
+        width: root.width; height: root.height; border-radius: Theme.container-radius;
+        background: root.card-surface;
+    }
+    // Keep highlights close to the content without narrowing the interactive
+    // face. Leave the tile focus ring clear of the edge-to-edge artwork.
     Rectangle {
-        x: root.numbered-row ? -5px : -root.paint-left; y: 0px;
-        width: root.width - self.x + (root.numbered-row ? 5px : root.paint-right); height: root.height;
-        border-radius: root.numbered-row ? 7px : 0px;
-        property <bool> engaged: root.body-focusable && (row-face.pressed || row-face.has-hover || row-keys.has-focus);
-        property <bool> current-numbered-row: root.numbered-row && root.current-track;
-        background: self.current-numbered-row ? Theme.primary.with-alpha(0.10)
+        x: root.featured ? 0px : root.tile ? -4px : root.numbered-row ? -5px : -root.paint-left;
+        y: root.tile ? -4px : 0px;
+        width: root.width - self.x + (root.card || root.numbered-row ? -self.x : root.paint-right);
+        height: root.height - self.y;
+        border-radius: root.card ? Theme.container-radius : root.numbered-row ? 7px : 0px;
+        property <bool> highlighted: root.numbered-row && root.current-track;
+        background: root.tile ? root.card-surface : root.featured ? transparent
+            : self.highlighted ? Theme.primary.with-alpha(0.10)
             : root.selected || (root.selectable && row-keys.has-focus) ? Theme.panel
-            : self.engaged ? root.paint-surface : transparent;
+            : root.engaged ? root.paint-surface : transparent;
 
         Rectangle {
             width: parent.width; height: parent.height; border-radius: parent.border-radius;
             border-width: row-keys.has-focus && !root.queue-row ? 2px : 0px;
             border-color: Theme.tertiary;
-            background: !parent.engaged ? transparent : row-face.pressed ? Theme.line.with-alpha(0.7)
-                : parent.current-numbered-row ? Theme.primary.with-alpha(0.06) : Theme.raised.with-alpha(0.55);
+            background: root.card || !root.engaged ? transparent : row-face.pressed ? Theme.line.with-alpha(0.7)
+                : parent.highlighted ? Theme.primary.with-alpha(0.06) : Theme.raised.with-alpha(0.55);
         }
         if root.queue-row && row-keys.has-focus && !root.row-pointer-focus: Rectangle {
             x: 8px; y: 1px; width: max(0px, parent.width - 16px); height: parent.height - 2px;
@@ -411,7 +438,7 @@ export component MediaLine inherits Rectangle {
             focus-gained(reason) => {
                 if reason == FocusReason.tab-navigation { root.row-pointer-focus = false; }
                 if reason != FocusReason.window-activation {
-                    if root.queue-row { root.focused-occurrence = root.menu-key; }
+                    if root.queue-row || root.catalog-result { root.focused-occurrence = root.menu-key; }
                     root.keyboard-focus-changed(true, true);
                 }
                 root.focused();
@@ -422,7 +449,7 @@ export component MediaLine inherits Rectangle {
             key-pressed(event) => {
                 if root.body-actionable && (event.text == Key.Return || event.text == Key.Space) {
                     root.row-pointer-focus = false;
-                    if !event.repeat { root.activate-row(); }
+                    if !event.repeat && (!root.catalog-result || root.focused-occurrence == root.menu-key) { root.activate-row(); }
                     return accept;
                 }
                 return reject;
@@ -433,7 +460,7 @@ export component MediaLine inherits Rectangle {
     // Slint offers the press to descendants first, so links and controls
     // consume their own clicks. Only the plain track face starts this gesture.
     row-face := TouchArea {
-        x: root.playable && !root.queue-row ? -root.paint-left : 0px;
+        x: root.playable && !root.queue-row && !root.card && !root.catalog-track ? -root.paint-left : 0px;
         width: root.width - self.x; height: root.height;
         enabled: root.body-focusable || root.playable;
         mouse-cursor: root.can-open ? MouseCursor.pointer : MouseCursor.default;
@@ -452,16 +479,34 @@ export component MediaLine inherits Rectangle {
         }
         double-clicked => { if root.accept-body-double { root.double-click-row(); } }
 
-        HorizontalLayout {
-            x: -row-face.x;
-            width: max(0px, root.width - (root.actions.length > 0 || root.has-quick-add ? root.word-gap : 0px)
-                - (root.has-quick-add ? root.quick-add-width : 0px)
-                - (root.actions.length > 0 ? 37px : 0px) - (root.has-quick-add && root.actions.length > 0 ? 3px : 0px));
-            height: parent.height;
+        if root.card: TrackCover {
+            x: root.tile ? 0px : root.feature-inset;
+            y: root.short-feature ? (root.height - self.height) / 2 : self.x;
+            width: root.card-art; height: self.width;
+            artwork: root.artwork; mark: Copy.mark(root.kind); surface: root.card-surface;
+            circular: root.kind == "artist";
+            border-radius: self.circular ? self.width / 2 : Theme.container-radius;
+            current-track: root.marked; playing-track: root.playing-track;
+            state-motion: root.state-motion-visible;
+            viewport-y: root.row-viewport-y + self.y; viewport-height: root.play-viewport-height;
+        }
+        line := HorizontalLayout {
+            // TrackTitle has a 4px text inset. Align card copy to the art and
+            // reserve only the action sharing that band of the card.
+            x: root.tile ? -4px : root.featured ? root.feature-inset - 4px
+                + (root.short-feature ? root.card-art + root.feature-inset : 0px) : -row-face.x;
+            y: root.tile ? root.card-art + 4px : root.short-feature ? 12px
+                : root.featured ? root.feature-inset + root.card-art : 0px;
+            width: root.card ? max(0px, root.width - self.x - (root.tile ? (root.actions.length > 0 ? 37px : 0px)
+                : root.playable ? root.play-height + 18px : root.feature-inset))
+                : max(0px, root.width - (root.actions.length > 0 || root.has-quick-add ? root.word-gap : 0px)
+                    - (root.has-quick-add ? root.quick-add-width : 0px)
+                    - (root.actions.length > 0 ? 37px : 0px) - (root.has-quick-add && root.actions.length > 0 ? 3px : 0px));
+            height: parent.height - self.y - (root.featured && !root.short-feature ? 14px : 0px);
             // Narrow Recent rows may need date, time and availability on separate lines.
-            padding-top: root.trailing-detail ? 2px : 6px; padding-bottom: self.padding-top;
+            padding-top: root.card ? 0px : root.trailing-detail ? 2px : 6px; padding-bottom: self.padding-top;
             spacing: root.word-gap;
-            if root.sequence > 0: Rectangle {
+            if root.sequence > 0 && !root.card: Rectangle {
                 width: root.leading-slot;
                 Caption {
                     width: parent.width; height: parent.height; visible: !root.marked;
@@ -478,7 +523,7 @@ export component MediaLine inherits Rectangle {
             }
             // Keep Play and the current-track marker in the number slot. The
             // cover is decorative, with the same 4px inset as the title text.
-            if root.numbered-row && !root.queue-row: Rectangle {
+            if root.numbered-row && !root.queue-row && !root.album-track && !root.card: Rectangle {
                 property <length> size: root.width < 360px ? 31px : root.width < 435px ? 33px : root.width < 575px ? 36px : 40px;
                 width: self.size + 4px;
                 Cover {
@@ -520,9 +565,24 @@ export component MediaLine inherits Rectangle {
                 }
             }
             words := VerticalLayout {
-                min-width: 0px; horizontal-stretch: 1; alignment: center;
+                // A fixed split keeps album names aligned across varying detail
+                // widths and rows with different actions.
+                min-width: root.album-column ? root.width * 0.4 : 0px;
+                max-width: root.album-column ? self.min-width : 65535px;
+                horizontal-stretch: 1;
+                alignment: root.tile ? start : root.featured && !root.short-feature ? end : center;
+                if root.featured: Rectangle {
+                    height: 20px;
+                    Eyebrow {
+                        x: 4px; width: max(0px, parent.width - 8px); height: parent.height;
+                        text: root.kind == "artist" ? "ARTIST" : root.kind == "album" ? "ALBUM" : "TRACK";
+                        color: #ffc699; letter-spacing: 1.6px;
+                    }
+                }
                 song-title := TrackTitle {
-                    font-size: root.queue-row ? 14px : 15px;
+                    font-size: root.featured ? (root.short-feature && root.width < 350px ? 17px : 21px)
+                        : root.tile || root.small-track ? 13px : root.queue-row ? 14px : 15px;
+                    font-weight: root.card ? 700 : 600;
                     text: root.title; album-id: root.album-id; album-name: root.album-name;
                     current-album-id: root.current-album-id;
                     links-enabled: root.title-opens-album && root.metadata-enabled;
@@ -543,11 +603,11 @@ export component MediaLine inherits Rectangle {
                 }
                 if root.has-credits: Rectangle {
                     min-width: 0px; horizontal-stretch: 1;
-                    height: artist-line.preferred-height;
+                    height: root.tile && root.detail != "" ? 17px : artist-line.preferred-height;
                     artist-line := CreditLine {
-                        font-size: root.queue-row ? 12px : 13px;
+                        font-size: root.tile || root.small-track ? 11px : root.queue-row || root.featured ? 12px : 13px;
                         // Credit names already have a 2px text inset; the fallback has none.
-                        x: root.queue-row || root.numbered-row || root.align-credit-fallback ? (root.credits.length > 0 ? 2px : 4px) : 0px;
+                        x: root.card || root.queue-row || root.numbered-row || root.align-credit-fallback ? (root.credits.length > 0 ? 2px : 4px) : 0px;
                         width: max(0px, parent.width - 2 * self.x); height: parent.height;
                         credits: root.credits; fallback: root.subtitle; interactive: root.metadata-enabled;
                         restore-control: root.restore-control;
@@ -563,6 +623,14 @@ export component MediaLine inherits Rectangle {
                         keyboard-focus-changed(owns) => { root.keyboard-focus-changed(owns, false); }
                     }
                 }
+                if root.card && root.detail != "": Rectangle {
+                    height: root.tile ? (root.has-credits ? 17px : 20px) : clamp(card-detail.preferred-height, 18px, 34px);
+                    card-detail := Caption {
+                        x: 4px; width: max(0px, parent.width - 8px); height: parent.height;
+                        text: root.detail; font-size: root.tile ? 11px : 12px;
+                        wrap: root.tile ? no-wrap : word-wrap;
+                    }
+                }
                 if root.show-album-line: AlbumLink {
                     text: root.album-name; album-id: root.album-id; links-enabled: root.metadata-enabled;
                     click-scope: root.title-identity;
@@ -573,7 +641,21 @@ export component MediaLine inherits Rectangle {
                     keyboard-focus-changed(owns) => { root.keyboard-focus-changed(owns, false); }
                 }
             }
-            if (root.trailing-detail || root.availability-status || !root.compact || root.sequence > 0) && root.detail != "": Caption {
+            if root.album-column: Rectangle {
+                min-width: 0px; horizontal-stretch: 1;
+                // The title remains the stable album target for Back, including
+                // after a resize that no longer leaves room for this column.
+                if root.album-name != "": AlbumLink {
+                    y: (parent.height - self.height) / 2; width: parent.width;
+                    text: root.album-name; album-id: root.album-id; font-size: 13px;
+                    links-enabled: root.metadata-enabled && root.album-id != root.current-album-id;
+                    click-scope: root.title-identity;
+                    activated => { root.page-action("album", root.album-id); }
+                    focused => { root.focused(); }
+                    keyboard-focus-changed(owns) => { root.keyboard-focus-changed(owns, false); }
+                }
+            }
+            if !root.card && (root.trailing-detail || root.availability-status || !root.compact || root.sequence > 0) && root.detail != "": Caption {
                 property <length> column-width: root.numbered-row ? (root.width < 575px ? 34px : 48px)
                     : root.sequence > 0 ? (root.compact ? 42px : 64px) : 126px;
                 width: root.trailing-detail ? min(root.width / 3, self.preferred-width) : root.availability-status ? self.preferred-width
@@ -589,21 +671,23 @@ export component MediaLine inherits Rectangle {
         if root.playable && (!root.queue-row || root.sequence > 0): row-play := Action {
             // Artless catalog rows can use the pane inset; the compact
             // track marker can borrow 5px on each side.
-            x: root.leading-slot == 0px ? 1px : -row-face.x - (root.leading-marker ? 5px : 0px);
+            x: root.card ? root.width - self.width - (root.tile ? 8px : 14px)
+                : root.leading-slot == 0px ? 1px : -row-face.x - (root.leading-marker ? 5px : 0px);
             y: root.play-top;
-            width: root.leading-slot == 0px ? max(0px, root.paint-left - 1px)
+            width: root.card ? self.height : root.leading-slot == 0px ? max(0px, root.paint-left - 1px)
                 : root.leading-slot + (root.leading-marker ? 10px : 0px);
             height: root.play-height;
             min-width: 0px;
-            icon: "▶"; quiet: true;
+            icon: "▶"; quiet: true; primary: root.card; round: root.card;
             glyph-size: root.leading-cover ? 23px : 20px;
-            border-radius: root.leading-cover ? (root.kind == "artist" && root.artwork.width == 0
+            border-radius: root.card ? self.height / 2 : root.leading-cover ? (root.kind == "artist" && root.artwork.width == 0
                 ? self.height / 2 : min(Theme.container-radius, self.height / 5)) : Theme.control-radius;
             // Dim photos but replace the fallback glyph to avoid two icons
             // fighting for the same center.
-            background: root.leading-cover && root.artwork.width > 0 ? Theme.bg.with-alpha(self.has-hover ? 0.83 : 0.73)
+            background: root.card ? (self.has-hover ? Theme.primary.brighter(0.14) : Theme.primary)
+                : root.leading-cover && root.artwork.width > 0 ? Theme.bg.with-alpha(self.has-hover ? 0.83 : 0.73)
                 : self.has-hover || self.has-focus ? Theme.raised : Theme.panel;
-            property <bool> revealed: root.row-reveals-play || self.has-focus;
+            property <bool> revealed: root.featured || root.row-reveals-play || self.has-focus;
             opacity: self.revealed ? 1 : 0;
             pointer-enabled: self.revealed;
             accessible-label: "Play " + root.title;
@@ -613,7 +697,7 @@ export component MediaLine inherits Rectangle {
                 root.keyboard-focus-changed(owns, false);
                 // Tab can reach a mounted neighbor outside the viewport.
                 // Reveal it before arming the scroll-away handoff.
-                if owns { root.focused(); }
+                if owns { root.focused-occurrence = root.menu-key; root.focused(); }
                 root.play-focused = owns;
             }
             clicked => { root.action("play"); }
@@ -627,10 +711,11 @@ export component MediaLine inherits Rectangle {
             Glyph { x: 2px; y: 2px; width: 13px; height: self.width; name: root.type-mark; ink: Theme.text; }
         }
         if root.has-quick-add: Action {
-            x: parent.width - self.width - (root.actions.length > 0 ? 40px : 0px); y: root.menu-top;
-            width: root.quick-add-width; height: 38px; min-width: 0px; quiet: true;
+            x: parent.width - self.width - (root.tile ? 8px : root.menu-inset + (root.actions.length > 0 ? 40px : 0px));
+            y: root.quick-add-top;
+            width: root.quick-add-width; height: 38px; min-width: 0px; quiet: !root.tile; round: root.tile;
             icon: root.quick-add-ready || root.quick-add-unavailable ? "+" : "";
-            text: root.quick-add-not-sent && !root.compact ? "Not sent" : "";
+            text: root.quick-add-not-sent && !root.compact-add ? "Not sent" : "";
             secondary-ink: root.quick-add-not-sent ? Theme.tertiary
                 : root.quick-add-unavailable ? Theme.muted.with-alpha(0.55) : Theme.primary;
             pointer-focus-visible: false;
@@ -666,7 +751,7 @@ export component MediaLine inherits Rectangle {
             if root.quick-add-unconfirmed: Caption {
                 width: parent.width; height: parent.height;
                 horizontal-alignment: center; color: Theme.tertiary;
-                text: root.compact ? "?" : "Unconfirmed"; accessible-role: none;
+                text: root.compact-add ? "?" : "Unconfirmed"; accessible-role: none;
             }
             if root.quick-add-pending || root.quick-add-member: Image {
                 width: 18px; height: self.width; image-fit: contain;
@@ -678,7 +763,7 @@ export component MediaLine inherits Rectangle {
             }
         }
         if root.actions.length > 0: OverflowMenu {
-            x: parent.width - 37px; y: root.menu-top;
+            x: parent.width - 37px - root.menu-inset; y: root.menu-top;
             actions: root.actions; label: "Show actions for " + root.title; open-label: "Hide actions for " + root.title;
             item-context: root.title; context-key: root.menu-key; window-height: root.window-height;
             scroll-window-width: root.menu-scroll-window-width;
@@ -688,6 +773,7 @@ export component MediaLine inherits Rectangle {
             property <int> resume: root.resume-part == "menu" ? root.resume-serial : 0;
             changed resume => { if self.resume != 0 { self.take-focus(); } }
             trigger-focus-changed(owns) => {
+                if owns { root.focused-occurrence = root.menu-key; }
                 root.menu-focused = owns;
                 root.keyboard-focus-changed(owns, false);
             }
@@ -695,5 +781,5 @@ export component MediaLine inherits Rectangle {
             focused => { root.focused(); }
         }
     }
-    Divider { visible: !root.numbered-row; y: parent.height - 1px; x: 0px; width: parent.width; opacity: row-keys.has-focus ? 0 : 0.5; }
+    Divider { visible: !root.numbered-row && !root.card; y: parent.height - 1px; x: 0px; width: parent.width; opacity: row-keys.has-focus ? 0 : 0.5; }
 }

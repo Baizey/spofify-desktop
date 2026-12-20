@@ -51,7 +51,8 @@ SEED = ALBUM_TRACKS[-1]
 FILLER = track("target-filler", "Counterpoint Destination Seed", 1, anthology=False)
 ALBUM["coverage"] = dict(tracks=len(ALBUM_TRACKS), inLibrary=len(ALBUM_TRACKS), albums=0)
 ARTIST["coverage"] = dict(tracks=len(ARTIST_TRACKS), inLibrary=len(ARTIST_TRACKS), albums=2)
-RESULTS = (ALBUM, ARTIST, DIRECT, SEED, FOREIGN, *ALBUM_TRACKS[:8])
+# Keep the direct write below the featured album's menu when they share a band.
+RESULTS = (ALBUM, ARTIST, FOREIGN, SEED, DIRECT, *ALBUM_TRACKS[:8])
 SOURCES = {entity["id"]: (entity, source) for entity, source in ((ALBUM, ALBUM_TRACKS), (ARTIST, ARTIST_TRACKS))}
 TRACKS = {row["id"]: row for row in (*ARTIST_TRACKS, FILLER)}
 

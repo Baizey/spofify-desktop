@@ -140,6 +140,35 @@ class Window:
                 return button
         return wait(f"current section {label}", current)
 
+    def search_filter(self, selected="All"):
+        def current():
+            header = element_type(self.elements(), "SpotlightHeader")
+            if not header:
+                return None
+            children = self.subtree(header)
+            filters = {label: named(self, children, label) for label in ("All", "Tracks", "Albums", "Artists")}
+            if all(button and button.get("accessibleCheckable") and contains(header, button)
+                   and button.get("accessibleChecked", False) == (label == selected)
+                   for label, button in filters.items()):
+                return filters[selected]
+        return wait(f"Search filters with {selected} selected", current)
+
+    def reveal_credit(self, line, label, role="Button", *, reverse=False):
+        # Spotlight credits pan horizontally. Do not click a clipped link or
+        # accidentally use a duplicate in a different row or the playback dock.
+        x, y, right, bottom = bounds(line)
+        def visible():
+            target = named(self, self.subtree(line), re.escape(label), role)
+            if target and contains(line, target):
+                return target
+            delta = 60 if reverse else -60
+            if target:
+                left, _, end, _ = bounds(target)
+                delta = x - left if left < x else right - end
+            self.mcp.call("dispatch_pointer_scroll", {"windowHandle": self.handle,
+                "position": {"x": (x + right) / 2, "y": (y + bottom) / 2}, "deltaX": delta, "deltaY": 0})
+        return wait(f"credit in view: {label}", visible)
+
     def rail_playlist(self, title):
         # A collection with the same title can also be in Saved offline.
         viewport = self.find("Playlists", roles=("List",))

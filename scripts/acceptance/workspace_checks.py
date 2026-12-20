@@ -590,9 +590,10 @@ def check_navigation(window):
 
 
 def search_results(window):
-    window.title("Results")
-    for title in (ARTIST_NAME, ALBUM_NAME):
-        window.find(f"Open {title}", roles=("Button",))
+    window.search_filter()
+    window.find("Search", roles=("List",))
+    window.title("Top result")
+    window.find(f"Open {ARTIST_NAME}", roles=("Button",))
     track_row(window)
     window.absent(f"Open {TRACK}", roles=("Button",))
     field = window.find("Search tracks, albums or artists", roles=("TextInput",))
@@ -601,6 +602,7 @@ def search_results(window):
 
 def artist(window, name):
     window.title(name)
+    window.title("Discography")
     window.find(f"Open {ALBUM_NAME}", roles=("Button",))
     if name == ARTIST_NAME:
         window.find(f"Open {ID_ONLY_RELEASE['name']}", roles=("Button",))
@@ -608,16 +610,14 @@ def artist(window, name):
 
 
 def qualified_credits(window):
-    targets = [window.find(f"Open artist: {name}", roles=("Button",)) for name in (ARTIST_NAME, GUEST_NAME)]
-    targets.append(window.title(NAME_ONLY))
-    catalog = element_id(window.elements(), "catalog-scroll")
-    check(catalog, "missing catalog viewport for detail credits")
-    cx, cy, cright, cbottom = bounds(catalog)
-    for target in targets:
-        x, y, right, bottom = bounds(target)
-        check(cx <= x < right <= cright and cy <= y < bottom <= cbottom,
-              f"detail credit is clipped: {target['accessibleLabel']} at {bounds(target)}")
+    header = element_type(window.elements(), "SpotlightHeader")
+    check(header, "missing album header")
+    line = element_type(window.subtree(header), "CreditLine")
+    check(line and contains(header, line), "missing or clipped album header credits")
+    window.reveal_credit(line, f"Open artist: {GUEST_NAME}")
+    window.reveal_credit(line, NAME_ONLY, "Text")
     window.absent(rf"(Open artist: )?{NAME_ONLY}", roles=("Button",))
+    return window.reveal_credit(line, f"Open artist: {ARTIST_NAME}", reverse=True)
 
 
 def containing_item(elements, name, target):
@@ -628,7 +628,10 @@ def containing_item(elements, name, target):
 
 
 def catalog_rows(window):
-    listing = element_id(window.elements(), "catalog-list")
+    elements = window.elements()
+    listing = element_id(elements, "catalog-results")
+    if not listing or not listing.get("visible", True):
+        listing = element_id(elements, "catalog-list")
     check(listing, "missing catalog row list")
     # Scope to this subtree even when the same track is playable in the queue.
     # The large Go fixture may fill MCP's cap; callers check the fixture's
@@ -650,19 +653,18 @@ def track_row(window, title=TRACK, occurrence=0):
     return row, window.subtree(row)
 
 
-def track_face(window, region="bottom padding", *, title=TRACK, occurrence=0, double=False):
+def track_face(window, region="cover", *, title=TRACK, occurrence=0, double=False):
     row, elements = track_row(window, title, occurrence)
-    # The playlist cover is part of the row face, distinct from the number's
-    # Play target and metadata links. Other surfaces retain their divider.
+    # Numbered playlist and Search rows put Play on the number, not the cover.
     words = element_id(elements, "words")
     check(words, "missing track title layout")
-    face = named(window, elements, f"Play track: {re.escape(title)}")
     if region == "title":
         target = element_type(window.subtree(words), "TrackTitle")
-    elif face and face.get("accessibleDescription", "").startswith("Song "):
-        region, target = "cover", element_type(elements, "Cover")
+    elif element_type(elements, "TrackCover"):
+        # Saved still overlays Play on the artwork; use its bottom padding.
+        region, target = "bottom padding", element_type(elements, "Divider")
     else:
-        target = element_type(elements, "Divider")
+        target = element_type(elements, "Cover")
     controls = [e for e in elements if e.get("accessibleRole") == "Button"
                 and not window.matches(e, r"Play track: .+")]
     check(target, f"missing track {region} pointer target")
@@ -688,11 +690,11 @@ def track_link(window, label, *, title=TRACK, occurrence=0):
 def search_track_targets(window, width, capture, *, check_padding):
     # typed_catalog also opens the real artist and album results, so a
     # track-only rendering cannot satisfy these assertions.
-    _, children = track_row(window)
-    forbidden = rf"Track|0:01|{re.escape(ALBUM_NAME)}|Open album: .+"
-    check(not any(window.matches(e, forbidden) for e in children
-                  if e.get("accessibleRole") in ("Text", "Button") and e.get("visible", True)),
-          "Search track row exposes its type, duration or a redundant album line")
+    row, children = track_row(window)
+    check(named(window, children, "0:01", "Text"), "Search track duration disappeared")
+    check(not named(window, children, "Track", "Text"), "numbered Search row repeats its type")
+    album = named(window, children, re.escape(f"Open album: {ALBUM_NAME}"))
+    check(bool(album) == (bounds(row)[2] - bounds(row)[0] > 655), "wrong Search album column for row width")
     track_face(window)
     search_results(window)
     for credit in ((ARTIST_NAME,) if check_padding else (ARTIST_NAME, GUEST_NAME)):
@@ -704,11 +706,14 @@ def search_track_targets(window, width, capture, *, check_padding):
     title = title_link(TRACK)
     window.click_element(track_link(window, title))
     window.title(ALBUM_NAME)
-    window.find(f"Play track: {TRACK}", roles=("Button",))
-    qualified_credits(window)
+    window.title("Tracks")
+    _, album_row = track_row(window)
+    check(not named(window, album_row, title) and named(window, album_row, "0:01", "Text"),
+          "album track links to its own album or lacks its duration")
+    artist_link = qualified_credits(window)
     if capture:
         window.pixels(f"album-{width}", width)
-    window.click(f"Open artist: {ARTIST_NAME}")
+    window.click_element(artist_link)
     artist(window, ARTIST_NAME)
     window.click("Back")
     window.title(ALBUM_NAME)
@@ -794,8 +799,9 @@ def track_play_and_highlight(window, play_requests):
     other = f"Play track: {re.escape(SINGLE_TRACK['name'])}"
 
     def state(pattern, description):
+        expected = "0:01" + (f", {description}" if description else "")
         return next((e for e in catalog_rows(window) if window.matches(e, pattern)
-                     and (e.get("accessibleDescription") or "") == description), None)
+                     and e.get("accessibleDescription") == expected), None)
 
     a = wait("first current recording in the new catalog", lambda: state(first, "Current track"))
     b = wait("other track without a marker", lambda: state(other, ""))
@@ -872,10 +878,17 @@ def typed_catalog(window, width, *, capture=False, via_shortcut=False, check_com
     window.click("Back")
     search_results(window)
 
+    if check_compact_targets:
+        # The mixed album grid sits below the fold on the short display.
+        window.click("Albums")
+        window.search_filter("Albums")
     window.click(f"Open {ALBUM_NAME}")
     window.title(ALBUM_NAME)
     window.find(f"Play track: {TRACK}", roles=("Button",))
     window.click("Back")
+    if check_compact_targets:
+        window.search_filter("Albums")
+        window.click("All")
     search_results(window)
 
     restored_tools = toolbar_layout(window, can_go_back=True, with_picker=True)

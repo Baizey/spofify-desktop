@@ -22,7 +22,8 @@ Online playback and search require a working [playback sync v3](docs/shared-stat
 
 ## Listen
 
-- Use **Search** to find tracks, albums, and artists in the server's library, or pick up from **History**. Create and edit manual and rule-based playlists.
+- Use **Search** to browse the top result or filter by Tracks, Albums or Artists. On an artist page, **Your plays** shows personal play counts and **Discography** opens individual releases.
+- Pick up from **History** or create and edit manual and rule-based playlists.
 - In a playlist, **Find in playlist** filters its songs. **Add songs** opens Search with the playlist selected. Use **Playlist actions** to edit the playlist or change its order.
 - Reorder the queue, control playback on another connected device signed in to the same account, or transfer playback with **Playback devices**. Desktop supports Linux media keys and optional crossfade for local playback.
 - Select the mini-player's artwork or player icon to open **Now playing** for waveforms and lyrics, including synced lyrics where available.

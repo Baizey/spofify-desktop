@@ -138,9 +138,8 @@ class Review(CatalogView):
             sleep(.04)
 
     def search(self):
-        self.window.title("Search")
-        # Heading and debounced query publish before a nonempty result model
-        # mounts. Require the actual ordinary Search list once rows arrive.
+        # The filter strip appears before debounced results arrive. Wait for
+        # the named list, not the former standalone Search heading.
         def loaded():
             nodes = self.nodes()
             return next((item for item in nodes if item.get("accessibleRole") == "List"
@@ -189,7 +188,8 @@ class Review(CatalogView):
         aligned(midpoint(fb)[1], midpoint(pb)[1], "Search field / trigger center")
         aligned(midpoint(pb)[1], midpoint(tb)[1], "trigger / toolbar center")
         aligned(pb[0] - fb[2], 8, "field / trigger gap")
-        aligned(fb[0] - tb[0], tb[2] - pb[2], "shared toolbar outer insets")
+        back = element_id(nodes, "back-button")
+        aligned((bounds(back) if back else fb)[0] - tb[0], tb[2] - pb[2], "shared toolbar outer insets")
         self.record(group, toolbar=tb, field=fb, trigger=pb, viewport=self.viewport(nodes))
         return tb, fb, pb
 
@@ -260,8 +260,10 @@ class Review(CatalogView):
     def visible_menus(self, nodes=None):
         nodes = self.nodes() if nodes is None else nodes
         vp = element_id(nodes, "catalog-scroll")
+        filters = element_type(nodes, "SpotlightHeader")
         return {e["accessibleLabel"].removeprefix("Show actions for "): e for e in nodes
-                if vp and (e.get("accessibleLabel") or "").startswith("Show actions for ") and contains(vp, e)}
+                if vp and (e.get("accessibleLabel") or "").startswith("Show actions for ") and contains(vp, e)
+                and (not filters or bounds(e)[1] >= bounds(filters)[3])}
 
     def menu_boxes(self, nodes=None):
         return {name: bounds(item) for name, item in self.visible_menus(nodes).items()}
@@ -381,7 +383,8 @@ def manual_route(view):
     search_field = bounds(view.part("search"))
     w.click_element(action)
     view.sample("manual-entry")
-    w.title("Search")
+    if not view.before and not view.track_only:
+        w.search_filter()
     view.picker(LONG)
     # Prove focus by typing without clicking the field or using a focus shortcut.
     check(view.field(), "missing the normal Search field")
@@ -405,7 +408,8 @@ def manual_route(view):
     wait("visible focus restored to Add songs", lambda: view.gold(action), 3)
     view.capture("manual-03-back-focus")
     w.key(RETURN)
-    w.title("Search")
+    if not view.before and not view.track_only:
+        w.search_filter()
     view.picker(LONG)
     if view.value() == "":
         w.key(QUERY)
@@ -419,7 +423,8 @@ def quick_add(view, wire):
     w = view.window
     canary = NORMAL[5]
     toolbar = view.layout("before scroll", LONG)
-    view.scroll(-255)
+    # The third numbered track can sit beside, not below, the top result.
+    view.scroll(-255 if view.before or view.track_only else -120)
     wait("scroll actually changed the visible answer window", lambda: NORMAL[0]["name"] not in view.visible_menus(), 4)
     previous_boxes = view.settled_menu_boxes()
     menus = view.visible_menus()
@@ -523,7 +528,7 @@ def explicit_repeat(view, wire):
     view.input_query(QUERY)
     wait("quick toolbar shows membership for the same recording", lambda: view.member(canary), 6)
     if canary["name"] not in view.visible_menus():
-        view.scroll(-255)
+        view.scroll(-255 if view.before or view.track_only else -120)
         wait("explicit repeat row fully visible", lambda: canary["name"] in view.visible_menus(), 4)
     w.click_element(view.row_menu(canary))
     w.click(re.escape("Add to playlist · " + canary["name"]))

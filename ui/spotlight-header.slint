@@ -1,0 +1,163 @@
+import { Action, Caption, Divider, Eyebrow, Theme } from "theme.slint";
+import { ArtistCredit, CreditLine, CreditTarget } from "credits.slint";
+import { Copy, SpotlightCover } from "catalog.slint";
+
+export component SpotlightHeader inherits Rectangle {
+    in property <string> kind;
+    in property <string> title;
+    in property <string> subtitle;
+    in property <image> artwork;
+    in property <[ArtistCredit]> credits;
+    in property <[string]> actions;
+    in property <string> scope;
+    in property <length> inset;
+    in property <bool> active;
+    in property <string> search-kind;
+    in property <bool> short;
+    callback filter(string);
+    callback action(string);
+    callback entity(string, string);
+    callback focused(length, length);
+
+    private property <length> inner: max(0px, self.width - 2 * self.inset);
+    private property <bool> stacked: self.inner < 430px;
+    private property <bool> compact: self.short || self.width < 620px;
+    private property <length> pad: self.short ? 9px : self.stacked ? 12px : self.compact ? 17px : 21px;
+    private property <length> frame: self.stacked ? (self.short ? 78px : 92px)
+        : self.short ? 116px : self.compact ? 130px : 156px;
+    private property <length> button-height: self.short ? 32px : self.compact ? 34px : 38px;
+    // Reserve the same artwork, metadata and command slots while the page loads.
+    min-width: 0px;
+    min-height: self.kind == "search" ? (self.short ? 46px : self.stacked ? 52px : 63px)
+        : self.frame + 2 * self.pad + (self.stacked ? self.button-height + 10px : 0px);
+    preferred-height: self.min-height;
+    vertical-stretch: 0;
+
+    if root.kind == "search": Rectangle {
+        background: Theme.bg;
+        // A pinned filter strip must not pass presses through to results below it.
+        TouchArea { }
+        filters := HorizontalLayout {
+            property <bool> tiny: root.inner < 370px;
+            property <bool> text-only: root.inner < 500px;
+            x: root.inset; y: (root.height - self.height - 1px) / 2;
+            width: root.inner; height: self.text-only || root.short ? 30px : 34px;
+            spacing: self.tiny ? 4px : self.text-only ? 6px : 9px;
+            for choice in [
+                { key: "", label: "All", wide: 56px, medium: 46px, narrow: 32px },
+                { key: "track", label: "Tracks", wide: 102px, medium: 68px, narrow: 52px },
+                { key: "album", label: Copy.title("albums"), wide: 102px, medium: 68px, narrow: 52px },
+                { key: "artist", label: Copy.title("artists"), wide: 110px, medium: 76px, narrow: 58px },
+            ]: Action {
+                width: filters.tiny ? choice.narrow : filters.text-only ? choice.medium : choice.wide;
+                height: filters.height; round: true;
+                text: choice.label; label-font-size: filters.tiny ? 11px : filters.text-only ? 12px : 13px;
+                icon: filters.text-only || choice.key == "" ? "" : Copy.mark(choice.key);
+                glyph-size: self.icon == "" ? 0px : 15px;
+                enabled: root.active; click-scope: root.scope; pointer-focus-visible: false;
+                selected: root.search-kind == choice.key; primary: self.selected;
+                accessible-checkable: true; secondary-ink: Theme.muted;
+                background: self.primary ? (self.has-hover ? Theme.primary.brighter(0.1) : Theme.primary)
+                    : self.has-hover || self.focus-visible ? Theme.raised : Theme.bg;
+                keyboard-focus-changed(owns) => { if owns { root.focused(filters.y, filters.height); } }
+                clicked => { if !self.selected { root.filter(choice.key); } }
+            }
+            Caption {
+                min-width: 0px; horizontal-stretch: 1;
+                text: root.subtitle; horizontal-alignment: right;
+                font-size: filters.tiny ? 10px : filters.text-only ? 11px : 12px;
+            }
+        }
+        Divider { y: parent.height - 1px; }
+    }
+
+    if root.kind == "artist" || root.kind == "album": hero := Rectangle {
+        property <color> plum: root.kind == "artist" ? #392833 : #402d34;
+        background: self.plum;
+        Rectangle {
+            x: cover.x + cover.width; width: max(0px, parent.width - self.x);
+            background: @linear-gradient(90deg, hero.plum 0%, #2a222e 38%, #1b1c21 100%);
+        }
+        cover := SpotlightCover {
+            surface: hero.plum;
+            x: root.inset; y: root.pad + (root.frame - self.height) / 2;
+            width: root.frame - (self.circular ? (root.compact ? 8px : 16px) : 0px);
+            height: self.width; artwork: root.artwork; mark: Copy.mark(root.kind);
+            circular: root.kind == "artist";
+            border-radius: self.circular ? self.width / 2 : root.compact ? 8px : 11px;
+        }
+        words := Rectangle {
+            x: cover.x + cover.width + (root.stacked ? 12px : root.compact ? 16px : 22px);
+            y: root.pad; width: max(0px, parent.width - self.x - root.inset);
+            height: root.frame - (root.stacked ? 0px : root.button-height + (root.compact ? 4px : 8px));
+            label := Eyebrow {
+                x: 0px; y: 0px; width: parent.width; height: root.compact ? 14px : 16px;
+                text: Copy.title(root.kind).to-uppercase(); color: #ffc699;
+                font-size: root.compact ? 10px : 11px; letter-spacing: 1.6px;
+            }
+            Text {
+                x: 0px; y: label.height + (root.compact ? 0px : 4px);
+                width: parent.width; height: metadata.y - self.y;
+                text: root.title; color: Theme.text; font-weight: 750;
+                font-size: clamp(self.width / max(1, root.title.character-count) / 0.57, root.compact ? 17px : 20px,
+                    root.short ? 22px : root.stacked ? 25px : root.compact ? 29px : 37px);
+                letter-spacing: -0.045 * self.font-size; vertical-alignment: center;
+                overflow: elide; accessible-role: text; accessible-label: self.text;
+            }
+            metadata := Rectangle {
+                x: 0px; y: parent.height - self.height; width: parent.width;
+                height: root.stacked || root.short ? 34px : root.compact ? 36px : 40px;
+                property <length> size: root.stacked ? 11px : root.compact ? 12px : 13px;
+                property <bool> has-credits: root.credits.length > 0;
+                // A short credit shares the line with the release details. A
+                // longer credit list gets the whole first line and can pan.
+                property <bool> inline: root.credits.length == 1 && root.subtitle != ""
+                    && measure.preferred-width + 20px + details.preferred-width <= self.width;
+                measure := Text {
+                    visible: false; accessible-role: none; font-size: metadata.size;
+                    text: root.credits.length == 1 ? CreditTarget.display-name(root.credits[0]) : "";
+                }
+                if metadata.has-credits: CreditLine {
+                    x: -2px; y: (metadata.inline || root.subtitle == "") ? (parent.height - self.height) / 2 : 0px;
+                    width: metadata.inline ? measure.preferred-width + 4px : parent.width + 2px;
+                    height: parent.height / 2; font-size: metadata.size;
+                    credits: root.credits; interactive: root.active; background-click-scope: root.scope;
+                    activated(op, id) => { root.entity(op, id); }
+                    focused => { root.focused(words.y + metadata.y + self.y, self.height); }
+                }
+                if metadata.inline: Rectangle {
+                    x: measure.preferred-width + 8px; y: (parent.height - self.height) / 2;
+                    width: 3px; height: self.width; border-radius: self.width / 2;
+                    background: Theme.muted; accessible-role: none;
+                }
+                details := Caption {
+                    x: metadata.inline ? measure.preferred-width + 20px : 0px;
+                    y: metadata.has-credits && !metadata.inline ? parent.height / 2 : 0px;
+                    width: max(0px, parent.width - self.x); height: parent.height - self.y;
+                    text: root.subtitle; font-size: metadata.size;
+                    wrap: metadata.has-credits ? no-wrap : word-wrap;
+                }
+            }
+        }
+        buttons := HorizontalLayout {
+            x: root.stacked ? root.inset : words.x;
+            y: parent.height - root.pad - self.height;
+            width: root.stacked ? root.inner : words.width; height: root.button-height;
+            alignment: start; spacing: root.compact ? 6px : 8px;
+            for op in root.actions: Action {
+                visible: op == "play" || op == "queue" || op == "save";
+                enabled: root.active && self.visible; click-scope: root.scope + "|" + op;
+                width: !self.visible ? 0px : op == "play" ? (root.compact ? 78px : 94px)
+                    : op == "queue" ? (root.compact ? 132px : 154px) : buttons.height;
+                height: buttons.height; round: true;
+                primary: op == "play"; quiet: op == "save"; pointer-focus-visible: false;
+                icon: Copy.action-mark(op); glyph-size: root.compact ? 16px : 18px;
+                text: self.quiet ? "" : Copy.action-label(op);
+                label-font-size: root.compact ? 12px : 13px;
+                accessible-label: Copy.action-label(op);
+                keyboard-focus-changed(owns) => { if owns { root.focused(buttons.y, buttons.height); } }
+                clicked => { root.action(op); }
+            }
+        }
+    }
+}

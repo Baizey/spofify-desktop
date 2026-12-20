@@ -118,7 +118,16 @@ class Wire:
                                 if self.trusted() and self.owned():
                                     wire.details.append(artist["id"])
                                     return self.reply(dict(item=artist, revision=base.REVISION))
-                        if args.get("artistId") in [[artist["id"]] for artist in ARTISTS]:
+                        if path == "/api/me/history/v1/top" and args.get("artistId") in [[a["id"]] for a in ARTISTS]:
+                            if not (self.trusted() and self.owned()):
+                                return
+                            artist = args["artistId"][0]
+                            if args != dict(artistId=[artist], period=["all"], kind=["tracks"], timeZone=["UTC"]):
+                                return self.error(400)
+                            rank = dict(id=TRACK["id"], name=TRACK["name"], plays=2, item=TRACK)
+                            return self.reply(dict(artistId=artist, period="all", kind="tracks", timeZone="UTC",
+                                                   asOf=base.DATE, totalPlays=2, items=[rank]))
+                        if path == "/api/library" and args.get("artistId") in [[a["id"]] for a in ARTISTS]:
                             if self.trusted() and self.owned():
                                 return self.reply(dict(items=[dict(ALBUM, relation="release")], total=1,
                                                        offset=0, limit=int(args["limit"][0]), revision=base.REVISION))
@@ -228,6 +237,9 @@ def exercise(window, wire, output):
             window.key(" ")
         try:
             window.title(artist["name"])
+            window.title("Your plays")
+            window.title("2 plays")
+            window.title("Discography")
             button(window, "Open " + ALBUM["name"], catalog())
         except Failure:
             capture(tag + "-navigation-failure")
@@ -260,9 +272,13 @@ def exercise(window, wire, output):
 
     # The same name is a valid explicit Search with mixed results, including homonyms.
     query(window, NAME)
+    window.search_filter()
     window.find("3 results", roles=("Text",))
     check(dict(query=[NAME], limit=["20"]) in wire.searches, "explicit Search is no longer combined")
     query(window, TRACK["name"])
+    # The previous mixed response features the same track. Wait for this query.
+    window.title("1 result")
+    window.title("Top result")
     direct(catalog(), 0, "search")
     node = button(window, "Open artist: Manual Duo", catalog())
     move_off(window)
@@ -273,8 +289,10 @@ def exercise(window, wire, output):
     inert(window, catalog(), "Unknown artist")
     window.click_element(button(window, "Open album for " + TRACK["name"], catalog()))
     window.title(ALBUM["name"])
-    plain(catalog(), "album")
-    direct(catalog(), 0, "album")
+    window.title("Tracks")
+    hero = subtree(window, "spotlight")
+    plain(hero, "album")
+    direct(hero, 0, "album")
     back()
 
     window.click("Play queue")
@@ -323,7 +341,10 @@ def exercise(window, wire, output):
     direct(now, 0, "now-playing-min", paint=True)
     back()
     plain(catalog(), "search-min", paint=True)
-    direct(catalog(), 0, "search-min", paint=True)
+    credits = element_type(window.subtree(subtree(window, "catalog-results")), "CreditLine")
+    check(credits, "missing featured track credits")
+    window.reveal_credit(credits, "Open artist: Manual Duo")
+    direct(credits, 0, "search-min", paint=True)
     # Start from the Search field and traverse to the first linked credit.
     # The name-only credit is visually first, but has no keyboard stop.
     window.shortcut(CONTROL, "f")

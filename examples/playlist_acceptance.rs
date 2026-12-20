@@ -9,6 +9,8 @@ use std::{
 };
 
 slint::include_modules!();
+#[path = "../src/spotlight.rs"]
+mod spotlight;
 
 #[path = "../src/playlist_view.rs"]
 mod playlist_view;
@@ -290,6 +292,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var_os("SPOFIFY_PLAYLIST_FIXTURE_JOURNAL").expect("disposable journal path");
     let journal = Rc::new(OpenOptions::new().write(true).create_new(true).open(path)?);
     let ui = AppWindow::new()?;
+    spotlight::install(&ui);
     playlist_view::install(&ui);
     let window = ui.as_weak();
     ui.on_artwork_viewport(move || sample_artwork(&window.unwrap()));

@@ -27,10 +27,32 @@ use crate::{
     personal, player,
 };
 
+/// The kind is part of the ranked snapshot, cache key and Back destination.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SearchRoute {
+    pub query: String,
+    pub kind: Option<CatalogKind>,
+}
+
+impl From<&str> for SearchRoute {
+    fn from(query: &str) -> Self {
+        Self {
+            query: query.into(),
+            kind: None,
+        }
+    }
+}
+
+impl SearchRoute {
+    pub fn is_empty(&self) -> bool {
+        self.query.trim().is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Route {
     History,
-    Search(String),
+    Search(SearchRoute),
     Album(String),
     Artist(String),
     // Account list projection for the sidebar, not a navigation destination.
@@ -47,7 +69,14 @@ pub enum Route {
 impl Route {
     pub fn search_query(&self) -> Option<&str> {
         match self {
-            Self::Search(query) => Some(query),
+            Self::Search(search) => Some(&search.query),
+            _ => None,
+        }
+    }
+
+    pub const fn search_kind(&self) -> Option<CatalogKind> {
+        match self {
+            Self::Search(search) => search.kind,
             _ => None,
         }
     }
@@ -418,6 +447,7 @@ pub struct PageState {
     account_id: String,
     next: Option<Next>,
     snapshot: Option<Snapshot>,
+    pub(crate) search_opening: usize,
     used_cursors: HashSet<String>,
     keys: HashSet<RowKey>,
 }
@@ -500,15 +530,15 @@ pub async fn load(access: &Access, route: &Route) -> Result<Page, ApiError> {
     };
 
     match route {
-        Route::Search(query) => {
+        Route::Search(search) => {
             page.title = "Search".into();
-            if query.trim().is_empty() {
-                page.subtitle = "Find tracks, albums, and artists".into();
+            if search.is_empty() {
                 return Ok(page);
             }
             let batch = fetch_catalog(access, route, None, 0, &page.title).await?;
             page.subtitle = search_count(batch.total);
             batch.commit(&mut page)?;
+            page.state.search_opening = page.rows.len();
         }
         Route::Album(id) | Route::Artist(id) => {
             let album = matches!(route, Route::Album(_));
@@ -635,11 +665,11 @@ async fn fetch_catalog(
         limit: PAGE_SIZE,
     };
     let (items, total, next, snapshot, context) = match route {
-        Route::Search(query) => {
+        Route::Search(search) => {
             let result = match expected {
                 Some(Next::Cursor(cursor)) => api.unified_search_next(session, cursor).await?,
                 None => {
-                    api.unified_search(session, query, None, request.limit)
+                    api.unified_search(session, &search.query, search.kind, request.limit)
                         .await?
                 }
                 _ => return Err(CHANGED),
@@ -647,7 +677,12 @@ async fn fetch_catalog(
             let total = u64::from(result.result_count);
             let count = result.items.len();
             let end = before as u64 + count as u64;
-            if count > request.limit as usize
+            // Cursor requests carry only the token. Reject an inconsistent
+            // snapshot rather than silently dropping rows and losing its count.
+            if search
+                .kind
+                .is_some_and(|kind| result.items.iter().any(|item| item.kind != kind))
+                || count > request.limit as usize
                 || end > total
                 || result.next_cursor.is_some() != (end < total)
             {
@@ -1058,11 +1093,18 @@ fn catalog_row(item: CatalogItem, context: Option<&Arc<PlaybackContext>>) -> Row
                 .get(..4)
                 .filter(|year| year.bytes().all(|b| b.is_ascii_digit()))
                 .unwrap_or_default();
-            let tracks = count_label(
-                item.coverage.in_library,
-                "available song",
-                "available songs",
-            );
+            let tracks = if kind == ContextKind::Album
+                && item.coverage.in_library == item.coverage.tracks
+                && item.coverage.tracks > 0
+            {
+                count_label(item.coverage.tracks, "track", "tracks")
+            } else {
+                count_label(
+                    item.coverage.in_library,
+                    "available song",
+                    "available songs",
+                )
+            };
             row.detail = join_labels(year, &tracks);
             row.playable = item.coverage.in_library > 0;
             row.playback = row
@@ -1188,7 +1230,18 @@ fn playlist_metadata(summary: &PlaylistSummary) -> PlaylistMetadata {
 
 // A partial download or a missing duration must not look like the running
 // time of the whole playlist. Count repeated occurrences separately.
-fn playlist_runtime(page: &Page) -> String {
+/// Use the child listing's own total, not the artwork/detail transaction.
+pub(crate) fn catalog_subtitle(page: &Page) -> String {
+    match (page.kind.as_str(), page.total) {
+        ("album", _) => join_labels(&page.subtitle, &collection_runtime(page)),
+        ("artist", Some(total)) => {
+            join_labels(&page.subtitle, &count_label(total, "album", "albums"))
+        }
+        _ => page.subtitle.clone(),
+    }
+}
+
+fn collection_runtime(page: &Page) -> String {
     if page.total != Some(page.rows.len() as u64) || page.rows.is_empty() {
         return String::new();
     }
@@ -1220,7 +1273,7 @@ pub(crate) fn playlist_detail_copy(page: &Page) -> (String, String) {
             page.subtitle.clone()
         };
         return (
-            join_labels(&metadata, &playlist_runtime(page)),
+            join_labels(&metadata, &collection_runtime(page)),
             String::new(),
         );
     }
@@ -1236,7 +1289,7 @@ pub(crate) fn playlist_detail_copy(page: &Page) -> (String, String) {
     }
     .map(|n| count_label(n, "song", "songs"));
     let metadata = join_labels(kind, count.as_deref().unwrap_or(""));
-    let metadata = join_labels(&metadata, &playlist_runtime(page));
+    let metadata = join_labels(&metadata, &collection_runtime(page));
     let description = ui_text(
         &page
             .description
@@ -1705,7 +1758,7 @@ mod tests {
         page.rows[1].item.as_mut().unwrap().duration_ms = 0;
         assert_eq!(playlist_detail_copy(&page).0, "2 songs");
         page.rows.pop();
-        assert_eq!(playlist_runtime(&page), "");
+        assert_eq!(collection_runtime(&page), "");
     }
 
     #[test]

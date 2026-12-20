@@ -30,7 +30,8 @@ from native import ESCAPE, RETURN, TAB, assert_disjoint, bounds, contains, deskt
 from settings import resize
 import wire_ui as base
 
-FIRST, SECOND, THIRD = NORMAL[5:8]
+# Keep all three writes together in More tracks, below the two entity grids.
+FIRST, SECOND, THIRD = NORMAL[7:10]
 PLAN = FIRST, SECOND, THIRD, SECOND  # Final write is the explicitly requested ⋯ repeat.
 SHIFT = "\x10"
 COMPACT = (480, TYPICAL[1])  # The row (not just the shell) must use its compact branch.
@@ -174,8 +175,12 @@ def start_scrolled(view):
     view.select_playlist_row(LONG)
     wait("selected target's actual seed member", lambda: view.member(NORMAL[4]), 8)
     toolbar = view.layout("toolbar before scroll", LONG)
-    view.scroll(-255)
-    wait("genuine nonzero Search scroll", lambda: NORMAL[0]["name"] not in view.visible_menus(), 4)
+    def reveal_plan():
+        menus = view.visible_menus()
+        if NORMAL[0]["name"] not in menus and all(track["name"] in menus for track in PLAN[:3]):
+            return True
+        view.scroll(-150)
+    wait("scrolled Search shows all three quick-add tracks", reveal_plan, 4)
     return toolbar, view.settled_menu_boxes()
 
 
