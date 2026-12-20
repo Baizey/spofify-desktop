@@ -105,7 +105,9 @@ fn pin_rows<'a>(
             row.key = match r.target.kind {
                 collections::Kind::Album => RowKey::Album(r.target.id),
                 collections::Kind::Artist => RowKey::Artist(r.target.id),
-                _ => RowKey::None,
+                collections::Kind::Manual | collections::Kind::Derived => {
+                    RowKey::Playlist(r.target.id)
+                }
             };
             row
         })

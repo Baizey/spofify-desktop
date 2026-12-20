@@ -178,7 +178,7 @@ pub struct Snapshot {
 pub struct Playlist {
     pub summary: PlaylistSummary,
     pub definition: Option<RuleDefinition>,
-    /// The token of a complete server part set; a delta clears it.
+    /// The token of a complete server part set; content deltas clear it.
     pub token: String,
     pub rows: Arc<Vec<ManualEntry>>,
     /// Rows are last-good rather than reconciled with the account summary.
@@ -1045,8 +1045,8 @@ impl Replica {
                     .or(observed);
                 match s.playlists.iter().find(|p| p.id == id) {
                     Some(current) => staged.map_or_else(
-                        || before.is_none_or(|p| p == current),
-                        |part| part.playlist.summary == *current,
+                        || before.is_none_or(|p| p.same_content(current)),
+                        |part| part.playlist.summary.same_content(current),
                     ),
                     None => false,
                 }
@@ -1074,6 +1074,7 @@ impl Replica {
             if p.kind != d.playlist.summary.kind || p.invalid_recipe() {
                 return false;
             }
+            d.playlist.summary.artwork_revision = p.artwork_revision;
             if *p != d.playlist.summary || !p.evaluation_ready() {
                 d.playlist.stale = true;
                 d.playlist.token.clear();
@@ -1103,7 +1104,7 @@ impl Replica {
 
     fn receive_part(
         &mut self,
-        p: Part,
+        mut p: Part,
         accept: &mut impl FnMut(AcceptedPlaylist<'_>),
     ) -> Result<Option<Command>, PersonalError> {
         let id = p.summary.id.clone();
@@ -1133,12 +1134,18 @@ impl Replica {
         if current.is_some_and(|old| p.summary.revision < old.revision) {
             return self.repair_part(id);
         }
+        // Parts can straddle an artwork change in either direction. A row token
+        // only fences the content; never overwrite newer art with an older part.
+        if let Some(current) = current {
+            p.summary.artwork_revision = p.summary.artwork_revision.max(current.artwork_revision);
+        }
         let mut stage = if p.offset == 0 {
-            if self
-                .staged
-                .as_ref()
-                .is_some_and(|s| s.playlist.token == p.token && s.playlist.summary == p.summary)
+            if let Some(s) = &mut self.staged
+                && s.playlist.token == p.token
+                && s.playlist.summary.same_content(&p.summary)
             {
+                let revision = &mut s.playlist.summary.artwork_revision;
+                *revision = (*revision).max(p.summary.artwork_revision);
                 // A conditional probe and its unconditional repair can both
                 // yield the first part. A continuation is already in flight.
                 return Ok(None);
@@ -1156,11 +1163,13 @@ impl Replica {
                 },
             }
         } else {
-            let Some(stage) = self.staged.take() else {
+            let Some(mut stage) = self.staged.take() else {
                 return self.repair_part(id);
             };
+            let revision = &mut stage.playlist.summary.artwork_revision;
+            *revision = (*revision).max(p.summary.artwork_revision);
             if stage.playlist.token != p.token
-                || stage.playlist.summary != p.summary
+                || !stage.playlist.summary.same_content(&p.summary)
                 || stage.playlist.definition != p.definition
             {
                 return self.repair_part(id);
@@ -1303,6 +1312,15 @@ impl Replica {
         }
     }
 
+    pub(crate) fn artwork_only(&self, d: &Change) -> bool {
+        !d.rows_invalid
+            && d.entries.is_none()
+            && d.playlist.as_ref().is_some_and(|p| {
+                self.live_summary(&p.id)
+                    .is_some_and(|old| old.same_content(p))
+            })
+    }
+
     fn receive_change(
         &mut self,
         d: Change,
@@ -1328,6 +1346,7 @@ impl Replica {
         {
             return Err(PersonalError);
         }
+        let artwork_only = self.artwork_only(&d);
         let recent = d
             .recent
             .map(|e| apply_recent(&snapshot.recent, e))
@@ -1352,6 +1371,22 @@ impl Replica {
             p.clone(),
         );
         let id = p.id.clone();
+        if artwork_only {
+            if self.desired.as_deref() == Some(&id)
+                && let Some(stage) = &mut self.staged
+            {
+                let revision = &mut stage.playlist.summary.artwork_revision;
+                *revision = (*revision).max(p.artwork_revision);
+            }
+            if let Some(i) = self.cache_index(&id) {
+                self.details[i].playlist.summary.artwork_revision = p.artwork_revision;
+            }
+            accept(AcceptedPlaylist::Summary {
+                summary: &p,
+                invalidates_membership: false,
+            });
+            return Ok(None);
+        }
         if self
             .rules
             .get(&id)

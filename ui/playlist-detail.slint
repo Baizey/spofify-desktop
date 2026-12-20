@@ -79,9 +79,10 @@ export component PlaylistDetailHeader inherits Rectangle {
             }
             Rectangle { background: @linear-gradient(90deg, #10101ef2 0%, #161228bd 38%, #16122800 78%); }
             Rectangle { background: @linear-gradient(0deg, #13161799 0%, #13161700 40%); }
-            // Long names can reach the bright subject on the right.
+            // Long names can reach the bright subject on the right, even
+            // at the top of the banner when the title wraps.
             if root.title.character-count * root.title-size * 0.6 > root.width * 0.46 || root.description != "": Rectangle {
-                background: @linear-gradient(0deg, #0d0e1988 0%, #0d0e1966 55%, #0d0e1900 100%);
+                background: @linear-gradient(0deg, #0d0e19a6 0%, #0d0e19a3 48%, #0d0e197f 100%);
             }
         }
         if !root.panoramic && root.artwork.width > 0: Cover {

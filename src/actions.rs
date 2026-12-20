@@ -624,6 +624,7 @@ mod tests {
                 available_count: Some(count),
                 capabilities: metadata.capabilities,
                 revision: metadata.revision,
+                artwork_revision: 0,
                 created_at: String::new(),
                 updated_at: String::new(),
             },

@@ -115,6 +115,107 @@ fn initial_and_parts_are_atomic_and_direct() {
 }
 
 #[test]
+fn artwork_preserves_parked_parts_and_merges_newer_and_older_part_summaries() {
+    let mut r = Replica::default();
+    let mut p = raw_summary("p", 3, 5);
+    assert_eq!(summary("p", 3, 5).artwork_revision, 0);
+    p["artworkRevision"] = json!(-1);
+    assert!(serde_json::from_value::<Update>(json!({"change":{"playlist":p}})).is_err());
+    p["artworkRevision"] = json!(1);
+    send(&mut r, json!({"snapshot":{"playlists":[p],"recent":[]}}));
+    assert_eq!(r.live_summary("p").unwrap().artwork_revision, 1);
+    watch(&mut r, "p");
+    let first = part(&mut r, p.clone(), "t", 0, vec![raw_entry("a", 0)], true).unwrap();
+    r.watch_shared(None);
+    p["artworkRevision"] = json!(2);
+    assert_eq!(send(&mut r, json!({"change":{"playlist":p}})), None);
+    assert!(r.accepts_sync(&first));
+    p["artworkRevision"] = json!(3);
+    send(&mut r, json!({"snapshot":{"playlists":[p],"recent":[]}}));
+    assert!(r.accepts_sync(&first));
+    p["artworkRevision"] = json!(4);
+    let second = part(&mut r, p.clone(), "t", 1, vec![raw_entry("b", 1)], true).unwrap();
+    assert_eq!(r.watch_shared(Some("p".into())), None);
+    assert!(r.accepts_sync(&second));
+    assert_eq!(r.scoped_summary().unwrap().artwork_revision, 4);
+    p["artworkRevision"] = json!(2);
+    assert_eq!(
+        part(&mut r, p.clone(), "t", 2, vec![raw_entry("c", 2)], false),
+        None
+    );
+    assert_eq!(row_ids(&r), ["a", "b", "c"]);
+    let d = r.current_detail("p").unwrap();
+    assert_eq!((d.summary.artwork_revision, d.summary.revision), (4, 5));
+    let rows = d.rows.clone();
+    p["artworkRevision"] = json!(5);
+    assert_eq!(send(&mut r, json!({"change":{"playlist":p}})), None);
+    let d = r.current_detail("p").unwrap();
+    assert!(Arc::ptr_eq(&rows, &d.rows));
+    assert_eq!(d.token, "t");
+    assert_eq!(d.summary.artwork_revision, 5);
+    // Explicit invalidation always wins, even at unchanged normal revision.
+    p["artworkRevision"] = json!(6);
+    assert_eq!(
+        send(&mut r, json!({"change":{"playlist":p,"rowsInvalid":true}})),
+        sync("p", None, 0)
+    );
+    assert!(r.current_detail("p").is_none());
+}
+
+#[test]
+fn derived_artwork_preserves_rules_playback_and_durable_freshness_but_not_evaluation_changes() {
+    use crate::personal_cache::Cache;
+    let mut r = Replica::default();
+    let mut cache = Cache::default();
+    let mut p = raw_derived_summary("d", 1, 7);
+    p["capabilities"]["editDefinition"] = json!(true);
+    watch(&mut r, "d");
+    let apply = |r: &mut Replica, cache: &mut Cache, update| {
+        r.receive_observed(serde_json::from_value(update).unwrap(), Some(1), |event| {
+            cache.accept(event, Some(77))
+        })
+        .unwrap()
+    };
+    apply(
+        &mut r,
+        &mut cache,
+        json!({"snapshot":{"playlists":[p],"recent":[]}}),
+    );
+    apply(
+        &mut r,
+        &mut cache,
+        json!({"part":{"summary":p,"token":"ready","definition":raw_definition(),
+        "offset":0,"rows":[raw_entry("o1_row",0)],"more":false}}),
+    );
+    let prior = r.editable_rules("d").unwrap().clone();
+    for revision in 1..=2 {
+        p["artworkRevision"] = json!(revision);
+        let update = if revision == 1 {
+            json!({"change":{"playlist":p}})
+        } else {
+            json!({"snapshot":{"playlists":[p],"recent":[]}})
+        };
+        apply(&mut r, &mut cache, update);
+        assert_eq!(r.editable_rules("d"), Some(&prior));
+        assert!(r.can_play_shared_playlist("d"));
+        assert_eq!(r.current_detail("d").unwrap().token, "ready");
+        let saved = &cache.details["d"];
+        assert!(saved.fresh(78, crate::personal_cache::FRESHNESS));
+        assert_eq!(saved.playlist.summary.artwork_revision, revision);
+        assert_eq!(saved.playlist.token, "ready");
+    }
+    p["artworkRevision"] = json!(3);
+    p["countState"] = json!("stale");
+    p["evaluationState"] = json!("stale");
+    assert_eq!(
+        apply(&mut r, &mut cache, json!({"change":{"playlist":p}})),
+        sync("d", None, 0)
+    );
+    assert!(cache.details["d"].playlist.stale);
+    assert!(!r.can_play_shared_playlist("d"));
+}
+
+#[test]
 fn a_changed_probe_keeps_cached_rows_visible_but_stale_until_the_last_part() {
     let mut r = Replica::default();
     initial(&mut r, 2);

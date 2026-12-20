@@ -23,10 +23,10 @@ import { DeviceSettings, PlayerSettings } from "player-settings.slint";
 import { ApiTokens, TokenSettings, TokenPage, TokenCopy, TokenRow, TokenForm, TokenLifetime } from "tokens.slint";
 export { ApiTokens, TokenPage, TokenCopy, TokenRow, TokenForm, TokenLifetime }
 import { WorkspaceRail } from "workspace-parts.slint";
-import { RailPlaylist, PlaylistArt, RailGeometry, RailSlot, RailDrop, RailMoves } from "playlist-rail.slint";
+import { RailPlaylist, PlaylistArt, PlaylistImage, RailGeometry, RailSlot, RailDrop, RailMoves } from "playlist-rail.slint";
 import { RailDay, RailWeek } from "rail-history.slint";
 import { RailDestination } from "rail-dialog.slint";
-export { RailPlaylist, PlaylistArt, RailGeometry, RailSlot, RailDrop, RailMoves, RailDay, RailWeek, RailDestination }
+export { RailPlaylist, PlaylistArt, PlaylistImage, RailGeometry, RailSlot, RailDrop, RailMoves, RailDay, RailWeek, RailDestination }
 import { HistoryCalendar, HistoryTopControls, RecentControls, PeriodGrid } from "history-calendar.slint";
 export { HistoryTopControls }
 import { SearchAddChoice, SearchAddPicker, SearchAddProgress, SearchAddRow } from "search-add.slint";
@@ -37,7 +37,7 @@ export struct SearchAddSelection { id: string, name: string, detail: string, opt
 export struct BrowseRow {
     kind: string, title: string, subtitle: string, detail: string, playable: bool, can-open: bool, actions: [string], section: string,
     track-unavailable: bool, download-missing: bool,
-    credits: [ArtistCredit], album-id: string, album-name: string, track-id: string, occurrence-key: string, playlist-pinned: bool,
+    credits: [ArtistCredit], album-id: string, album-name: string, track-id: string, occurrence-key: string, playlist-pinned: bool, playlist-id: string,
 }
 
 export struct DockWaveform { track-id: string, binding: string, unavailable: bool, min-seconds: float, max-seconds: float, samples: [float] }
@@ -449,6 +449,7 @@ export component AppWindow inherits Window {
     changed wide => { root.compact-queue-open = false; }
     changed signed-in => {
         if !root.signed-in {
+            PlaylistArt.images = [];
             root.compact-queue-open = false;
             root.wide-queue-open = true;
             root.settings-account = false;
@@ -1458,7 +1459,7 @@ export component AppWindow inherits Window {
                                                 numbered-row: shelf.numbered; trailing-detail: root.is-history;
                                                 page-kind: root.page-kind; is-playlist: false;
                                                 paint-left: main.inset; paint-right: main.inset;
-                                                artwork: root.row-cover(i, false);
+                                                artwork: self.entry.playlist-id != "" ? PlaylistArt.cover(self.entry.playlist-id) : root.row-cover(i, false);
                                                 first-artwork-row(index) => { root.artwork-first = index; }
                                                 compact: main.width < 435px; window-height: root.height;
                                                 menu-key: root.page-key + "|" + root.browse-model-key + "|" + i;

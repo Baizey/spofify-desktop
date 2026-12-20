@@ -1019,6 +1019,68 @@ impl Api {
         .await
     }
 
+    /// Only 204 is an immutable absence. In particular a 404 may indicate a
+    /// race with a newer personal snapshot, not an empty image for this key.
+    pub(crate) async fn playlist_artwork(
+        &self,
+        session: &Session,
+        id: &str,
+        revision: u64,
+        kind: library::ArtworkKind,
+    ) -> Result<Option<Vec<u8>>, ApiError> {
+        if revision == 0 || !catalog::derived_id(id) {
+            return Err(INVALID_INPUT);
+        }
+        self.with_authenticated_network(session, async {
+            let url = self.origin.endpoint_segments(&[
+                "api",
+                "me",
+                "playlists",
+                id,
+                "artwork",
+                &revision.to_string(),
+                kind.path(),
+            ])?;
+            let fetch = async || {
+                let request = self
+                    .request_with_accept(reqwest::Method::GET, url.clone(), "image/png")?
+                    .header(header::COOKIE, session.cookie()?.clone());
+                let transport = api_auth::auth_probe_transport;
+                let response = self
+                    .send_inner(request, Some(session), false, false, transport, None)
+                    .await?;
+                match response.status().as_u16() {
+                    204 => return Ok(None),
+                    200 if content_type(&response)? == "image/png" => (),
+                    _ => return Err(INVALID_RESPONSE),
+                }
+                let bytes = self
+                    .resource_bytes(
+                        session,
+                        response,
+                        library::MAX_PLAYLIST_ARTWORK,
+                        INVALID_RESPONSE,
+                        transport,
+                    )
+                    .await?;
+                if bytes.is_empty() {
+                    return Err(INVALID_RESPONSE);
+                }
+                Ok(Some(bytes))
+            };
+            for delay in [250, 750] {
+                match fetch().await {
+                    Err(e) if e.can_retry_offline_read() => {
+                        tokio::time::sleep(Duration::from_millis(delay)).await
+                    }
+                    result => return result,
+                }
+            }
+            fetch().await
+        })
+        .await
+    }
+
     async fn fetch_media_resource(
         &self,
         session: &Session,
@@ -2720,6 +2782,62 @@ pub(crate) mod tests {
                 .unwrap(),
             "new response"
         );
+    }
+
+    #[tokio::test]
+    async fn playlist_artwork_uses_scoped_get_and_only_204_means_absent() {
+        use library::ArtworkKind::{Banner, Cover};
+        let png = [("Content-Type", "image/png")];
+        let wire = Wire::new(vec![
+            reply(503, &[], ""),
+            reply(200, &png, "image"),
+            reply(204, &[], ""),
+            reply(404, &[], ""),
+            reply(200, &[("Content-Type", "image/jpeg")], "image"),
+            reply(206, &png, "partial"),
+            reply(200, &png, ""),
+            reply(200, &png, &"x".repeat(library::MAX_PLAYLIST_ARTWORK + 1)),
+        ]);
+        let api = wire.api();
+        let session = api.test_session();
+        let fetch = |kind| api.playlist_artwork(&session, "my-mix", 13, kind);
+        assert!(
+            api.playlist_artwork(&session, "my-mix", 0, Cover)
+                .await
+                .is_err()
+        );
+        assert!(
+            api.playlist_artwork(&session, "a/b", 13, Cover)
+                .await
+                .is_err()
+        );
+        session.set_offline(true);
+        assert!(fetch(Cover).await.is_err());
+        assert!(
+            api.playlist_artwork(&wire.api().test_session(), "my-mix", 13, Cover)
+                .await
+                .is_err()
+        );
+        assert_eq!(wire.request_count(), 0);
+        session.set_offline(false);
+        assert_eq!(fetch(Cover).await.unwrap().unwrap(), b"image");
+        assert_eq!(fetch(Banner).await.unwrap(), None);
+        assert_eq!(fetch(Banner).await.unwrap_err().status, 404);
+        for _ in 0..4 {
+            assert_eq!(fetch(Banner).await.unwrap_err(), INVALID_RESPONSE);
+        }
+        let calls = wire.recorded();
+        assert_eq!(calls.len(), 8);
+        for (i, request) in calls.iter().enumerate() {
+            let kind = if i < 2 { "cover" } else { "banner" };
+            assert_eq!(
+                request.first_line,
+                format!("GET /api/me/playlists/my-mix/artwork/13/{kind} HTTP/1.1")
+            );
+            assert_eq!(request.header("accept"), Some("image/png"));
+            assert_eq!(request.header("cookie"), Some("spofify_session=synthetic"));
+            assert_eq!(request.header("x-csrf-token"), None);
+        }
     }
 
     #[tokio::test]

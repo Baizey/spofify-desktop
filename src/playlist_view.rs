@@ -224,7 +224,9 @@ pub(crate) fn install(ui: &AppWindow) {
     geometry.on_layout(rail_slots);
     geometry.on_hit_row(hit_row);
     geometry.on_moves(rail_moves);
-    ui.global::<PlaylistArt>().on_seed(|id| cover_seed(&id));
+    let art = ui.global::<PlaylistArt>();
+    art.on_seed(|id| cover_seed(&id));
+    art.on_lookup(|images, id| images.iter().find(|item| item.id == id).unwrap_or_default());
     let rows = Rc::new(VisibleRows::default());
     ui.set_visible_playlist_indices(ModelRc::from(rows.clone()));
     ui.on_playlist_viewport_changed(move |start, end| rows.show(start, end));

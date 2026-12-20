@@ -1790,6 +1790,7 @@ mod tests {
             available_count: Some(0),
             capabilities: metadata.capabilities,
             revision: metadata.revision,
+            artwork_revision: 0,
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -1842,6 +1843,7 @@ mod tests {
             available_count: metadata.available_count,
             capabilities: metadata.capabilities,
             revision: metadata.revision,
+            artwork_revision: 0,
             created_at: "2026-05-01T00:00:00Z".into(),
             updated_at: "2026-05-01T00:00:00Z".into(),
         };
@@ -1871,6 +1873,7 @@ mod tests {
             available_count: Some(1161),
             capabilities: metadata.capabilities,
             revision: metadata.revision,
+            artwork_revision: 0,
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -1945,6 +1948,7 @@ mod tests {
             available_count: Some(1),
             capabilities: metadata.capabilities,
             revision: metadata.revision,
+            artwork_revision: 0,
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -1986,6 +1990,7 @@ mod tests {
             available_count: Some(SONGS),
             capabilities: metadata.capabilities,
             revision: metadata.revision,
+            artwork_revision: 0,
             created_at: String::new(),
             updated_at: String::new(),
         };

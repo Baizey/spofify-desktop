@@ -5,7 +5,11 @@ import { OverflowMenu } from "overflow-menu.slint";
 import { RailDialog, RailDestination } from "rail-dialog.slint";
 import { PlaylistListIndicator, PlaylistListOffline, PlaylistOfflineMark } from "playlist-list-offline.slint";
 
+export struct PlaylistImage { id: string, cover: image, banner: image }
+
 export global PlaylistArt {
+    in-out property <[PlaylistImage]> images;
+    pure callback lookup([PlaylistImage], string) -> PlaylistImage;
     pure callback seed(string) -> int;
     private property <image> empty;
     // Keep this palette in stable order: it maps playlist IDs, not list positions.
@@ -30,7 +34,12 @@ export global PlaylistArt {
         @image-url("../assets/playlist-banners/peaks.png"),
     ];
     public pure function panorama(id: string) -> image {
-        return id == "" ? PlaylistArt.empty : PlaylistArt.banners[mod(PlaylistArt.seed(id), PlaylistArt.covers.length)];
+        let image = PlaylistArt.lookup(PlaylistArt.images, id).banner;
+        return image.width > 0 ? image : id == "" ? PlaylistArt.empty : PlaylistArt.banners[mod(PlaylistArt.seed(id), PlaylistArt.covers.length)];
+    }
+    public pure function cover(id: string) -> image {
+        let image = PlaylistArt.lookup(PlaylistArt.images, id).cover;
+        return image.width > 0 ? image : PlaylistArt.placeholder(id);
     }
     public pure function placeholder(id: string) -> image {
         return id == "" ? PlaylistArt.empty : PlaylistArt.covers[mod(PlaylistArt.seed(id), PlaylistArt.covers.length)];
@@ -173,7 +182,7 @@ component PlaylistLeaf inherits TouchArea {
         property <length> side: root.dense ? 26px : root.entry.depth > 0 ? 34px : 40px;
         if !root.entry.folder: Cover {
             x: face.pad; y: (parent.height - self.height) / 2;
-            width: face.side; height: self.width; artwork: PlaylistArt.placeholder(root.entry.id);
+            width: face.side; height: self.width; artwork: PlaylistArt.cover(root.entry.id);
         }
         if root.entry.folder: Path {
             x: face.pad; y: (parent.height - self.height) / 2; width: 12px; height: self.width;
