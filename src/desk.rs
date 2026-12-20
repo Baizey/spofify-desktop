@@ -15,11 +15,11 @@ use crate::{
     AppWindow, BrowseRow, HistoryTopControls, PlaylistActions, PlaylistListOffline,
     PlaylistOfflineMark, PlaylistOfflineState, PlaylistSourceRestore, ReorderRow, SearchAddChoice,
     SearchAddRow, SearchAddSelection, actions,
-    api::{Api, ApiError, Session, library::PlaylistKind},
+    api::{Api, ApiError, Session, catalog::CatalogKind, library::PlaylistKind},
     credits::{artist_subtitle, catalog_credits, credit_model},
     engine::Command,
     history_calendar::{self, Calendar},
-    pages::{self, Page, Route, RowKey},
+    pages::{self, Page, Route, RowKey, SearchRoute},
     personal::PersonalCommand,
     personal_bridge::{Effect, Link, Mutation, PersonalAccess, Status},
     player, playlist_browser, playlist_pin_store, playlist_pins, quick_add,
@@ -91,6 +91,7 @@ enum Intent {
         edit: rail_layout::Edit,
     },
     Search(String),
+    FilterSearch(Option<CatalogKind>),
     Row(String, usize),
     Page(String, String),
     HistoryDay(String),
@@ -473,6 +474,19 @@ impl Desk {
             }
         });
         let (d, w) = (self.clone(), ui.as_weak());
+        ui.on_filter_search(move |kind| {
+            let kind = match kind.as_str() {
+                "" => None,
+                "track" => Some(CatalogKind::Track),
+                "album" => Some(CatalogKind::Album),
+                "artist" => Some(CatalogKind::Artist),
+                _ => return,
+            };
+            if let Some(ui) = w.upgrade() {
+                d.submit(&ui, Intent::FilterSearch(kind));
+            }
+        });
+        let (d, w) = (self.clone(), ui.as_weak());
         ui.on_choose_search_add_destination(move |id| {
             if let Some(ui) = w.upgrade() {
                 d.submit(
@@ -789,7 +803,7 @@ impl Navigation {
             "history" => Self::Section(Route::History),
             "offline" => Self::Follow(Route::Offline),
             "appearance" | "settings" => Self::Section(Route::Appearance),
-            "search" => Self::Follow(Route::Search(String::new())),
+            "search" => Self::Follow(Route::Search(Default::default())),
             "now" => Self::Follow(Route::Now),
             "queue" => Self::Follow(Route::Queue),
             "back" => Self::Back,
@@ -828,7 +842,7 @@ impl Navigation {
                 Some(next)
             }
             Self::AddSongs => {
-                let next = Route::Search(String::new());
+                let next = Route::Search(Default::default());
                 trail.visit_from_title(current, &next);
                 Some(next)
             }
@@ -1863,6 +1877,7 @@ impl Browser {
                 Route::Playlist(id) => id.as_str().into(),
                 _ => Default::default(),
             });
+            ui.set_search_kind(route.search_kind().map_or("", CatalogKind::singular).into());
             ui.set_page_kind(kind.clone().into());
             if let Some(recent) = recent {
                 recent.publish(&ui);
@@ -1871,7 +1886,12 @@ impl Browser {
             }
             ui.set_page_key(key.into());
             ui.set_page_title(title.into());
-            ui.set_page_subtitle(p.subtitle.clone().into());
+            ui.set_page_subtitle(pages::catalog_subtitle(&p).into());
+            ui.set_search_opening(if p.local_audio {
+                crate::api::PAGE_SIZE as i32
+            } else {
+                p.state.search_opening as i32
+            });
             ui.set_playlist_metadata(playlist_metadata.into());
             ui.set_playlist_description(playlist_description.into());
             ui.set_playlist_offline_state(playlist_offline_state);
@@ -2695,7 +2715,7 @@ impl Browser {
         let add_songs = matches!(navigation, Navigation::AddSongs);
         let online_pin_redirect = matches!(navigation, Navigation::OnlinePin { .. });
         let previous_top = self.trail.top_id();
-        let search_title = self.route.is_search()
+        let catalog_title = self.route.catalog_continuity()
             && matches!(&navigation, Navigation::Follow(Route::Album(id))
             if self.catalog_position.as_ref().is_some_and(|position| {
                 position.part == "album" && position.credit == *id
@@ -2717,7 +2737,7 @@ impl Browser {
             &mut self.trail,
             self.task.is_some(),
             self.error,
-            title_origin.is_some() || search_title,
+            title_origin.is_some() || catalog_title,
         ) else {
             return;
         };
@@ -2734,7 +2754,7 @@ impl Browser {
         self.saved_origin = origin;
         self.row_editor = None;
         if changed {
-            // A new query is a new source scope even if the destination stays selected.
+            // A new query or filter changes the source, not the selected destination.
             self.abort_search_bulk();
         }
         if changed
@@ -3017,7 +3037,7 @@ impl Browser {
         self.route = next.clone();
         let retain_view = current
             && !self.page.kind.is_empty()
-            && !matches!(&next, Route::Search(query) if query.trim().is_empty());
+            && !matches!(&next, Route::Search(search) if search.is_empty());
         let personal = matches!(
             next,
             Route::Playlists | Route::Playlist(_) | Route::History | Route::Picker(_)
@@ -3036,7 +3056,7 @@ impl Browser {
         // The old source is already fenced. Keep its last painted view only
         // until the local projection is ready, then publish once rather than
         // collapsing the content extent and losing scroll/focus in between.
-        if matches!(&next, Route::Search(query) if query.trim().is_empty())
+        if matches!(&next, Route::Search(search) if search.is_empty())
             || matches!(next, Route::Picker(_))
         {
             self.render(true);
@@ -3230,7 +3250,21 @@ impl Browser {
             }
             Intent::Search(q) => {
                 if q.len() <= 1000 {
-                    self.visit(Navigation::Follow(Route::Search(q.trim().into())));
+                    self.visit(Navigation::Follow(Route::Search(SearchRoute {
+                        query: q.trim().into(),
+                        kind: self.route.search_kind(),
+                    })));
+                }
+                return;
+            }
+            Intent::FilterSearch(kind) if i.generation == self.generation => {
+                if let Route::Search(search) = &self.route
+                    && search.kind != kind
+                {
+                    self.visit(Navigation::Follow(Route::Search(SearchRoute {
+                        query: search.query.clone(),
+                        kind,
+                    })));
                 }
                 return;
             }
@@ -4682,6 +4716,53 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn artist_rank_title_preserves_the_artist_when_returning_to_the_previous_album() {
+        let artist = Route::Artist("artist".into());
+        let album = Route::Album("album".into());
+        let (_hub, mut desk) = sidebar_fixture(artist.clone());
+        let browser = &mut desk.browser;
+        browser.trail.visit(&album, &artist);
+        browser.page = Arc::new(Page {
+            kind: "artist".into(),
+            artist_play_rows: 1,
+            rows: vec![pages::Row {
+                key: RowKey::Track("song".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        browser.cache.put(
+            album.clone(),
+            Arc::new(Page {
+                kind: "album".into(),
+                ..Default::default()
+            }),
+        );
+        browser.input(Input {
+            epoch: 7,
+            generation: browser.generation,
+            intent: Intent::Page("album".into(), "album".into()),
+            title_origin: None,
+            catalog_position: Some(CatalogPosition {
+                y: -70.,
+                anchor: -1,
+                anchor_key: None,
+                anchor_offset: 0.,
+                row: 0,
+                row_key: None,
+                part: "album".into(),
+                credit: "album".into(),
+            }),
+        });
+        assert_eq!(browser.route, album);
+        let visit = &browser.catalog_visits[&browser.trail.top_id().unwrap()];
+        assert_eq!(visit.position.row_key, Some(RowKey::Track("song".into())));
+        browser.visit(Navigation::Back);
+        assert_eq!(browser.route, artist);
+        assert_eq!(browser.trail.pop(), Some(album));
+    }
+
     #[test]
     fn catalog_return_remaps_focus_and_scroll_anchor_by_typed_row_key() {
         let row = |key| pages::Row {
@@ -4881,7 +4962,10 @@ mod tests {
     fn back_restores_entity_and_ranked_search_sources_without_inserting_history() {
         let keys = RandomState::new();
         let playlist = Route::Playlist("list".into());
-        let query = Route::Search("a ranked query".into());
+        let query = Route::Search(SearchRoute {
+            query: "a ranked query".into(),
+            kind: Some(CatalogKind::Artist),
+        });
         let artist = Route::Artist("artist".into());
         let album = Route::Album("album".into());
         let sources = [artist.clone(), query.clone(), playlist.clone()]
@@ -4914,7 +4998,7 @@ mod tests {
         let detail = Route::Playlist("list".into());
         let mut route = detail.clone();
         let mut trail = Trail::default();
-        let search = Route::Search(String::new());
+        let search = Route::Search(Default::default());
         step(&mut route, &mut trail, Navigation::AddSongs);
         assert_eq!(route, search);
         let shortcut = trail.top_id();
@@ -4933,6 +5017,102 @@ mod tests {
         assert!(!trail.can_back());
     }
 
+    #[tokio::test]
+    async fn search_filter_replaces_the_source_without_losing_add_songs_or_accepting_stale_input() {
+        use crate::personal::{PersonalUpdate, Snapshot};
+        let mut manual = editable_playlist();
+        manual.id = "manual".into();
+        manual.kind = PlaylistKind::Manual;
+        manual.evaluation_state = None;
+        manual.capabilities.edit_entries = true;
+        manual.capabilities.add_tracks = true;
+        let detail = Route::Playlist(manual.id.clone());
+        let (hub, mut desk) = sidebar_fixture(detail.clone());
+        let browser = &mut desk.browser;
+        browser.page = Arc::new(pages::personal_playlist(&manual, None, &[]));
+        browser.personal_ready = true;
+        hub.receive(
+            7,
+            17,
+            PersonalUpdate::Snapshot(Snapshot {
+                playlists: vec![manual],
+                recent: vec![],
+            }),
+        )
+        .unwrap();
+        let input = |generation, intent| Input {
+            epoch: 7,
+            generation,
+            intent,
+            catalog_position: None,
+            title_origin: None,
+        };
+        browser.input(input(
+            browser.generation,
+            Intent::Page("add-songs".into(), String::new()),
+        ));
+        let origin = browser.trail.top_id().unwrap();
+        let quick = browser.quick_projection();
+        assert_eq!(quick.selection.id, "manual");
+        assert!(quick.skip);
+        browser.input(input(
+            browser.generation,
+            Intent::ToggleQuickSkip {
+                scope: quick.scope.into(),
+            },
+        ));
+
+        let all = Route::Search("night".into());
+        let tracks = Route::Search(SearchRoute {
+            query: "night".into(),
+            kind: Some(CatalogKind::Track),
+        });
+        let page = || {
+            Arc::new(Page {
+                kind: "search".into(),
+                more: true,
+                ..Default::default()
+            })
+        };
+        browser.cache.put(all.clone(), page());
+        let filtered = page();
+        browser.cache.put(tracks.clone(), filtered.clone());
+        browser.input(input(browser.generation, Intent::Search("night".into())));
+        let generation = browser.generation;
+        let key = browser.catalog_request_key();
+        assert!(!key.is_empty());
+        browser.input(input(
+            generation,
+            Intent::FilterSearch(Some(CatalogKind::Track)),
+        ));
+        assert_eq!(browser.route, tracks);
+        assert!(Arc::ptr_eq(&browser.page, &filtered));
+        assert_ne!(browser.catalog_request_key(), key);
+        browser.demand_catalog(CatalogDemand {
+            epoch: 7,
+            generation,
+            key,
+        });
+        browser.input(input(generation, Intent::FilterSearch(None)));
+        assert_eq!(browser.route, tracks);
+        assert!(browser.task.is_none());
+        assert_eq!(browser.quick_projection().selection.id, "manual");
+        assert!(!browser.quick_projection().skip);
+        assert_eq!(browser.trail.top_id(), Some(origin));
+        assert!(browser.add_songs_visits.contains(&origin));
+
+        browser.input(input(
+            browser.generation,
+            Intent::Search("night train".into()),
+        ));
+        assert_eq!(browser.route.search_kind(), Some(CatalogKind::Track));
+        browser.input(input(browser.generation, Intent::FilterSearch(None)));
+        assert_eq!(browser.route, Route::Search("night train".into()));
+        browser.visit(Navigation::Back);
+        assert_eq!(browser.route, detail);
+        assert!(!browser.trail.can_back());
+    }
+
     #[test]
     fn page_keys_do_not_expose_query_or_entity_identity() {
         let keys = RandomState::new();
@@ -4944,8 +5124,16 @@ mod tests {
         assert!(!key.contains(private));
         assert_ne!(
             key,
-            page_key(&Route::Search(private.to_uppercase()), Some(&keys))
+            page_key(
+                &Route::Search(private.to_uppercase().as_str().into()),
+                Some(&keys)
+            )
         );
+        let filtered = Route::Search(SearchRoute {
+            query: private.into(),
+            kind: Some(CatalogKind::Track),
+        });
+        assert_ne!(key, page_key(&filtered, Some(&keys)));
         assert_ne!(key, page_key(&Route::Playlist(private.into()), Some(&keys)));
 
         assert_ne!(page_key(&query, Some(&RandomState::new())), key);

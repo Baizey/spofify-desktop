@@ -2318,6 +2318,88 @@ pub(crate) mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn search_kind_scopes_the_ranking_and_its_cursor() {
+        use crate::{
+            desk::Access,
+            pages::{self, Route, SearchRoute},
+        };
+        use serde_json::json;
+
+        for kind in [CatalogKind::Track, CatalogKind::Album, CatalogKind::Artist] {
+            let item = |index, kind: CatalogKind| {
+                json!({"kind":kind, "id":format!("hit-{index}"), "name":"Night",
+                    "hasAudio":kind == CatalogKind::Track,
+                    "coverage":{"tracks":1,"inLibrary":1,"albums":1}})
+            };
+            let batch = |items: Vec<serde_json::Value>, next: Option<&str>| {
+                json(
+                    &json!({"items":items, "resultCount":PAGE_SIZE + 1, "nextCursor":next,
+                    "expiresAt":"2026-05-01T12:00:00Z"})
+                    .to_string(),
+                )
+            };
+            let other = if kind == CatalogKind::Track {
+                CatalogKind::Album
+            } else {
+                CatalogKind::Track
+            };
+            let wire = Wire::new(vec![
+                batch(
+                    (0..PAGE_SIZE).map(|i| item(i, kind)).collect(),
+                    Some("next"),
+                ),
+                batch(vec![item(PAGE_SIZE, kind)], None),
+                batch(vec![item(PAGE_SIZE, other)], None),
+            ]);
+            let api = Arc::new(wire.api());
+            let access = Access {
+                epoch: 1,
+                session: api.test_session(),
+                api,
+                offline: false,
+                personal: Default::default(),
+            };
+            let route = Route::Search(SearchRoute {
+                query: "night train".into(),
+                kind: Some(kind),
+            });
+            let prefix = pages::load(&access, &route).await.unwrap();
+            assert!(prefix.more);
+            assert_eq!(prefix.subtitle, format!("{} results", PAGE_SIZE + 1));
+            let all = Route::Search("night train".into());
+            assert_eq!(
+                failure(pages::load_next(&access, &all, &prefix).await).status,
+                409
+            );
+            assert_eq!(wire.request_count(), 1);
+            let mut page = prefix.clone();
+            pages::load_next(&access, &route, &prefix)
+                .await
+                .unwrap()
+                .commit(&mut page)
+                .unwrap();
+            assert!(!page.more);
+            assert_eq!(page.rows.len(), PAGE_SIZE as usize + 1);
+            assert_eq!(page.rows.last().unwrap().id, format!("hit-{PAGE_SIZE}"));
+            assert!(page.rows.iter().all(|row| row.kind == kind.singular()));
+            let reads = wire.recorded();
+            assert_eq!(
+                reads[0].first_line,
+                format!(
+                    "GET /search?query=night+train&limit={PAGE_SIZE}&kind={} HTTP/1.1",
+                    kind.singular()
+                )
+            );
+            assert_eq!(reads[1].first_line, "GET /search?cursor=next HTTP/1.1");
+            // A continuation of the same prefix cannot silently mix in another kind.
+            assert_eq!(
+                failure(pages::load_next(&access, &route, &prefix).await).status,
+                409
+            );
+        }
+    }
+
     // Follow the Go web test artist/album identities (libraryHandlerFixture) and both
     // role projections (listening.go / library.go). The search item is the
     // positive ListeningItem projection: no self credit, no albumId, no audio.

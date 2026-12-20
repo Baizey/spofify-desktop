@@ -31,6 +31,8 @@ use std::{
 };
 
 slint::include_modules!();
+#[path = "../src/spotlight.rs"]
+mod spotlight;
 
 #[path = "../src/playlist_view.rs"]
 mod playlist_view;
@@ -44,13 +46,23 @@ const SEARCH_ARTIST: i32 = 12;
 const OUTSIDE: Point = (4., 4.);
 // Logical anchors measured in the 1280×720 native frames. Use the body clear
 // of metadata for selection and hover; Play and menu explicitly hit their slots.
-const SEARCH_CENTER: f32 = 213.;
-const SEARCH_PITCH: f32 = 58.;
-const SEARCH_BODY: Point = (400., SEARCH_CENTER - 10.);
-const SEARCH_PLAY: Point = (244., SEARCH_CENTER);
-const SEARCH_FALLBACK: Point = (244., SEARCH_CENTER + 2. * SEARCH_PITCH);
+// Spotlight groups the opening response: featured #0, tracks #2/4/5/6,
+// album #1, artists #3/12. Row actions still name the original source index.
+const FEATURED_PLAY: Point = (458., 390.);
+const FEATURED_TITLE: Point = (320., 359.);
+const SEARCH_TRACK: i32 = 2;
+const SEARCH_CENTER: f32 = 219.5;
+const NUMBERED_PITCH: f32 = 59.;
+const SEARCH_BODY: Point = (790., SEARCH_CENTER);
+const SEARCH_PLAY: Point = (528., SEARCH_CENTER);
 const SEARCH_MENU: Point = (928., SEARCH_CENTER);
-const SEARCH_TITLE: Point = (310., SEARCH_CENTER - 10.);
+const SEARCH_TITLE: Point = (635., SEARCH_CENTER - 10.);
+const SEARCH_PINNED_BOTTOM: f32 = 128.;
+// Keep the full album tile below the pinned filters when it takes focus.
+const TILE_SCROLL: f32 = -340.;
+const ALBUM_TILE: Point = (330., 556. + TILE_SCROLL);
+const ALBUM_TILE_PLAY: Point = (386., 609. + TILE_SCROLL);
+const ARTIST_TILE: Point = (330., 833. + TILE_SCROLL);
 const QUEUE_UP_NEXT: Point = (1058., 172.);
 const QUEUE_PLAYED: Point = (1198., 172.);
 const QUEUE_TOP: usize = 200;
@@ -63,13 +75,15 @@ const QUEUE_MENU: Point = (1243., QUEUE_CENTER);
 const QUEUE_SECOND_BODY: Point = (QUEUE_BODY.0, QUEUE_CENTER + QUEUE_PITCH);
 const QUEUE_EDIT: Point = (1046., 595.);
 const QUEUE_DONE: Point = (1195., 30.);
-const RULES_BODY: Point = (400., 365.);
-const RULES_PLAY: Point = (240., 373.);
-const RULES_TITLE: Point = (310., 364.);
+const RULES_BODY: Point = (600., 413.);
+const RULES_PLAY: Point = (268., 413.);
+const RULES_TITLE: Point = (390., 403.);
 const DOCK_TITLE: Point = (126., 650.);
 const DOCK_NOW: Point = (46., 660.);
-const ALBUM_PLAY: Point = (240., 460.);
-const SAVED_PLAY: Point = (244., 259.);
+const ALBUM_PLAY: Point = (268., 473.);
+const ARTIST_PLAY: Point = (268., 414.);
+const DISCOGRAPHY_PLAY: Point = (386., 500.); // After scrolling Artist to the end.
+const SAVED_PLAY: Point = (268., 295.);
 type Point = (f32, f32);
 type Outcome<T = ()> = Result<T, Box<dyn std::error::Error>>;
 type Frame = SharedPixelBuffer<Rgba8Pixel>;
@@ -165,7 +179,8 @@ impl Page {
             Self::Search => (0..48)
                 .map(|i| match i {
                     1 => entity("album", "Glass Coast", "Vera North · 2022", "album-glass"),
-                    3 | SEARCH_ARTIST => entity("artist", "Vera North", "", "artist-vera"),
+                    3 => entity("artist", "Vera North Trio", "", "artist-trio"),
+                    SEARCH_ARTIST => entity("artist", "Vera North", "", "artist-vera"),
                     _ => track(self, i),
                 })
                 .collect(),
@@ -193,7 +208,17 @@ impl Page {
             ],
             Self::Rules => (0..PLAYLIST_COUNT as i32).map(|i| track(self, i)).collect(),
             Self::Album | Self::History | Self::Saved => (0..8).map(|i| track(self, i)).collect(),
-            Self::Artist => vec![entity("album", "Glass Coast", "2022", "album-glass")],
+            Self::Artist => vec![
+                BrowseRow {
+                    detail: "12 plays".into(),
+                    ..track(self, 0)
+                },
+                BrowseRow {
+                    detail: "5 plays".into(),
+                    ..track(self, 1)
+                },
+                entity("album", "Glass Coast", "2022", "album-glass"),
+            ],
         }
     }
 }
@@ -384,18 +409,28 @@ impl Fixture {
             match page {
                 Page::Search => "48 results",
                 Page::Album => "2022 · 8 tracks",
-                Page::Artist => "",
+                Page::Artist => "1 album · 8 tracks",
                 _ => "",
             }
             .into(),
         );
-        ui.set_page_artwork(
-            if matches!(page, Page::Rules | Page::Album | Page::Saved | Page::Artist) {
-                sleeve(if page == Page::Rules { 1 } else { 2 })
-            } else {
-                Image::default()
-            },
-        );
+        ui.set_artist_play_rows(if page == Page::Artist { 2 } else { 0 });
+        ui.set_page_credits(if page == Page::Album {
+            credits()
+        } else {
+            ModelRc::default()
+        });
+        ui.set_page_actions(if matches!(page, Page::Album | Page::Artist) {
+            ops(&["play", "queue", "save"])
+        } else {
+            ModelRc::default()
+        });
+        ui.set_page_artwork(match page {
+            Page::Rules => sleeve(1),
+            Page::Album => self.art.clone(),
+            Page::Saved | Page::Artist => sleeve(2),
+            _ => Image::default(),
+        });
         ui.set_can_back(
             page == Page::Artist || (page == Page::Album && self.follow_title.get().is_some()),
         );
@@ -425,7 +460,19 @@ impl Fixture {
         });
         self.bump_model(ui);
         ui.set_browse_artwork(model(match page {
-            Page::Search => vec![self.art.clone(), sleeve(1), Image::default(), sleeve(2)],
+            // Covers follow display order, not source order. Keep the second
+            // Night Ferry occurrence artless to exercise the fallback.
+            Page::Search => vec![
+                self.art.clone(),
+                Image::default(),
+                sleeve(1),
+                sleeve(2),
+                sleeve(1),
+                self.art.clone(),
+                sleeve(1),
+                sleeve(2),
+            ],
+            Page::Artist => vec![self.art.clone(); 3],
             Page::Playlists | Page::History => vec![sleeve(1)],
             _ => vec![],
         }));
@@ -442,11 +489,13 @@ impl Fixture {
         // Update in place: replacing the delegate could independently cancel Play.
         self.bump_model(ui);
         let model = ui.get_browse_rows();
-        let mut replacement = model.row_data(0).ok_or("missing first track")?;
+        let mut replacement = model
+            .row_data(SEARCH_TRACK as usize)
+            .ok_or("missing first numbered track")?;
         replacement.title = "New Passage".into();
         replacement.occurrence_key = occurrence.into();
         replacement.track_id = occurrence.into();
-        model.set_row_data(0, replacement);
+        model.set_row_data(SEARCH_TRACK as usize, replacement);
         Ok(())
     }
 
@@ -690,16 +739,18 @@ impl Script {
 
 fn captures(script: &mut Script) {
     script.shot("01-search-normal");
-    script.hover(SEARCH_BODY);
+    script.hover(FEATURED_PLAY);
     script.shot("02-search-art-hover");
-    script.hover(SEARCH_TITLE);
+    script.hover(FEATURED_TITLE);
     script.shot("02a-search-title-hover");
-    script.hover((400., SEARCH_FALLBACK.1));
+    script.hover(SEARCH_BODY);
     script.shot("03-search-fallback-hover");
-    script.hover((400., SEARCH_CENTER + SEARCH_PITCH));
+    script.wheel(TILE_SCROLL);
+    script.hover(ALBUM_TILE);
     script.shot("03a-search-album-hover");
-    script.hover((400., SEARCH_CENTER + 3. * SEARCH_PITCH));
+    script.hover(ARTIST_TILE);
     script.shot("03b-search-artist-hover");
+    script.wheel(40_000.);
     script.hover(OUTSIDE);
     script.shot("05-queue-current-art-and-up-next");
     script.click(QUEUE_PLAYED);
@@ -750,9 +801,9 @@ fn captures(script: &mut Script) {
     script.key(Key::Escape);
     script.show(Page::Playlists);
     script.shot("09-playlists-rule-and-manual");
-    script.hover((410., 225.));
+    script.hover((410., 254.));
     script.shot("09a-playlists-rule-artwork-hover");
-    script.hover((410., 314.));
+    script.hover((410., 343.));
     script.shot("09b-playlists-manual-fallback-hover");
     script.show(Page::Rules);
     script.shot("10-rules-numbered");
@@ -766,7 +817,7 @@ fn captures(script: &mut Script) {
     script.shot("12a-album-numbered-hover");
     script.show(Page::History);
     script.shot("13-history");
-    script.hover((400., 308.));
+    script.hover((400., 356.));
     script.shot("13a-history-current-hover");
     script.show(Page::Saved);
     script.shot("14-saved-offline");
@@ -875,24 +926,24 @@ fn assertions(s: &mut Script) {
             )
         },
     );
-    s.click(SEARCH_PLAY);
+    s.click(FEATURED_PLAY);
     s.expect(
-        "one Play click selects the artwork occurrence",
+        "Top result Play selects the artwork occurrence",
         vec![row("play", Page::Search, 0)],
     );
-    s.click(SEARCH_FALLBACK);
-    s.click(SEARCH_FALLBACK);
+    s.click(SEARCH_PLAY);
+    s.click(SEARCH_PLAY);
     s.expect(
         "Play double-click emits once for the second copy",
-        vec![row("play", Page::Search, 2)],
+        vec![row("play", Page::Search, SEARCH_TRACK)],
     );
 
     s.click(SEARCH_BODY);
     s.expect("track body selects without playing", vec![]);
     s.step("body selection is visible", |f, ui| {
         let frame = f.snapshot(ui)?;
-        let x = 450;
-        let y = SEARCH_CENTER as usize - 28;
+        let x = SEARCH_BODY.0 as usize;
+        let y = SEARCH_CENTER as usize - 27;
         let offset = (y * frame.width() as usize + x) * 4;
         check(
             frame.as_bytes()[offset..offset + 3] == [0xdf, 0xbd, 0x78],
@@ -903,72 +954,77 @@ fn assertions(s: &mut Script) {
     s.key(Key::Return);
     s.expect(
         "Enter on track body plays",
-        vec![row("play", Page::Search, 0)],
+        vec![row("play", Page::Search, SEARCH_TRACK)],
     );
     s.key(Key::Space);
     s.expect(
         "Space on track body plays",
-        vec![row("play", Page::Search, 0)],
+        vec![row("play", Page::Search, SEARCH_TRACK)],
     );
     s.click(SEARCH_BODY);
     s.click(SEARCH_BODY);
     s.expect(
         "track body double-click plays once",
-        vec![row("play", Page::Search, 0)],
+        vec![row("play", Page::Search, SEARCH_TRACK)],
     );
-    s.step("focus artwork Play by Tab", |f, ui| {
+    s.step("focus numbered Search Play by Tab", |f, ui| {
         tab_to_play(f, ui, SEARCH_PLAY)
     });
     s.shot("16-search-keyboard-play");
     s.key(Key::Return);
     s.expect(
         "Enter on independently focused Play",
-        vec![row("play", Page::Search, 0)],
+        vec![row("play", Page::Search, SEARCH_TRACK)],
     );
     s.key(Key::Space);
     s.expect(
         "Space on independently focused Play",
-        vec![row("play", Page::Search, 0)],
+        vec![row("play", Page::Search, SEARCH_TRACK)],
     );
 
-    s.click((312., SEARCH_CENTER + 12.));
+    s.click((310., 382.));
     s.expect(
         "artist link avoids row Play",
         vec![Receipt::Entity("artist".into(), "vera".into())],
     );
-    s.click(SEARCH_TITLE);
+    s.click(FEATURED_TITLE);
     s.expect(
-        "Search title opens the actual album ID without Play",
+        "Top result title opens the actual album ID without Play",
         vec![album_receipt()],
     );
     s.click(SEARCH_MENU);
     s.key(Key::Return);
     s.expect(
         "overflow menu routes its own operation",
-        vec![row("queue", Page::Search, 0)],
+        vec![row("queue", Page::Search, SEARCH_TRACK)],
     );
-    s.click((400., SEARCH_CENTER + SEARCH_PITCH - 9.));
+    s.wheel(TILE_SCROLL);
+    s.click(ALBUM_TILE);
     let album = Receipt::Row("open".into(), 1, "album-glass".into());
-    s.expect(
-        "album row body opens instead of playing",
-        vec![album.clone()],
-    );
+    s.expect("album tile opens instead of playing", vec![album.clone()]);
     s.key(Key::Return);
     s.expect("Enter on album body opens", vec![album.clone()]);
     s.key(Key::Space);
     s.expect("Space on album body opens", vec![album]);
-    s.click((244., SEARCH_CENTER + SEARCH_PITCH));
+    s.click(ALBUM_TILE_PLAY);
     s.expect(
         "album artwork Play is distinct from opening the album",
         vec![Receipt::Row("play".into(), 1, "album-glass".into())],
     );
-    s.click((244., SEARCH_CENTER + 3. * SEARCH_PITCH));
+    s.click(ARTIST_TILE);
     s.expect(
         "unplayable artist art still opens the artist",
-        vec![Receipt::Row("open".into(), 3, "artist-vera".into())],
+        vec![Receipt::Row("open".into(), 3, "artist-trio".into())],
     );
 
-    s.click((244., SEARCH_CENTER + 4. * SEARCH_PITCH));
+    s.wheel(40_000.);
+    s.click((SEARCH_PLAY.0, SEARCH_CENTER + NUMBERED_PITCH));
+    s.step("unavailable track has row focus", |_, ui| {
+        check(
+            ui.get_catalog_focused_row() == 4,
+            "missed the unavailable Search track",
+        )
+    });
     s.key(Key::Return);
     s.key(Key::Space);
     s.expect(
@@ -1376,7 +1432,7 @@ fn catalog_transitions(s: &mut Script) {
         "replacement responds to a fresh press",
         vec![Receipt::Row(
             "play".into(),
-            0,
+            SEARCH_TRACK,
             "replacement-occurrence".into(),
         )],
     );
@@ -1403,7 +1459,7 @@ fn catalog_transitions(s: &mut Script) {
         "a fresh Play after a rejected release is not swallowed as a double",
         vec![Receipt::Row(
             "play".into(),
-            0,
+            SEARCH_TRACK,
             "immediate-fresh-occurrence".into(),
         )],
     );
@@ -1420,12 +1476,12 @@ fn catalog_transitions(s: &mut Script) {
     s.expect("a pending Play never activates a replacement model", vec![]);
 
     s.show(Page::Playlists);
-    s.click((244., 225.));
+    s.click((272., 254.));
     s.expect(
         "rule playlist cover plays its exact row",
         vec![Receipt::Row("play".into(), 0, "rules-late".into())],
     );
-    s.click((410., 215.));
+    s.click((410., 244.));
     s.expect(
         "rule playlist title opens rather than playing",
         vec![Receipt::Row("open".into(), 0, "rules-late".into())],
@@ -1473,7 +1529,7 @@ fn catalog_transitions(s: &mut Script) {
         "stored recording still plays in offline Saved",
         vec![row("play", Page::Saved, 0)],
     );
-    s.click((244., 490.));
+    s.click((SAVED_PLAY.0, SAVED_PLAY.1 + 4. * NUMBERED_PITCH));
     s.click(QUEUE_BODY);
     s.expect("unsaved track and offline queue are gated", vec![]);
 
@@ -1484,13 +1540,14 @@ fn catalog_transitions(s: &mut Script) {
     });
     // The leading control clips out, but part of the row is still on screen.
     // The overscan delegate must not retain a live keyboard action here.
-    s.wheel(11. - SEARCH_CENTER);
+    const CLIP_PLAY: f32 = SEARCH_PINNED_BOTTOM - SEARCH_CENTER - 25.;
+    s.wheel(CLIP_PLAY);
     s.step(
         "evict catalog Play before crossing the overscan boundary",
         |_, ui| {
             let pos = CatalogPosition::read(ui);
             check(
-                (pos.y + SEARCH_CENTER - 11.).abs() < 1. && pos.row == -1,
+                (pos.y - CLIP_PLAY).abs() < 1. && pos.row == -1,
                 format!("clipped, still-mounted Play kept focus: {pos:?}"),
             )
         },
@@ -1541,6 +1598,19 @@ fn catalog_transitions(s: &mut Script) {
         vec![artist_open.clone()],
     );
     s.shot("22-keyboard-opened-artist");
+    s.click(ARTIST_PLAY);
+    s.expect(
+        "Your plays starts the selected recording",
+        vec![row("play", Page::Artist, 1)],
+    );
+    s.wheel(-40_000.);
+    s.hover(DISCOGRAPHY_PLAY);
+    s.shot("22a-artist-discography-hover");
+    s.click(DISCOGRAPHY_PLAY);
+    s.expect(
+        "Discography Play targets the album after Your plays",
+        vec![Receipt::Row("play".into(), 2, "album-glass".into())],
+    );
     s.key(Key::Escape);
     s.expect(
         "Escape navigates Back",
@@ -1606,6 +1676,15 @@ fn check_title_route(
             "Back returns from title album",
             vec![Receipt::Navigate("back".into())],
         );
+        if source.is_empty() {
+            s.step("Back restores the exact Search title", |_, ui| {
+                check(
+                    ui.get_catalog_focused_row() == SEARCH_TRACK
+                        && ui.get_catalog_focused_part() == "album",
+                    "Back did not restore the numbered duplicate's title",
+                )
+            });
+        }
         if attempt == 0 {
             s.shot(frame);
             s.key(Key::Return);
@@ -1680,7 +1759,7 @@ fn title_routes(s: &mut Script) {
         f.show(ui, Page::Search);
         Ok(())
     });
-    s.click((330., SEARCH_CENTER + 5. * SEARCH_PITCH - 10.));
+    s.click((SEARCH_TITLE.0, SEARCH_TITLE.1 + 2. * NUMBERED_PITCH));
     s.click((QUEUE_TITLE.0, QUEUE_TITLE.1 + QUEUE_PITCH));
     s.step("artless dock with an unknown album", |_, ui| {
         ui.set_now_album_id("".into());
@@ -1773,6 +1852,7 @@ fn main() -> Outcome {
     check(args.next().is_none(), "too many arguments")?;
     fs::DirBuilder::new().mode(0o700).create(&output)?;
     let ui = AppWindow::new()?;
+    spotlight::install(&ui);
     queue_view::install(&ui);
     let dimensions = if compact {
         (640., 640.)
@@ -1847,7 +1927,7 @@ fn main() -> Outcome {
     let script = RefCell::new(script);
     timer.start(
         slint::TimerMode::Repeated,
-        Duration::from_millis(120),
+        Duration::from_millis(80),
         move || {
             if result.borrow().is_some() {
                 return;

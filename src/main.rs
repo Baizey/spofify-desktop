@@ -43,6 +43,7 @@ mod rule_requests;
 mod saved;
 mod search_bulk;
 mod socket;
+mod spotlight;
 mod storage;
 mod tokens;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -118,6 +119,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.global::<AccountProfile>()
         .on_initials(|name| artwork::monogram(&name).into());
     playlist_view::install(&ui);
+    spotlight::install(&ui);
     queue_view::install(&ui);
     motion::install(&ui);
     if cfg!(debug_assertions) && std::env::var_os("SLINT_MCP_PORT").is_some() {

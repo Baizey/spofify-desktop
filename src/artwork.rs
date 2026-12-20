@@ -63,9 +63,17 @@ impl Request {
         let start = ui.get_artwork_start().max(0);
         let window = start as usize..ui.get_artwork_end().max(start) as usize;
         let show_ranked = ui.get_history_show_top();
-        let filtered = (matches!(self.route, Route::Playlist(_) | Route::SavedCollection(_))
-            && ui.get_playlist_filtered())
-        .then(|| filtered_window(&ui.get_playlist_matches(), &window));
+        let filtered = match &self.route {
+            // Album tracks deliberately share the one hero sleeve.
+            Route::Album(_) => Some(Vec::new()),
+            Route::Search(_) | Route::Artist(_) => {
+                Some(filtered_window(&ui.get_spotlight_sources(), &window))
+            }
+            Route::Playlist(_) | Route::SavedCollection(_) if ui.get_playlist_filtered() => {
+                Some(filtered_window(&ui.get_playlist_matches(), &window))
+            }
+            _ => None,
+        };
         if self.window == window && self.show_ranked == show_ranked && self.filtered == filtered {
             return false;
         }

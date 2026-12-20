@@ -23,6 +23,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 slint::include_modules!();
+#[path = "../src/spotlight.rs"]
+mod spotlight;
 
 const PAGE: usize = 20;
 const TOTAL: usize = 62;
@@ -474,6 +476,7 @@ fn main() -> Outcome {
     check(args.next().is_none(), "too many arguments")?;
     fs::DirBuilder::new().mode(0o700).create(&output)?;
     let ui = AppWindow::new()?;
+    spotlight::install(&ui);
     ui.set_inspection_width(W);
     ui.set_inspection_height(H);
     ui.set_reduced_motion(true);
