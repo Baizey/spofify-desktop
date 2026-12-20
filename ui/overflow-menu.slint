@@ -54,7 +54,9 @@ export component OverflowMenu inherits Rectangle {
     callback scrolled(length);
     callback focused();
     callback trigger-focus-changed(bool);
-    in property <bool> context-only;
+    in property <bool> beside-row;
+    in property <bool> reveal-trigger: true;
+    out property <bool> trigger-shown: trigger.visible && (root.reveal-trigger || trigger.has-focus || menu.is-open);
     public function take-focus() { if root.visible && trigger.visible { trigger.take-focus(); } }
     public function open-menu() -> bool {
         if !root.visible || root.actions.length == 0 { return false; }
@@ -82,7 +84,9 @@ export component OverflowMenu inherits Rectangle {
 
     trigger := Action {
         width: parent.width; height: parent.height;
-        visible: !root.context-only && root.actions.length > 0;
+        visible: root.actions.length > 0;
+        // Hover-only triggers must remain reachable by Tab and visible while open.
+        opacity: root.trigger-shown ? 1 : 0; pointer-enabled: root.trigger-shown;
         enabled: self.visible; click-scope: root.context-key;
         text: root.text; icon: menu.is-open ? root.open-icon : root.closed-icon;
         quiet: root.text == ""; selected: menu.is-open;
@@ -103,8 +107,8 @@ export component OverflowMenu inherits Rectangle {
         y: root.wheel-scroll ? -root.anchor-y : panel-y;
         width: root.wheel-scroll ? root.scroll-window-width : root.menu-width;
         height: root.wheel-scroll ? root.window-height : items.preferred-height;
-        property <length> panel-x: root.align-menu-left ? 0px : root.width - root.menu-width;
-        property <length> panel-y: root.context-only && root.window-height > 0px
+        property <length> panel-x: root.beside-row ? root.width : root.align-menu-left ? 0px : root.width - root.menu-width;
+        property <length> panel-y: root.beside-row && root.window-height > 0px
             ? clamp(root.anchor-y, 4px, max(4px, root.window-height - items.preferred-height - 4px)) - root.anchor-y
             : self.open-above ? -items.preferred-height - 4px : root.height + 4px;
         property <bool> open-above: root.window-height > 0px
