@@ -895,6 +895,10 @@ fn browse_row(row: &pages::Row, subtitle: slint::SharedString) -> BrowseRow {
         .map_or("", |item| item.artists.as_str());
     BrowseRow {
         kind: row.kind.as_str().into(),
+        playlist_id: match &row.key {
+            RowKey::Playlist(id) => id.as_str().into(),
+            _ => Default::default(),
+        },
         track_id: if row.kind == "track" {
             row.display_only_track_id.as_deref().unwrap_or(&row.id)
         } else {
@@ -5343,6 +5347,7 @@ mod tests {
             description: "The actual description".into(),
             kind: PlaylistKind::Derived,
             revision: 1,
+            artwork_revision: 0,
             track_count: Some(3),
             available_count: Some(2),
             count_state: CountState::Exact,

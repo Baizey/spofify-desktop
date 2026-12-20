@@ -183,6 +183,7 @@ impl Cache {
                 if summary.invalid_recipe() {
                     self.details.remove(&summary.id);
                 } else if let Some(detail) = self.details.get_mut(&summary.id) {
+                    detail.playlist.summary.artwork_revision = summary.artwork_revision;
                     if summary.kind == crate::api::library::PlaylistKind::Manual {
                         detail.playlist.summary = summary.clone();
                     }
@@ -281,6 +282,7 @@ impl Cache {
             if detail.playlist.summary.kind != summary.kind || summary.invalid_recipe() {
                 return false;
             }
+            detail.playlist.summary.artwork_revision = summary.artwork_revision;
             if detail.playlist.summary != *summary || !summary.evaluation_ready() {
                 detail.playlist.stale = true;
                 if summary.kind == crate::api::library::PlaylistKind::Manual {

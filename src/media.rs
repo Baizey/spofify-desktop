@@ -563,7 +563,24 @@ pub(crate) fn decode_artwork(mime: &str, body: &[u8]) -> Result<Artwork, ApiErro
     if body.is_empty() || body.len() > TrackResource::Artwork.max_bytes() {
         return Err(INVALID);
     }
-    let format = artwork_format(mime).ok_or(INVALID)?;
+    decode_image(artwork_format(mime).ok_or(INVALID)?, body, None)
+}
+
+pub(crate) fn decode_playlist_artwork(
+    kind: crate::api::library::ArtworkKind,
+    body: &[u8],
+) -> Result<Artwork, ApiError> {
+    if body.len() > crate::api::library::MAX_PLAYLIST_ARTWORK {
+        return Err(INVALID);
+    }
+    decode_image(ImageFormat::Png, body, Some(kind.size()))
+}
+
+fn decode_image(
+    format: ImageFormat,
+    body: &[u8],
+    expected: Option<(u32, u32)>,
+) -> Result<Artwork, ApiError> {
     if image::guess_format(body).ok() != Some(format) {
         return Err(INVALID);
     }
@@ -575,7 +592,13 @@ pub(crate) fn decode_artwork(mime: &str, body: &[u8]) -> Result<Artwork, ApiErro
     reader.limits(limits);
     let decoder = reader.into_decoder().map_err(|_| INVALID)?;
     let (width, height) = decoder.dimensions();
-    if width == 0 || height == 0 || width > 4096 || height > 4096 || width * height > MAX_PIXELS {
+    if expected.is_some_and(|size| size != (width, height))
+        || width == 0
+        || height == 0
+        || width > 4096
+        || height > 4096
+        || width * height > MAX_PIXELS
+    {
         return Err(INVALID);
     }
     let rgba = image::DynamicImage::from_decoder(decoder)

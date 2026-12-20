@@ -15,6 +15,30 @@ const SOURCES_PATH: &str = "/api/me/playlists/sources";
 const SOURCE_LIMIT: u32 = 100;
 const PREVIEW_LIMIT: u32 = 40;
 
+pub(crate) const MAX_PLAYLIST_ARTWORK: usize = 5 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum ArtworkKind {
+    Cover,
+    Banner,
+}
+
+impl ArtworkKind {
+    pub(crate) fn path(self) -> &'static str {
+        match self {
+            Self::Cover => "cover",
+            Self::Banner => "banner",
+        }
+    }
+
+    pub(crate) fn size(self) -> (u32, u32) {
+        match self {
+            Self::Cover => (512, 512),
+            Self::Banner => (1720, 400),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PlaylistKind {
@@ -65,6 +89,8 @@ pub struct PlaylistSummary {
     pub available_count: Option<u64>,
     pub capabilities: PlaylistCapabilities,
     pub revision: u64,
+    #[serde(default)]
+    pub artwork_revision: u64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -245,6 +271,19 @@ pub enum RuleMembership {
 }
 
 impl PlaylistSummary {
+    /// Artwork is not part of a row token, rules basis or playback selection.
+    /// All other fields, including same-revision evaluation changes, still matter.
+    pub(crate) fn same_content(&self, other: &Self) -> bool {
+        if self.artwork_revision == other.artwork_revision {
+            self == other
+        } else {
+            self == &Self {
+                artwork_revision: self.artwork_revision,
+                ..other.clone()
+            }
+        }
+    }
+
     pub(crate) fn invalid_recipe(&self) -> bool {
         self.evaluation_error_code.as_deref() == Some("INVALID_RECIPE")
     }

@@ -158,6 +158,8 @@ struct State {
     account_attempt: Option<Attempt>,
     detail_visible: bool,
     cache: Cache,
+    // Dropped with this account epoch. Row authority and artwork have separate clocks.
+    artwork: watch::Sender<HashMap<String, u64>>,
     history_revision: u64,
     cache_binding: Option<CacheBinding>,
     replica: Replica,
@@ -178,6 +180,7 @@ impl Default for State {
                 sequence: 0,
             },
             cache: Cache::default(),
+            artwork: watch::Sender::new(HashMap::new()),
             history_revision: 0,
             cache_binding: None,
             detail_attempts: HashMap::new(),
@@ -190,6 +193,24 @@ impl Default for State {
     }
 }
 impl State {
+    fn publish_artwork(&self) {
+        let revisions = self
+            .cache
+            .snapshot
+            .iter()
+            .flat_map(|s| &s.playlists)
+            .filter(|p| p.artwork_revision != 0)
+            .map(|p| (p.id.clone(), p.artwork_revision))
+            .collect::<HashMap<_, _>>();
+        self.artwork.send_if_modified(|old| {
+            if *old == revisions {
+                return false;
+            }
+            *old = revisions;
+            true
+        });
+    }
+
     fn history_access(&self, access: &Access, mode: u64) -> bool {
         !access.offline
             && mode & 1 == 0
@@ -394,6 +415,11 @@ impl PersonalAccess {
         (state.status.epoch == epoch).then(|| (binding.current_epoch.clone(), epoch))
     }
 
+    pub(crate) fn artwork(&self, epoch: u64) -> Option<watch::Receiver<HashMap<String, u64>>> {
+        let state = self.state.lock().expect("personal state");
+        (state.status.epoch == epoch).then(|| state.artwork.subscribe())
+    }
+
     pub(crate) fn cached_page(
         &self,
         epoch: u64,
@@ -450,7 +476,7 @@ impl PersonalAccess {
     }
 
     pub(crate) async fn save_playlist_details(&self, epoch: u64, id: &str) -> bool {
-        let (writer, basis, generation) = {
+        let (writer, mut basis, generation) = {
             let state = self.state.lock().expect("personal state");
             let Some(basis) = state.download_basis(epoch, id) else {
                 return false;
@@ -468,7 +494,12 @@ impl PersonalAccess {
             return false;
         }
         let state = self.state.lock().expect("personal state");
-        state.status.generation == generation && state.download_basis(epoch, id) == Some(&basis)
+        state.status.generation == generation
+            && state.download_basis(epoch, id).is_some_and(|current| {
+                // A cover can change while the durable membership write is flushing.
+                basis.summary.artwork_revision = current.summary.artwork_revision;
+                current == &basis
+            })
     }
 
     /// Capture the three retained play windows together. Parse timestamps and
@@ -1221,6 +1252,7 @@ impl PersonalHub {
             return;
         }
         state.cache = cache;
+        state.publish_artwork();
         state.cache_binding = Some(CacheBinding {
             writer: personal_cache::Writer::start(
                 scope.clone(),
@@ -1386,8 +1418,14 @@ impl PersonalHub {
             }
             _ => false,
         };
+        // An artwork delta cannot confirm a write, advance a read deadline,
+        // reseed cached rows or retire a live playback/reorder admission.
+        let artwork_only = matches!(&update, PersonalUpdate::Change(change)
+            if change.deleted.is_none() && change.recent.is_none() && state.replica.artwork_only(change));
         let now = Instant::now();
-        state.expire_quick_read(now);
+        if !artwork_only {
+            state.expire_quick_read(now);
+        }
         if !snapshot && state.status.link != Link::Ready {
             if matches!(update, PersonalUpdate::Missing { .. }) {
                 return Ok(None); // There cannot be a current scoped read yet.
@@ -1438,7 +1476,8 @@ impl PersonalHub {
         } else {
             None
         };
-        if state.cache_binding.is_some()
+        if !artwork_only
+            && state.cache_binding.is_some()
             && let PersonalUpdate::Change(change) = &update
             && let Some(detail) = change
                 .playlist
@@ -1477,6 +1516,9 @@ impl PersonalHub {
             }
             cache.accept(event, part.then_some(at));
             cache_changed = true;
+            if artwork_only {
+                return;
+            }
             quick.observe(event);
             if part && let AcceptedPlaylist::Complete(playlist) = event {
                 quick.validated_read(&playlist.summary.id);
@@ -1484,6 +1526,13 @@ impl PersonalHub {
         });
         let result = match received {
             Ok(mut command) => {
+                if artwork_only {
+                    if let Some(binding) = &state.cache_binding {
+                        binding.writer.publish(&state.cache);
+                    }
+                    state.publish_artwork();
+                    return Ok(None);
+                }
                 quick.observe_scoped(replica);
                 if snapshot {
                     for (id, previous) in pending_before {
@@ -1550,6 +1599,9 @@ impl PersonalHub {
                             .is_some_and(|(current, cached)| current.recent != cached.recent)
                 {
                     state.history_revision = state.history_revision.wrapping_add(1);
+                }
+                if cache_changed {
+                    state.publish_artwork();
                 }
                 if cache_changed || observation.is_some() {
                     let State {
@@ -1933,6 +1985,17 @@ mod tests {
             after: "c".into(),
         };
         assert!(hub.admit_move(before, &order, || true));
+        let mut revisions = access.artwork(7).unwrap();
+        let changes = access.changes();
+        let mut art = access.read(|_, replica| replica.live_summary("mix").unwrap().clone());
+        art.artwork_revision = 8;
+        let change = serde_json::from_value(json!({"change":{"playlist":art}})).unwrap();
+        assert_eq!(hub.receive(7, 3, change).unwrap(), None);
+        assert_eq!(revisions.borrow_and_update().get("mix"), Some(&8));
+        assert!(!changes.has_changed().unwrap());
+        assert_eq!(access.read(|s, _| s), before);
+        assert!(hub.admit_move(before, &order, || true));
+        assert!(access.admits_playlist_play(before, "mix", 4));
         let past = PersonalCommand::MoveEntry {
             playlist_id: "mix".into(),
             entry_id: "b".into(),
@@ -1943,6 +2006,7 @@ mod tests {
         assert!(!hub.admit_move(before, &order, || panic!("stale detail submitted")));
         hub.receive(7, 3, part("other", ["b", "a", "c"])).unwrap();
         let after = access.read(|s, _| s);
+        assert!(!revisions.has_changed().unwrap());
         assert_ne!(after.playlist_detail, before.playlist_detail);
         assert!(!hub.admit_move(before, &order, || panic!("old observation submitted")));
         assert!(hub.admit_move(after, &order, || true));

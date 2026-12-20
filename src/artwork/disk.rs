@@ -16,14 +16,42 @@ use rustix::{
 };
 
 use super::{Key, MAX_BODY};
-use crate::storage::{self, FILE_FLAGS, PRIVATE_FILE};
+use crate::{
+    api::library::{ArtworkKind, MAX_PLAYLIST_ARTWORK},
+    storage::{self, FILE_FLAGS, PRIVATE_FILE},
+};
 
 const ROOT: &str = "spofify-artwork-v1";
+const PLAYLIST_ROOT: &str = "spofify-playlist-artwork-v1";
 const STAGE: &str = ".stage";
 const HEADER: usize = 1 + 32; // MIME tag, SHA-256 of the filename, tag and encoded body
 const DAY: i64 = 86_400;
 const CAPACITY: u64 = 128 * 1024 * 1024;
-const MIN_CHARGE: u64 = 16 * 1024; // Also bounds file count and sweep memory.
+// Separate budgets: catalog churn cannot evict pinned artwork, and old
+// playlists (including deleted ones) cannot grow the disk cache indefinitely.
+struct Store {
+    capacity: u64,
+    min_charge: u64, // Also bounds file count and sweep memory.
+    usable: fn(&Stat, i64) -> bool,
+    durable: bool,
+    budget: Mutex<Option<Budget>>,
+}
+
+static CATALOG: Store = Store {
+    capacity: CAPACITY,
+    min_charge: 16 * 1024,
+    usable,
+    durable: false,
+    budget: Mutex::new(None),
+};
+
+static PLAYLISTS: Store = Store {
+    capacity: 1024 * 1024 * 1024,
+    min_charge: 512 * 1024,
+    durable: true,
+    usable: |s, _| (32..=32 + MAX_PLAYLIST_ARTWORK as u64).contains(&(s.st_size as u64)),
+    budget: Mutex::new(None),
+};
 
 fn name(scope: &str, key: &Key) -> Option<String> {
     if !storage::hex_digest(scope) || key.1.is_empty() {
@@ -35,6 +63,77 @@ fn name(scope: &str, key: &Key) -> Option<String> {
     hash.update(&[0]);
     hash.update(key.1.as_bytes());
     Some(storage::hex(hash.finish().as_ref()))
+}
+
+// Unlike catalog covers, playlist images and explicit absences have no TTL.
+// Keep one file per account/playlist/variant, binding its contents to the
+// requested revision so an old file cannot satisfy a new summary offline.
+#[derive(Clone)]
+pub(super) struct PlaylistFile {
+    name: String,
+    revision: u64,
+}
+
+impl PlaylistFile {
+    pub(super) fn new(scope: &str, id: &str, revision: u64, kind: ArtworkKind) -> Self {
+        let mut hash = Context::new(&SHA256);
+        hash.update(scope.as_bytes());
+        hash.update(kind.path().as_bytes());
+        hash.update(&[0]);
+        hash.update(id.as_bytes());
+        Self {
+            name: storage::hex(hash.finish().as_ref()),
+            revision,
+        }
+    }
+
+    fn checksum(&self, body: &[u8]) -> Digest {
+        let mut hash = Context::new(&SHA256);
+        hash.update(self.name.as_bytes());
+        hash.update(&self.revision.to_be_bytes());
+        hash.update(body);
+        hash.finish()
+    }
+
+    pub(super) fn read(&self) -> Option<Vec<u8>> {
+        self.read_at(&storage::open_default_existing(PLAYLIST_ROOT).ok()?)
+    }
+
+    // A checksum with no encoded bytes is a cached 204, not a local miss.
+    fn read_at(&self, root: &OwnedFd) -> Option<Vec<u8>> {
+        let fd = fs::openat(root, &self.name, FILE_FLAGS | OFlags::RDONLY, Mode::empty()).ok()?;
+        let stat = fs::fstat(&fd).ok()?;
+        let len = usize::try_from(stat.st_size).ok()?.checked_sub(32)?;
+        if !private(&stat) || len > MAX_PLAYLIST_ARTWORK {
+            return None;
+        }
+        let mut file = File::from(fd);
+        let mut digest = [0; 32];
+        file.read_exact(&mut digest).ok()?;
+        let mut body = vec![0; len];
+        file.read_exact(&mut body).ok()?;
+        (file.read(&mut [0]).ok()? == 0 && self.checksum(&body).as_ref() == digest).then_some(body)
+    }
+
+    pub(super) fn write(&self, body: &[u8], live: impl Fn() -> bool) {
+        if live()
+            && let Ok(root) = storage::open_default(PLAYLIST_ROOT)
+        {
+            let _ = self.write_at(root, body, live);
+        }
+    }
+
+    fn write_at(&self, root: OwnedFd, body: &[u8], live: impl Fn() -> bool) -> io::Result<()> {
+        if body.len() > MAX_PLAYLIST_ARTWORK || self.revision == 0 {
+            return Err(Errno::INVAL.into());
+        }
+        let digest = self.checksum(body);
+        PLAYLISTS.write(root, &self.name, 32 + body.len(), live, |mut file| {
+            file.write_all(digest.as_ref())?;
+            file.write_all(body)?;
+            file.sync_all()
+        })
+    }
 }
 
 fn checksum(name: &str, tag: u8, body: &[u8]) -> Digest {
@@ -127,7 +226,6 @@ fn write_at(
     body: &[u8],
     live: impl Fn() -> bool,
 ) -> io::Result<()> {
-    static BUDGET: Mutex<Option<Budget>> = Mutex::new(None);
     let tag = match mime {
         "image/png" => b'p',
         "image/jpeg" => b'j',
@@ -137,25 +235,68 @@ fn write_at(
         return Err(Errno::INVAL.into());
     }
     let digest = checksum(name, tag, body);
-    let mut budget = BUDGET.lock().map_err(|_| Errno::IO)?;
-    fs::flock(&root, FlockOperation::NonBlockingLockExclusive)?;
+    CATALOG.write(root, name, HEADER + body.len(), live, |mut file| {
+        file.write_all(&[tag])?;
+        file.write_all(digest.as_ref())?;
+        file.write_all(body)
+    })
+}
+
+impl Store {
+    fn write(
+        &self,
+        directory: OwnedFd,
+        name: &str,
+        size: usize,
+        live: impl Fn() -> bool,
+        write: impl FnOnce(File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut budget = self.budget.lock().map_err(|_| Errno::IO)?;
+        // Drop the flock descriptor before unlocking the in-process writer,
+        // including on failure. Cover and banner may finish together.
+        let root = directory;
+        lock(&root, name)?;
+        let dir = fs::fstat(&root)?;
+        let at = now();
+        let cost = (size as u64).max(self.min_charge);
+        let (checked, free) = match budget.take() {
+            Some(b) if b.current(&dir, at) && b.free >= cost => (b.checked, b.free),
+            _ => (at, sweep(&root, at, self)?),
+        };
+        replace(&root, name, live, write)?;
+        if self.durable {
+            fs::fsync(&root)?;
+        }
+        *budget = Some(Budget {
+            dir: fs::fstat(&root)?,
+            checked,
+            free: free - cost,
+        });
+        Ok(())
+    }
+}
+
+fn lock(root: &OwnedFd, name: &str) -> io::Result<()> {
+    fs::flock(root, FlockOperation::NonBlockingLockExclusive)?;
     for path in [name, STAGE] {
-        match fs::statat(&root, path, AtFlags::SYMLINK_NOFOLLOW) {
+        match fs::statat(root, path, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(s) if !private(&s) => return Err(Errno::PERM.into()),
-            Ok(_) if path == STAGE => fs::unlinkat(&root, STAGE, AtFlags::empty())?,
+            Ok(_) if path == STAGE => fs::unlinkat(root, STAGE, AtFlags::empty())?,
             Ok(_) | Err(Errno::NOENT) => (),
             Err(e) => return Err(e.into()),
         }
     }
-    let dir = fs::fstat(&root)?;
-    let at = now();
-    let cost = ((HEADER + body.len()) as u64).max(MIN_CHARGE);
-    let (checked, free) = match budget.take() {
-        Some(b) if b.current(&dir, at) && b.free >= cost => (b.checked, b.free),
-        _ => (at, sweep(&root, at)?),
-    };
+    Ok(())
+}
+
+fn replace(
+    root: &OwnedFd,
+    name: &str,
+    live: impl Fn() -> bool,
+    write: impl FnOnce(File) -> io::Result<()>,
+) -> io::Result<()> {
     let fd = fs::openat(
-        &root,
+        root,
         STAGE,
         FILE_FLAGS | OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY,
         PRIVATE_FILE,
@@ -164,33 +305,25 @@ fn write_at(
         if !private(&fs::fstat(&fd)?) {
             return Err(Errno::PERM.into());
         }
-        let mut file = File::from(fd);
-        file.write_all(&[tag])?;
-        file.write_all(digest.as_ref())?;
-        file.write_all(body)?;
+        write(File::from(fd))?;
         // Serialize only the publication point with mode changes and logout.
         let _publication = crate::playlist_pin_store::PUBLICATION_GATE.lock().unwrap();
         if !live() {
             return Err(Errno::CANCELED.into());
         }
-        fs::renameat(&root, STAGE, &root, name)?;
+        fs::renameat(root, STAGE, root, name)?;
         Ok(())
     };
     if let Err(e) = publish() {
-        let _ = fs::unlinkat(&root, STAGE, AtFlags::empty());
+        let _ = fs::unlinkat(root, STAGE, AtFlags::empty());
         return Err(e);
     }
-    *budget = Some(Budget {
-        dir: fs::fstat(&root)?,
-        checked,
-        free: free - cost,
-    });
     Ok(())
 }
 
 // One flat directory across scopes. Leave headroom for a batch of writes
 // rather than walking every file for each new cover in a full cache.
-fn sweep(root: &OwnedFd, at: i64) -> io::Result<u64> {
+fn sweep(root: &OwnedFd, at: i64, store: &Store) -> io::Result<u64> {
     let mut used = 0;
     let mut files = Vec::new();
     let mut buffer = [MaybeUninit::uninit(); 8192];
@@ -207,25 +340,25 @@ fn sweep(root: &OwnedFd, at: i64) -> io::Result<u64> {
         if !private(&s) {
             continue;
         }
-        if !usable(&s, at) || files.len() >= (CAPACITY / MIN_CHARGE) as usize {
+        if !(store.usable)(&s, at) || files.len() >= (store.capacity / store.min_charge) as usize {
             fs::unlinkat(root, name, AtFlags::empty())?;
             continue;
         }
-        let size = (s.st_size as u64).max(MIN_CHARGE);
+        let size = (s.st_size as u64).max(store.min_charge);
         used += size;
         files.push((s.st_mtime, s.st_mtime_nsec, name.to_owned(), size));
     }
-    if used > CAPACITY * 3 / 4 {
+    if used > store.capacity * 3 / 4 {
         files.sort_unstable();
         for (_, _, name, size) in files {
             fs::unlinkat(root, name.as_str(), AtFlags::empty())?;
             used -= size;
-            if used <= CAPACITY * 3 / 4 {
+            if used <= store.capacity * 3 / 4 {
                 break;
             }
         }
     }
-    Ok(CAPACITY - used)
+    Ok(store.capacity - used)
 }
 
 #[cfg(test)]
@@ -259,6 +392,41 @@ mod tests {
         fn drop(&mut self) {
             stdfs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn playlist_files_bind_account_revision_and_kind_without_expiring_absence() {
+        use ArtworkKind::*;
+        let f = Fixture::new();
+        let key = |scope, revision, kind| PlaylistFile::new(scope, "list", revision, kind);
+        let cover = key("alice", 1, Cover);
+        let banner = key("alice", 1, Banner);
+        cover.write_at(f.root(), b"image", || true).unwrap();
+        banner.write_at(f.root(), b"", || true).unwrap();
+        for file in [&cover, &banner] {
+            File::open(f.0.join(&file.name))
+                .unwrap()
+                .set_modified(UNIX_EPOCH)
+                .unwrap();
+        }
+        assert_eq!(
+            sweep(&f.root(), now(), &PLAYLISTS).unwrap(),
+            PLAYLISTS.capacity - 2 * PLAYLISTS.min_charge
+        );
+        assert_eq!(cover.read_at(&f.root()).unwrap(), b"image");
+        assert_eq!(banner.read_at(&f.root()).unwrap(), b"");
+        for kind in [Cover, Banner] {
+            assert!(key("alice", 2, kind).read_at(&f.root()).is_none());
+            assert!(key("bob", 1, kind).read_at(&f.root()).is_none());
+        }
+        let fresh = key("alice", 2, Cover);
+        fresh.write_at(f.root(), b"new", || true).unwrap();
+        assert!(cover.write_at(f.root(), b"late", || false).is_err());
+        assert!(cover.read_at(&f.root()).is_none());
+        assert_eq!(fresh.read_at(&f.root()).unwrap(), b"new");
+        stdfs::write(f.0.join(&fresh.name), [0; 32]).unwrap();
+        assert!(fresh.read_at(&f.root()).is_none());
+        assert_eq!(stdfs::read_dir(&f.0).unwrap().count(), 2);
     }
 
     #[test]
@@ -341,7 +509,7 @@ mod tests {
             file.set_len(MAX_BODY as u64).unwrap();
             file.set_modified(base + Duration::from_secs(i)).unwrap();
         }
-        assert_eq!(sweep(&f.root(), now()).unwrap(), CAPACITY / 4);
+        assert_eq!(sweep(&f.root(), now(), &CATALOG).unwrap(), CAPACITY / 4);
         assert!(!path.exists());
         for i in 0..count {
             assert_eq!(f.0.join(format!("{i:064x}")).exists(), i >= count / 4);

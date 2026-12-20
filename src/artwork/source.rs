@@ -25,7 +25,7 @@ const UNAVAILABLE: ApiError = ApiError {
 // job, not the waiter. Never hold a decode permit across a network request.
 static DECODES: Semaphore = Semaphore::const_new(2);
 
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ApiError> {
     let permit = DECODES.acquire().await.map_err(|_| UNAVAILABLE)?;

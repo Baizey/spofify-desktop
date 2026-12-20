@@ -4,6 +4,8 @@
 
 #[path = "artwork/disk.rs"]
 mod disk;
+#[path = "artwork/playlist.rs"]
+mod playlist;
 #[path = "artwork/source.rs"]
 mod source;
 pub(crate) use source::{player, saved_fallback};
@@ -166,8 +168,12 @@ pub(crate) fn install(
         pending: Arc::default(),
     };
     let reader = requests.clone();
+    let window = ui.as_weak();
     let worker = Worker::start("desktop-catalog-artwork", move || async move {
-        run(access, reader, |update| publisher.post(update), fetch).await;
+        tokio::join!(
+            playlist::run(window, access.clone(), reader.clone()),
+            run(access, reader, |update| publisher.post(update), fetch),
+        );
     });
     (
         art,
@@ -521,11 +527,15 @@ async fn fetch(account: &Account, key: Key, albums: &source::Albums) -> Option<C
 }
 
 fn thumbnail(art: media::Artwork) -> Pixels {
+    resize(art, THUMBNAIL)
+}
+
+fn resize(art: media::Artwork, side: u32) -> Pixels {
     let image =
         RgbaImage::from_raw(art.width, art.height, art.rgba).expect("decoded RGBA dimensions");
-    let thumb = if art.width > THUMBNAIL || art.height > THUMBNAIL {
+    let thumb = if art.width > side || art.height > side {
         DynamicImage::ImageRgba8(image)
-            .thumbnail(THUMBNAIL, THUMBNAIL)
+            .thumbnail(side, side)
             .into_rgba8()
     } else {
         image
