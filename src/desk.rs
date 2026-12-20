@@ -4519,7 +4519,7 @@ mod tests {
         let snapshot = || {
             PersonalUpdate::Snapshot(Snapshot {
                 playlists: Vec::new(),
-                recent: Vec::new(),
+                ..Default::default()
             })
         };
         hub.begin(1, 2);
@@ -4567,7 +4567,7 @@ mod tests {
         let snapshot = || {
             PersonalUpdate::Snapshot(Snapshot {
                 playlists: Vec::new(),
-                recent: Vec::new(),
+                ..Default::default()
             })
         };
         hub.receive(1, 2, snapshot()).unwrap();
@@ -5152,7 +5152,7 @@ mod tests {
             17,
             PersonalUpdate::Snapshot(Snapshot {
                 playlists: vec![manual],
-                recent: vec![],
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -5957,7 +5957,7 @@ mod tests {
             17,
             PersonalUpdate::Snapshot(Snapshot {
                 playlists: vec![editable_playlist()],
-                recent: vec![],
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -6426,7 +6426,7 @@ mod tests {
             17,
             PersonalUpdate::Snapshot(Snapshot {
                 playlists: vec![summary.clone()],
-                recent: vec![],
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -6523,7 +6523,7 @@ mod tests {
             18,
             PersonalUpdate::Snapshot(Snapshot {
                 playlists: vec![summary],
-                recent: vec![],
+                ..Default::default()
             }),
         )
         .unwrap();
