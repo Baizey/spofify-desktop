@@ -1,4 +1,4 @@
-//! Opt in with scripts/acceptance/playlist_parity.py --playlist-mix-revision <Go SHA>.
+//! Opt in with scripts/acceptance/playlist_parity.py --playlist-mix.
 use super::*;
 use crate::{
     personal::{LayoutRow, PlaylistLayout},
@@ -90,7 +90,7 @@ async fn report_play(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires scripts/acceptance/playlist_parity.py --playlist-mix-revision and Go --parity"]
+#[ignore = "requires scripts/acceptance/playlist_parity.py --playlist-mix and Go --parity"]
 async fn real_go_playlist_mix() {
     let ready = parity_fixture();
     let hub = PersonalHub::default();
