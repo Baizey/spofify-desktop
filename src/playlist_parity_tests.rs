@@ -20,6 +20,9 @@ use crate::{
     socket::{self, EventKind, Socket},
 };
 
+#[path = "personal_layout_go_tests.rs"]
+mod playlist_mix;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Account {
@@ -143,13 +146,22 @@ async fn connect(
     access: &Access,
     hub: &PersonalHub,
 ) -> (Socket, socket::Generation, socket::Snapshot) {
+    connect_device(access, hub, "desktop-parity-synthetic", true).await
+}
+
+async fn connect_device(
+    access: &Access,
+    hub: &PersonalHub,
+    device_id: &str,
+    can_play: bool,
+) -> (Socket, socket::Generation, socket::Snapshot) {
     let mut peer = socket::spawn(
         access.api.clone(),
         access.session.clone(),
         socket::DeviceIdentity {
-            device_id: "desktop-parity-synthetic".into(),
+            device_id: device_id.into(),
             name: "Desktop parity".into(),
-            can_play: true,
+            can_play,
         },
     )
     .expect("spawn production account socket");
@@ -433,9 +445,7 @@ async fn real_go_offline_track_content() {
     assert_eq!(store.list(&access.api, &access.session).unwrap().len(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires scripts/acceptance/playlist_parity.py and a real Go --parity fixture"]
-async fn real_go_playlist_parity() {
+fn parity_fixture() -> Ready {
     let ready: Ready =
         serde_json::from_str(&std::env::var("SPOFIFY_PLAYLIST_PARITY_FIXTURE").unwrap()).unwrap();
     assert!(
@@ -450,6 +460,13 @@ async fn real_go_playlist_parity() {
         std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap()),
         private.join("data")
     );
+    ready
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires scripts/acceptance/playlist_parity.py and a real Go --parity fixture"]
+async fn real_go_playlist_parity() {
+    let ready = parity_fixture();
     let hub = PersonalHub::default();
     let access = login(&ready.origin, &ready.account, &hub).await;
     let epoch = Arc::new(access.epoch.into());

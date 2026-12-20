@@ -246,6 +246,14 @@ impl Cache {
         sort_summaries(known);
     }
 
+    pub fn sync_organization(&mut self, accepted: &Snapshot) {
+        let cached = self.snapshot_mut();
+        cached.layout.clone_from(&accepted.layout);
+        cached
+            .playlist_played_at
+            .clone_from(&accepted.playlist_played_at);
+    }
+
     pub fn sync_recent(&mut self, recent: &[HistoryEntry]) {
         let unmatched = |local: &HistoryEntry| !recent.iter().any(|entry| same_event(entry, local));
         if self.local_recent.iter().any(|local| !unmatched(local)) {
@@ -321,7 +329,9 @@ impl Cache {
         if self.history_recent.clear != clear {
             self.history_recent.items = None;
             if let Some(snapshot) = &mut self.snapshot {
-                Arc::make_mut(snapshot).recent.clear();
+                let snapshot = Arc::make_mut(snapshot);
+                snapshot.recent.clear();
+                snapshot.playlist_played_at.clear();
             }
             self.history_recent.clear = clear;
         }
@@ -387,6 +397,13 @@ impl Scope {
                 Some(uuid::Uuid::new_v4().to_string())
             }
         };
+        if let Some(snapshot) = &mut cache.snapshot {
+            let snapshot = Arc::make_mut(snapshot);
+            if !snapshot.layout.valid_projection() {
+                snapshot.layout = Default::default();
+            }
+            snapshot.retain_listed();
+        }
         cache.fence_history(clear);
         cache
     }

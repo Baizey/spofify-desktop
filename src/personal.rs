@@ -25,8 +25,8 @@ const MAX_DETAILS: usize = 8;
 // detail can exceed this budget without truncating rows.
 const DETAIL_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Inner payload of `{"type":"personal","command":…}`. No account, client
-/// revision, request ID or ACK. `MoveEntry.after == ""` explicitly means first.
+/// Inner payload of `{"type":"personal","command":…}`. No account, request
+/// ID or ACK. Only layout replacement carries an expected revision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(
     tag = "type",
@@ -70,6 +70,9 @@ pub enum Command {
     SetPlaylistRules {
         playlist_id: String,
         definition: RuleDefinition,
+    },
+    SetPlaylistLayout {
+        layout: PlaylistLayout,
     },
     AddEntry {
         playlist_id: String,
@@ -163,15 +166,108 @@ impl Command {
                     && entry_id != after
                     && (after.is_empty() || id_ok(after))
             }
+            Self::SetPlaylistLayout { layout } => {
+                layout.revision < crate::socket::MAX_SAFE_INTEGER && layout.valid()
+            }
             Self::ClearHistory => true,
         }
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// A partial preorder, not an authority for playlist identity or metadata.
+/// Zero means uninitialized on read and create-only on write.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlaylistLayout {
+    pub revision: u64,
+    pub rows: Vec<LayoutRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayoutRow {
+    pub key: String,
+    pub depth: usize,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub name: Option<String>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    de: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
+}
+
+impl PlaylistLayout {
+    pub fn valid(&self) -> bool {
+        const MAX_FOLDERS: usize = 100;
+        if self.revision > crate::socket::MAX_SAFE_INTEGER
+            || self.rows.len() > MAX_FOLDERS + MAX_PLAYLISTS
+        {
+            return false;
+        }
+        let mut keys = HashSet::new();
+        let mut folders = 0;
+        let mut next_depth = 0;
+        for row in &self.rows {
+            if row.depth > 32 || row.depth > next_depth || !keys.insert(&row.key) {
+                return false;
+            }
+            next_depth = row.depth;
+            if let Some(name) = &row.name {
+                if !row
+                    .key
+                    .strip_prefix("f:")
+                    .is_some_and(|id| crate::storage::hex_id(id, 32))
+                    || name.is_empty()
+                    || name.trim() != name
+                    || name.chars().count() > 60
+                    || name.chars().any(char::is_control)
+                {
+                    return false;
+                }
+                folders += 1;
+                next_depth += 1;
+            } else if !row.key.strip_prefix("p:").is_some_and(id_ok) {
+                return false;
+            }
+        }
+        folders <= MAX_FOLDERS && self.rows.len() - folders <= MAX_PLAYLISTS
+    }
+
+    pub(crate) fn valid_projection(&self) -> bool {
+        (self.revision != 0 || self.rows.is_empty()) && self.valid()
+    }
+}
+
+fn valid_played_at(played: &HashMap<String, u64>) -> bool {
+    played.len() <= MAX_PLAYLISTS && played.keys().all(|id| id_ok(id))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub playlists: Vec<PlaylistSummary>,
     pub recent: Vec<HistoryEntry>,
+    #[serde(default)]
+    pub layout: PlaylistLayout,
+    #[serde(default)]
+    pub playlist_played_at: HashMap<String, u64>,
+}
+
+impl Snapshot {
+    /// A missing playlist is a leaf. Dropping it never reparents another row.
+    pub(crate) fn retain_listed(&mut self) {
+        let listed = |id: &str| self.playlists.iter().any(|p| p.id == id);
+        self.layout
+            .rows
+            .retain(|row| row.key.strip_prefix("p:").is_none_or(listed));
+        self.playlist_played_at.retain(|id, _| listed(id));
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -207,6 +303,8 @@ pub struct Change {
     pub deleted: Option<String>,
     pub entries: Option<EntryChange>,
     pub recent: Option<RecentChange>,
+    pub layout: Option<PlaylistLayout>,
+    pub playlist_played_at: Option<HashMap<String, u64>>,
     pub rows_invalid: bool,
 }
 
@@ -297,9 +395,14 @@ struct WireMissing {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct WireSnapshot {
     playlists: Vec<PlaylistSummary>,
     recent: Vec<WireHistory>,
+    #[serde(default)]
+    layout: PlaylistLayout,
+    #[serde(default)]
+    playlist_played_at: HashMap<String, u64>,
 }
 
 #[derive(Deserialize)]
@@ -319,6 +422,10 @@ struct WireChange {
     deleted: Option<String>,
     entries: Option<WireEntryChange>,
     recent: Option<WireRecentChange>,
+    #[serde(default, deserialize_with = "present")]
+    layout: Option<PlaylistLayout>,
+    #[serde(default, deserialize_with = "present")]
+    playlist_played_at: Option<HashMap<String, u64>>,
     #[serde(default)]
     rows_invalid: bool,
 }
@@ -358,6 +465,8 @@ impl<'de> Deserialize<'de> for Update {
             wire.unavailable,
         ) {
             (Some(s), None, None, None, None) => Ok(Self::Snapshot(Snapshot {
+                layout: s.layout,
+                playlist_played_at: s.playlist_played_at,
                 playlists: s
                     .playlists
                     .into_iter()
@@ -420,6 +529,8 @@ impl<'de> Deserialize<'de> for Update {
                     deleted: d.deleted,
                     entries,
                     recent,
+                    layout: d.layout,
+                    playlist_played_at: d.playlist_played_at,
                     rows_invalid: d.rows_invalid,
                 }))
             }
@@ -615,6 +726,14 @@ impl Replica {
         let allowed = match &command {
             Command::SyncPlaylist { .. } => false,
             Command::CreatePlaylist { .. } | Command::ClearHistory => true,
+            Command::SetPlaylistLayout { layout } => {
+                layout.revision == snapshot.layout.revision
+                    && layout.rows.iter().all(|row| {
+                        row.key
+                            .strip_prefix("p:")
+                            .is_none_or(|id| listed(id).is_some())
+                    })
+            }
             Command::RenamePlaylist { playlist_id, .. } => {
                 listed(playlist_id).is_some_and(|p| p.capabilities.edit_metadata)
             }
@@ -1029,6 +1148,8 @@ impl Replica {
             || s.recent.len() > MAX_RECENT
             || !unique_ids(s.playlists.iter().map(|p| p.id.as_str()))
             || !unique_recent(&s.recent)
+            || !s.layout.valid_projection()
+            || !valid_played_at(&s.playlist_played_at)
             || self.ready
                 && s.playlists.iter().any(|p| {
                     self.summary(&p.id)
@@ -1037,6 +1158,7 @@ impl Replica {
         {
             return Err(PersonalError);
         }
+        s.retain_listed();
         let previous = self.snapshot.as_ref();
         let compatible =
             |id: &str, staged: Option<&Retained>, observed: Option<&PlaylistSummary>| {
@@ -1297,11 +1419,9 @@ impl Replica {
     }
 
     fn delete_playlist(&mut self, id: &str) {
-        self.snapshot
-            .as_mut()
-            .expect("ready snapshot")
-            .playlists
-            .retain(|p| p.id != id);
+        let snapshot = self.snapshot.as_mut().expect("ready snapshot");
+        snapshot.playlists.retain(|p| p.id != id);
+        snapshot.retain_listed();
         self.details.retain(|d| d.playlist.summary.id != id);
         self.rules.remove(id);
         self.background.remove(id);
@@ -1328,6 +1448,14 @@ impl Replica {
     ) -> Result<Option<Command>, PersonalError> {
         let snapshot = self.snapshot.as_ref().expect("ready snapshot");
         if d.deleted.as_deref().is_some_and(|id| !id_ok(id))
+            || d.layout.as_ref().is_some_and(|layout| {
+                !layout.valid_projection()
+                    || layout.revision < snapshot.layout.revision
+                    || layout.revision == snapshot.layout.revision && layout != &snapshot.layout
+            })
+            || d.playlist_played_at
+                .as_ref()
+                .is_some_and(|played| !valid_played_at(played))
             || d.playlist.is_none() && (d.entries.is_some() || d.rows_invalid)
             || d.playlist.as_ref().is_some_and(|p| {
                 !id_ok(&p.id)
@@ -1351,13 +1479,25 @@ impl Replica {
             .recent
             .map(|e| apply_recent(&snapshot.recent, e))
             .transpose()?;
+        if let Some(id) = d.deleted {
+            self.delete_playlist(&id);
+            accept(AcceptedPlaylist::Deleted(&id));
+        }
         let snapshot = self.snapshot.as_mut().expect("ready snapshot");
         if let Some(recent) = recent {
             snapshot.recent = recent;
         }
-        if let Some(id) = d.deleted {
-            self.delete_playlist(&id);
-            accept(AcceptedPlaylist::Deleted(&id));
+        if let Some(p) = &d.playlist {
+            replace_summary(&mut snapshot.playlists, p.clone());
+        }
+        if d.layout.is_some() || d.playlist_played_at.is_some() {
+            if let Some(layout) = d.layout {
+                snapshot.layout = layout;
+            }
+            if let Some(played) = d.playlist_played_at {
+                snapshot.playlist_played_at = played;
+            }
+            snapshot.retain_listed();
         }
         let Some(p) = d.playlist else {
             return Ok(None);
@@ -1366,10 +1506,6 @@ impl Replica {
             self.observed = Some(p.clone());
             self.unavailable = false;
         }
-        replace_summary(
-            &mut self.snapshot.as_mut().expect("ready snapshot").playlists,
-            p.clone(),
-        );
         let id = p.id.clone();
         if artwork_only {
             if self.desired.as_deref() == Some(&id)
