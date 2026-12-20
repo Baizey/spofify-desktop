@@ -10,12 +10,12 @@ export global ActionCopy {
             : action == "rules" ? "Edit rules" : action == "delete" ? "Delete" : action == "new-manual" ? "New playlist"
             : action == "new-rules" ? "New rules playlist" : action == "new-folder" ? "New folder"
             : action == "subfolder" ? "New subfolder" : action == "rename-folder" ? "Rename folder"
-            : action == "dissolve" ? "Dissolve folder" : action == "move-to" ? "Move to…"
+            : action == "dissolve" ? "Dissolve folder"
             : action == "order" ? "Edit order" : action == "reorder" ? "Reorder" : action == "undo-layout" ? "Undo sidebar change" : action;
     }
     public pure function mark(action: string) -> string {
         return action == "undo-pin" ? "undo" : action == "play" ? "▶" : action == "queue" ? "≡" : action == "add" ? "+" : action == "save" || self.offline-toggle(action) ? "↓"
-            : action == "new-folder" || action == "subfolder" || action == "move-to" ? "folder"
+            : action == "new-folder" || action == "subfolder" ? "folder"
             : action == "reorder" || action == "order" ? "≡" : action == "rename-folder" || action == "rename" ? "rename" : action == "undo-layout" ? "←"
             : action == "remove" || action == "delete" || action == "dissolve" ? "−"
             : action == "album" || action == "open-album" ? "◎"
@@ -32,6 +32,8 @@ export global ActionCopy {
 export component OverflowMenu inherits Rectangle {
     in property <[string]> actions;
     in property <string> text;
+    in property <string> checked-action;
+    in property <bool> accent;
     in property <string> label: "More actions";
     in property <string> open-label: label;
     in property <string> closed-icon: "···";
@@ -52,7 +54,9 @@ export component OverflowMenu inherits Rectangle {
     callback scrolled(length);
     callback focused();
     callback trigger-focus-changed(bool);
-    in property <bool> context-only;
+    in property <bool> beside-row;
+    in property <bool> reveal-trigger: true;
+    out property <bool> trigger-shown: trigger.visible && (root.reveal-trigger || trigger.has-focus || menu.is-open);
     public function take-focus() { if root.visible && trigger.visible { trigger.take-focus(); } }
     public function open-menu() -> bool {
         if !root.visible || root.actions.length == 0 { return false; }
@@ -80,10 +84,13 @@ export component OverflowMenu inherits Rectangle {
 
     trigger := Action {
         width: parent.width; height: parent.height;
-        visible: !root.context-only && root.actions.length > 0;
+        visible: root.actions.length > 0;
+        // Hover-only triggers must remain reachable by Tab and visible while open.
+        opacity: root.trigger-shown ? 1 : 0; pointer-enabled: root.trigger-shown;
         enabled: self.visible; click-scope: root.context-key;
         text: root.text; icon: menu.is-open ? root.open-icon : root.closed-icon;
         quiet: root.text == ""; selected: menu.is-open;
+        secondary-ink: root.accent ? Theme.primary : Theme.text;
         accessible-label: menu.is-open ? root.open-label : root.label;
         accessible-expanded: menu.is-open;
         changed has-focus => { if self.has-focus { root.focused(); } }
@@ -100,8 +107,8 @@ export component OverflowMenu inherits Rectangle {
         y: root.wheel-scroll ? -root.anchor-y : panel-y;
         width: root.wheel-scroll ? root.scroll-window-width : root.menu-width;
         height: root.wheel-scroll ? root.window-height : items.preferred-height;
-        property <length> panel-x: root.align-menu-left ? 0px : root.width - root.menu-width;
-        property <length> panel-y: root.context-only && root.window-height > 0px
+        property <length> panel-x: root.beside-row ? root.width : root.align-menu-left ? 0px : root.width - root.menu-width;
+        property <length> panel-y: root.beside-row && root.window-height > 0px
             ? clamp(root.anchor-y, 4px, max(4px, root.window-height - items.preferred-height - 4px)) - root.anchor-y
             : self.open-above ? -items.preferred-height - 4px : root.height + 4px;
         property <bool> open-above: root.window-height > 0px
@@ -158,12 +165,12 @@ export component OverflowMenu inherits Rectangle {
                         border-width: self.selected && keys.has-focus ? 2px : 0px;
                         border-color: Theme.tertiary;
                         accessible-label: self.text + (root.item-context == "" ? "" : " · " + root.item-context);
-                        accessible-checkable: ActionCopy.offline-toggle(op) && op != "undo-pin";
-                        accessible-checked: op == "unpin-playlist";
+                        accessible-checkable: root.checked-action != "" || (ActionCopy.offline-toggle(op) && op != "undo-pin");
+                        accessible-checked: op == root.checked-action || op == "unpin-playlist";
                         changed has-hover => { if self.has-hover { menu.highlighted = i; } }
                         clicked => { menu.choose(op); }
                     }
-                    if op == "unpin-playlist": Text {
+                    if op == root.checked-action || op == "unpin-playlist": Text {
                         x: parent.width - 27px; y: parent.height - root.item-height;
                         width: 20px; height: root.item-height;
                         text: "✓"; color: Theme.primary; vertical-alignment: center;

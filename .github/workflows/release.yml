@@ -69,7 +69,8 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/desktop_release.py stamp "$VERSION"
-          cargo +stable test --locked
+          # Match the native Linux test job for the generated Slint previews.
+          cargo +stable test --locked --jobs 1
           dbus-run-session -- cargo +stable test --locked mpris::tests::desktop_controller_round_trip -- --ignored
           cargo +stable build --locked --release
       - name: Package and smoke-test the installer

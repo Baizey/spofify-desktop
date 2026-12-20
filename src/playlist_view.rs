@@ -74,7 +74,7 @@ fn cover_seed(id: &str) -> i32 {
     i32::from(digest(&SHA256, id.as_bytes()).as_ref()[0])
 }
 
-// Nested items use shorter rows. Painting, focus reveal, drag insertion and
+// Folders use shorter rows. Painting, focus reveal, drag insertion and
 // keyboard moves must all agree on the same row and subtree boundaries.
 fn rail_slots(rows: ModelRc<RailPlaylist>, compact: bool) -> ModelRc<RailSlot> {
     let mut slots: Vec<RailSlot> = Vec::with_capacity(rows.row_count());
@@ -92,10 +92,8 @@ fn rail_slots(rows: ModelRc<RailPlaylist>, compact: bool) -> ModelRc<RailSlot> {
             36.
         } else if row.folder {
             44.
-        } else if row.depth > 0 {
-            48.
         } else {
-            56.
+            51.
         };
         slots.push(RailSlot {
             top,
@@ -125,7 +123,10 @@ fn rail_moves(rows: ModelRc<RailPlaylist>, slots: ModelRc<RailSlot>, source: i32
         index,
         placement: placement.into(),
     };
-    stops.push(drop(-1, "root"));
+    // Root and inside append. A same-parent move must instead name a gap.
+    if lifted.owner >= 0 {
+        stops.push(drop(-1, "root"));
+    }
     for (i, row) in rows.iter().enumerate() {
         let i = i as i32;
         if i > source && i <= lifted.last {
@@ -145,7 +146,7 @@ fn rail_moves(rows: ModelRc<RailPlaylist>, slots: ModelRc<RailSlot>, source: i32
             if last.get(depth) != Some(&source) {
                 stops.push(drop(i, "before"));
             }
-            if row.folder {
+            if row.folder && i != lifted.owner {
                 stops.push(drop(i, "inside"));
             }
         }
@@ -264,6 +265,32 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_placement_never_offers_append_to_the_current_parent() {
+        for nested in [false, true] {
+            let mut rows = vec![RailPlaylist::default(); 3];
+            if nested {
+                rows[0].folder = true;
+                rows[1].depth = 1;
+                rows[2].depth = 1;
+            }
+            let rows = ModelRc::new(slint::VecModel::from(rows));
+            let slots = rail_slots(rows.clone(), false);
+            let moves = rail_moves(rows, slots, 1);
+            let targets: Vec<_> = moves
+                .stops
+                .iter()
+                .map(|s| (s.index, s.placement.to_string()))
+                .collect();
+            // Home for a root sibling, or Up for the first child, goes before A.
+            assert_eq!(moves.start, if nested { 2 } else { 1 });
+            assert_eq!(targets[moves.start as usize - 1], (0, "before".into()));
+            assert_eq!(targets.contains(&(-1, "root".into())), nested);
+            assert!(!targets.contains(&(0, "inside".into())));
+            assert!(targets.contains(&(2, "after".into())));
+        }
+    }
+
+    #[test]
     fn keyboard_placement_skips_lifted_descendants_and_ends_after_the_root_folder() {
         let rows = ModelRc::new(slint::VecModel::from(
             [(0, true), (1, false), (0, true), (1, true), (2, false)]
@@ -282,7 +309,7 @@ mod tests {
             .iter()
             .map(|s| (s.index, s.placement.to_string()))
             .collect();
-        assert_eq!(moves.start, 1);
+        assert_eq!(moves.start, 0);
         assert!(!targets.iter().any(|(i, _)| *i == 1));
         assert!(targets.contains(&(3, "inside".into())));
         assert_eq!(targets.last(), Some(&(2, "after".into())));

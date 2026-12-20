@@ -2,7 +2,6 @@ import { ScrollView } from "std-widgets.slint";
 import { AccountAvatar, Action, Caption, Divider, Theme } from "theme.slint";
 import { Glyph } from "icon.slint";
 import { RailHistory, RailWeek } from "rail-history.slint";
-import { RailDestination } from "rail-dialog.slint";
 import { PlaylistRail, RailPlaylist } from "playlist-rail.slint";
 
 component RailAction inherits Action {
@@ -67,7 +66,9 @@ export component WorkspaceRail inherits Rectangle {
     in property <string> history-leaf;
     in property <RailWeek> week;
     in property <[RailPlaylist]> playlists;
-    in property <[RailDestination]> destinations;
+    in property <string> rail-account;
+    in property <string> playlist-order;
+    in property <bool> layout-editable;
     in property <string> layout-scope;
     in property <int> playlist-count;
     in property <bool> can-undo;
@@ -78,7 +79,7 @@ export component WorkspaceRail inherits Rectangle {
     callback edit-layout(string, string, string);
     callback history-changed(string);
     callback navigate(string);
-    public function cancel-grab() -> bool { return shelf.cancel(); }
+    public function cancel-grab() -> bool { return shelf.escape(); }
     public function restore-focus() {
         if settings.selected { settings.take-focus(); }
         else if root.active-playlist != "" || root.kind == "playlist" || root.kind == "playlist-manual" || root.kind == "playlist-rules" || root.kind == "picker" { shelf.take-focus(); }
@@ -126,7 +127,8 @@ export component WorkspaceRail inherits Rectangle {
         height: max(0px, footer.y - self.y); dense: root.dense;
         rows: root.playlists; count: root.playlist-count; active: root.active-playlist;
         online: root.can-create; undoable: root.can-undo; scope: root.layout-scope;
-        destinations: root.destinations; locked: root.locked; window-height: root.window-height;
+        account: root.rail-account; order: root.playlist-order; writable: root.layout-editable;
+        locked: root.locked; window-height: root.window-height;
         left-inset: root.left-inset; right-inset: root.right-inset;
         playlist-action(id, revision, op) => { root.playlist-action(id, revision, op); }
         edit(op, key, value) => { root.edit-layout(op, key, value); }

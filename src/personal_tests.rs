@@ -3,6 +3,8 @@ use serde_json::{Value, json};
 
 #[path = "personal_direct_tests.rs"]
 mod direct;
+#[path = "personal_layout_tests.rs"]
+mod layout;
 
 fn raw_summary(id: &str, count: usize, revision: u64) -> Value {
     json!({"id": id, "name":"My list", "description":"", "kind":"manual", "countState":"exact",

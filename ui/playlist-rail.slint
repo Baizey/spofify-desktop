@@ -1,8 +1,8 @@
 import { ScrollView } from "std-widgets.slint";
-import { Action, Caption, Cover, Divider, Theme } from "theme.slint";
+import { Action, Caption, Cover, Divider, Field, Theme } from "theme.slint";
 import { Glyph } from "icon.slint";
 import { OverflowMenu } from "overflow-menu.slint";
-import { RailDialog, RailDestination } from "rail-dialog.slint";
+import { RailDialog } from "rail-dialog.slint";
 import { PlaylistListIndicator, PlaylistListOffline, PlaylistOfflineMark } from "playlist-list-offline.slint";
 
 export struct PlaylistImage { id: string, cover: image, banner: image }
@@ -49,7 +49,7 @@ export global PlaylistArt {
 export struct RailPlaylist {
     key: string, id: string, title: string, count: string, revision: string,
     actions: [string], offline: PlaylistListOffline, depth: int, folder: bool,
-    expanded: bool, contains-active: bool, folder-path: string,
+    expanded: bool, contains-active: bool,
 }
 export struct RailSlot { top: length, pitch: length, last: int, owner: int }
 export struct RailDrop { index: int, placement: string }
@@ -66,6 +66,7 @@ component PlaylistLeaf inherits TouchArea {
     in property <bool> current;
     in property <bool> dense;
     in property <bool> lifted;
+    in property <length> lift-focus-y;
     in property <bool> destination;
     in property <bool> organizing;
     in property <bool> editable;
@@ -79,14 +80,16 @@ component PlaylistLeaf inherits TouchArea {
     callback focused();
     private property <length> indent: min(root.entry.depth, root.dense ? 3 : 4) * (root.dense ? 8px : 12px);
     private property <bool> with-count: !root.dense && root.entry.count != "" && !root.entry.folder;
-    private property <length> status-width: root.entry.folder ? 31px : root.entry.offline.mark == PlaylistOfflineMark.None
+    private property <length> status-width: root.entry.folder ? 6px + root.entry.count.character-count * 7px : root.entry.offline.mark == PlaylistOfflineMark.None
         ? 0px : root.entry.offline.percent == "" ? 18px : 34px;
     private property <color> ink: root.current || root.destination ? Theme.primary : Theme.text;
     private property <string> identity: root.scope + "|" + root.entry.key + "|" + root.entry.revision;
     private property <string> pressed-on;
     private property <string> previous;
+    private property <bool> previous-cover;
     private property <bool> double-ready;
     private property <bool> dragging;
+    private property <bool> held: root.pressed && root.pressed-on == root.identity && !root.dragging;
     private property <bool> pointer-focus;
     private property <bool> focused-by-key: keys.has-focus && !root.pointer-focus;
     private property <string> details: root.entry.folder ? root.entry.count + (root.entry.count == "1" ? " playlist" : " playlists")
@@ -103,6 +106,11 @@ component PlaylistLeaf inherits TouchArea {
     accessible-action-default => { if root.enabled { root.activate(); } }
     mouse-cursor: root.lifted ? MouseCursor.grabbing : MouseCursor.pointer;
     function activate() { root.activated(root.entry.folder ? "toggle" : "open"); }
+    // The row owns pointer capture even over Play, so pressing the art can
+    // become a full-row drag. Only a matching release may start playback.
+    pure function on-cover(x: length, y: length) -> bool {
+        return play.enabled && x >= play.x && x < play.x + play.width && y >= play.y && y < play.y + play.height;
+    }
     function take-focus() { root.pointer-focus = false; keys.focus(); root.focused(); }
     function context() { root.take-focus(); menu.open-menu(); }
     changed focus-request => { if self.enabled && self.focus-key == self.entry.key { self.take-focus(); } }
@@ -137,8 +145,11 @@ component PlaylistLeaf inherits TouchArea {
     }
     clicked => {
         if root.dragging || root.pressed-on != root.identity { return; }
-        root.double-ready = root.previous == root.identity;
-        root.previous = root.identity;
+        let cover = root.on-cover(root.pressed-x, root.pressed-y);
+        root.double-ready = false;
+        if cover != root.on-cover(root.mouse-x, root.mouse-y) { return; }
+        root.double-ready = root.previous == root.identity && root.previous-cover == cover && (!cover || !open-tick.running);
+        root.previous = root.identity; root.previous-cover = cover;
         // Slint sends the second click before double-clicked. Defer by a single
         // tick so it cannot reopen the detail and invalidate its Play request.
         open-tick.running = true;
@@ -146,13 +157,21 @@ component PlaylistLeaf inherits TouchArea {
     double-clicked => {
         if !root.double-ready || root.dragging || root.pressed-on != root.identity { return; }
         open-tick.running = false; root.previous = "";
-        if !root.entry.folder { root.activated("play"); }
+        if !root.entry.folder && !root.previous-cover { root.activated("play"); }
     }
     open-tick := Timer {
         interval: 1ms; running: false;
-        triggered => { self.running = false; if root.enabled && root.previous == root.identity { root.activate(); } }
+        triggered => {
+            self.running = false;
+            if root.enabled && root.previous == root.identity {
+                if root.previous-cover { root.activated("play"); } else { root.activate(); }
+            }
+        }
     }
     keys := FocusScope {
+        // Slint drops focus on the next key event if this scope is fully
+        // clipped. Keep the receiver in view without moving the lifted row.
+        y: root.lifted ? root.lift-focus-y : 0px; height: parent.height;
         enabled: root.enabled; focus-on-click: false;
         focus-gained(reason) => {
             if reason == FocusReason.tab-navigation { root.pointer-focus = false; }
@@ -172,17 +191,28 @@ component PlaylistLeaf inherits TouchArea {
         width: 1px; height: parent.height; background: Theme.line;
     }
     face := Rectangle {
-        x: root.indent; y: 0px; height: parent.height; width: parent.width - self.x;
-        background: root.destination ? Theme.primary.with-alpha(0.20) : root.current ? Theme.primary.with-alpha(0.12)
-            : (root.has-hover && !root.organizing) || root.focused-by-key ? Theme.raised : transparent;
+        x: 0px; y: 0px; height: parent.height; width: parent.width;
+        background: root.held ? #a9f6e12b : root.destination ? Theme.primary.with-alpha(0.20) : root.current ? Theme.primary.with-alpha(0.12)
+            : (root.has-hover && !root.organizing) || root.focused-by-key || play.has-focus || menu.trigger-shown ? Theme.raised : transparent;
         border-radius: Theme.control-radius; opacity: root.lifted ? 0.55 : 1;
-        border-width: root.destination || root.focused-by-key ? 2px : 0px;
-        border-color: root.destination ? Theme.primary : Theme.tertiary;
-        property <length> pad: root.dense ? 4px : 6px;
-        property <length> side: root.dense ? 26px : root.entry.depth > 0 ? 34px : 40px;
+        border-width: root.held || root.destination || root.focused-by-key ? 2px : 0px;
+        border-color: root.held ? #9cf0d7b8 : root.destination ? Theme.primary : Theme.tertiary;
+        property <length> pad: root.indent + (root.dense ? 4px : 6px);
+        property <length> trail: menu.trigger-shown ? menu.x : face.width;
         if !root.entry.folder: Cover {
+            x: play.x; y: play.y; width: play.width; height: play.height; artwork: PlaylistArt.cover(root.entry.id);
+        }
+        play := Action {
             x: face.pad; y: (parent.height - self.height) / 2;
-            width: face.side; height: self.width; artwork: PlaylistArt.cover(root.entry.id);
+            width: root.dense ? 26px : 36px; height: self.width; min-width: 0px;
+            visible: !root.entry.folder; enabled: self.visible && root.enabled && !root.organizing;
+            pointer-enabled: false; quiet: true; icon: "▶"; glyph-size: root.dense ? 16px : 20px;
+            background: #0008; border-radius: self.height / 5;
+            opacity: self.has-focus || (root.has-hover && root.on-cover(root.mouse-x, root.mouse-y)) ? 1 : 0;
+            accessible-label: "Play " + root.entry.title;
+            changed has-focus => { if self.has-focus { root.focused(); } }
+            context-requested => { root.context(); return true; }
+            clicked => { root.activated("play"); }
         }
         if root.entry.folder: Path {
             x: face.pad; y: (parent.height - self.height) / 2; width: 12px; height: self.width;
@@ -192,13 +222,13 @@ component PlaylistLeaf inherits TouchArea {
         if root.entry.folder: Glyph {
             x: face.pad + (root.dense ? 15px : 20px); y: (parent.height - self.height) / 2;
             width: root.dense ? 16px : 19px; height: self.width;
-            ink: root.current || root.destination ? Theme.primary : Theme.tertiary;
+            ink: root.current || root.destination ? Theme.primary : #98d7c6;
             name: root.entry.expanded ? "folder-open" : "folder";
         }
         name := Text {
-            x: face.pad + (root.entry.folder ? (root.dense ? 36px : 47px) : face.side + (root.dense ? 6px : 8px));
+            x: face.pad + (root.entry.folder ? (root.dense ? 36px : 47px) : play.width + (root.dense ? 6px : 8px));
             y: 0px; height: parent.height - (root.with-count ? 16px : 0px);
-            width: max(0px, parent.width - self.x - root.status-width - 5px);
+            width: max(0px, face.trail - self.x - root.status-width - 5px);
             text: root.entry.title; font-size: root.dense ? 12px : 13px;
             font-weight: 600; color: root.ink; overflow: elide; vertical-alignment: center; accessible-role: none;
         }
@@ -207,26 +237,35 @@ component PlaylistLeaf inherits TouchArea {
             text: root.entry.count; font-size: 11px; accessible-role: none;
         }
         if root.entry.folder: Caption {
-            x: parent.width - self.width - face.pad; y: 0px; height: parent.height; width: root.status-width;
+            x: face.trail - self.width - 6px; y: 0px; height: parent.height; width: root.status-width;
             horizontal-alignment: right; text: root.entry.count; font-size: 11px; accessible-role: none;
         }
         if !root.entry.folder && root.status-width > 0px: PlaylistListIndicator {
-            x: parent.width - self.width - 4px; y: 0px; width: root.status-width; height: parent.height;
+            x: face.trail - self.width - 4px; y: 0px; width: root.status-width; height: parent.height;
             status: root.entry.offline;
         }
     }
     menu := OverflowMenu {
-        x: parent.width; y: 0px; width: 0px; height: parent.height; context-only: true;
+        x: parent.width - self.width; y: (parent.height - self.height) / 2;
+        width: root.dense ? 26px : 32px; height: self.width; beside-row: true;
+        reveal-trigger: root.has-hover || root.focused-by-key || play.has-focus;
         label: "Actions for " + root.entry.title; item-context: root.entry.title;
-        context-key: root.identity; actions: root.entry.actions;
-        window-height: root.window-height; align-menu-left: true;
-        action(op) => { if root.enabled { root.activated(op); } }
+        context-key: root.identity; actions: root.enabled && !root.organizing ? root.entry.actions : [];
+        window-height: root.window-height;
+        focused => { root.focused(); }
+        action(op) => {
+            if !root.enabled { return; }
+            if op == "reorder" { root.take-focus(); }
+            root.activated(op);
+        }
     }
 }
 
 export component PlaylistRail inherits Rectangle {
     in property <[RailPlaylist]> rows;
-    in property <[RailDestination]> destinations;
+    in property <string> account;
+    in property <string> order;
+    in property <bool> writable;
     in property <int> count;
     in property <string> scope;
     in property <string> active;
@@ -240,7 +279,11 @@ export component PlaylistRail inherits Rectangle {
     in-out property <bool> expanded: true;
     callback playlist-action(string, string, string);
     callback edit(string, string, string);
-    private property <bool> editable: root.scope != "" && !root.locked;
+    private property <bool> ready: root.scope != "" && !root.locked;
+    private property <bool> editable: root.ready && root.writable && root.online;
+    private property <bool> searching;
+    private property <string> facet;
+    private property <bool> movable: root.editable && root.order == "Custom order" && query.text == "" && root.facet == "";
     private property <[RailSlot]> slots: RailGeometry.layout(root.rows, root.dense);
     private property <int> source: -1;
     private property <int> target: -1;
@@ -254,31 +297,51 @@ export component PlaylistRail inherits Rectangle {
     private property <string> focus-key;
     private property <int> focus-serial;
     private property <string> restore;
-    private property <bool> active-move: root.source >= 0 && root.source < root.rows.length && root.editable && root.scope == root.captured;
-    private property <bool> show-create: root.online || root.editable;
-    out property <length> minimum: heading.height + list-gap + min(root.rows.length, 2) * (root.dense ? 36px : 56px);
+    private property <bool> active-move: root.source >= 0 && root.source < root.rows.length && root.movable && root.scope == root.captured;
+    private property <bool> show-create: root.online && !root.searching;
+    out property <length> minimum: list.y + min(root.rows.length, 2) * (root.dense ? 36px : 51px);
     private property <length> list-gap: root.dense ? 4px : 6px;
-    public function take-focus() { heading.take-focus(); }
+    private property <length> row-gap: 4px;
+    public function take-focus() { if root.searching { query.take-focus(); } else { heading.take-focus(); } }
+    function filter() {
+        root.cancel(); list.content-y = 0px;
+        root.edit("filter", root.facet, query.text);
+    }
+    function close-search() {
+        root.searching = false; query.text = ""; root.filter(); heading.take-focus();
+    }
+    public function escape() -> bool {
+        if root.keyboard { root.reveal(root.source); }
+        if root.cancel() { return true; }
+        if root.searching && query.show-focus { root.close-search(); return true; }
+        return false;
+    }
     public function cancel() -> bool {
         let was = root.source >= 0;
         root.source = -1; root.target = -1; root.where = ""; root.keyboard = false;
         return was;
     }
     changed active => { if self.active != "" { self.expanded = true; } }
+    changed account => { root.searching = false; query.text = ""; root.facet = ""; root.restore = ""; list.content-y = 0px; }
+    changed order => { root.cancel(); list.content-y = 0px; }
+    changed movable => { if !root.movable { root.cancel(); } }
     changed expanded => { root.cancel(); }
     changed rows => { root.cancel(); }
     changed locked => { root.cancel(); }
     changed dense => { root.cancel(); }
     changed scope => {
         root.cancel();
-        if root.editable && root.restore != "" { root.focus-key = root.restore; root.focus-serial += 1; root.restore = ""; }
+        if root.ready && root.restore != "" && (root.editable || !root.online) { root.focus-key = root.restore; root.focus-serial += 1; root.restore = ""; }
     }
     function reveal(index: int) {
         if index < 0 || index >= root.slots.length || list.visible-height <= 0px { return; }
         let slot = root.slots[index];
-        if slot.top < -list.content-y { list.content-y = -slot.top; }
-        else if slot.top + slot.pitch - 4px > -list.content-y + list.visible-height {
-            list.content-y = min(0px, list.visible-height - slot.top - slot.pitch + 4px);
+        // The insertion line is centered in the gap outside the row face.
+        let top = max(0px, slot.top - (root.keyboard && root.where == "before" ? root.row-gap : 0px));
+        let bottom = slot.top + slot.pitch - (root.keyboard && root.where == "after" ? 0px : root.row-gap);
+        if top < -list.content-y { list.content-y = -top; }
+        else if bottom > -list.content-y + list.visible-height {
+            list.content-y = min(0px, list.visible-height - bottom);
         }
     }
     function focus-row(index: int) {
@@ -286,13 +349,13 @@ export component PlaylistRail inherits Rectangle {
         root.focus-key = root.rows[index].key; root.focus-serial += 1; root.reveal(index);
     }
     function submit(op: string, key: string, value: string) {
-        if !root.editable { return; }
+        if !root.ready || (!root.editable && op != "toggle") { return; }
         root.restore = key;
         if op == "new-folder" { root.expanded = true; if key == "" { list.content-y = 0px; } }
         root.edit(op, key, value);
     }
     function begin(index: int, keyboard: bool) {
-        if !root.editable { return; }
+        if !root.movable { return; }
         root.source = index; root.target = index; root.where = "";
         root.captured = root.scope; root.keyboard = keyboard;
         if keyboard {
@@ -303,8 +366,8 @@ export component PlaylistRail inherits Rectangle {
     function command(index: int, op: string) {
         let row = root.rows[index];
         if op == "reorder" { root.begin(index, true); }
-        else if op == "subfolder" || op == "rename-folder" || op == "move-to" {
-            dialog.open(op == "subfolder" ? "new-folder" : op, row.key, row.title, row.folder-path);
+        else if op == "subfolder" || op == "rename-folder" || op == "dissolve" {
+            dialog.open(op == "subfolder" ? "new-folder" : op, row.key, row.title);
         } else if row.folder { root.submit(op, row.key, ""); }
         else { root.playlist-action(row.id, row.revision, op); }
     }
@@ -319,13 +382,20 @@ export component PlaylistRail inherits Rectangle {
     }
     function aim(index: int, op: string) {
         root.target = index;
-        root.where = index >= root.source && index <= root.slots[root.source].last ? "" : op;
+        let lifted = root.slots[root.source];
+        let same-parent = (op == "root" || op == "inside") && index == lifted.owner;
+        root.where = same-parent || (index >= root.source && index <= lifted.last) ? "" : op;
     }
     function track() {
         root.where = "";
         if !root.active-move || root.pointer-x < 0px || root.pointer-x >= root.width { return; }
         if root.pointer-y < 0px {
-            if root.pointer-y >= -list.y { root.aim(-1, "root"); }
+            // Only the heading files at root. Releasing over the cancel
+            // control, the facets or the toolbar must not perform a write.
+            let y = root.pointer-y + list.y;
+            if heading.visible && y >= 0px && y < heading.height && root.pointer-x >= heading.x && root.pointer-x < heading.x + heading.width {
+                root.aim(-1, "root");
+            }
             return;
         }
         if root.pointer-y >= list.visible-height { return; }
@@ -337,7 +407,7 @@ export component PlaylistRail inherits Rectangle {
         root.aim(i, root.rows[i].folder && at > 0.22 && at < 0.78 ? "inside" : at < 0.5 ? "before" : "after");
     }
     function key(index: int, event: KeyEvent) -> bool {
-        if !root.editable { return false; }
+        if !root.ready { return false; }
         if root.active-move {
             if event.text == Key.Escape || event.text == Key.Tab || event.text == Key.Backtab {
                 root.cancel(); return event.text == Key.Escape;
@@ -354,7 +424,7 @@ export component PlaylistRail inherits Rectangle {
             }
             return true;
         }
-        if event.text == Key.Space { if !event.repeat { root.begin(index, true); } return true; }
+        if root.movable && event.text == Key.Space { if !event.repeat { root.begin(index, true); } return true; }
         if event.modifiers.control && (event.text == "z" || event.text == "Z") && root.undoable {
             if !event.repeat { root.submit("undo-layout", "", ""); } return true;
         }
@@ -379,45 +449,101 @@ export component PlaylistRail inherits Rectangle {
         triggered => { list.scroll-by(root.pointer-y < 18px ? 9px : -9px); root.track(); }
     }
     heading := Action {
-        x: root.left-inset; y: 0px; width: root.width - self.x - root.right-inset - (root.show-create ? create.width + 4px : 0px);
-        height: root.dense ? 29px : 36px; leading: true; leading-inset: root.dense ? 3px : 5px;
-        icon: "playlist-list"; text: "Playlists"; min-width: 0px; quiet: true; label-font-size: root.dense ? 12px : 14px;
-        glyph-size: root.dense ? 14px : 18px; pointer-focus-visible: false;
-        enabled: !root.locked; accessible-expandable: true; accessible-expanded: root.expanded;
+        x: root.left-inset; y: 0px; width: search.x - self.x - 2px;
+        height: root.dense ? 30px : 38px; leading: true; leading-inset: root.dense ? 3px : 5px;
+        text: "Playlists"; min-width: 0px; quiet: true; label-font-size: root.dense ? 13px : 17px;
+        pointer-focus-visible: false; visible: !root.searching;
+        enabled: self.visible && !root.locked; accessible-expandable: true; accessible-expanded: root.expanded;
         selected: root.where == "root" || (!root.expanded && root.active != "");
-        accessible-label: "Playlists";
+        accessible-label: "Playlists"; accessible-description: root.count + (root.count == 1 ? " playlist" : " playlists");
         clicked => { root.expanded = !root.expanded; }
-        if !root.dense && root.count > 0: Caption {
-            x: 116px; y: 0px; width: max(0px, parent.width - self.x - 19px); height: parent.height;
-            font-size: 11px; text: root.count; accessible-role: none;
-        }
         Path {
             x: parent.width - 18px; y: (parent.height - 14px) / 2; width: 14px; height: 14px;
             viewbox-width: 14; viewbox-height: 14; stroke: Theme.subtle; stroke-width: 1.4px;
             commands: root.expanded ? "M2 5L7 10L12 5" : "M5 2L10 7L5 12";
         }
     }
+    query := Field {
+        x: root.left-inset; y: 0px; width: search.x - self.x - 2px; height: heading.height;
+        visible: root.searching; enabled: self.visible && !root.locked;
+        placeholder-text: "Filter"; field-label: "Filter playlists";
+        edited => { root.filter(); }
+    }
+    search := Action {
+        x: (root.show-create ? create.x : root.width - root.right-inset) - self.width;
+        y: 0px; width: root.dense ? 26px : 32px; height: heading.height; min-width: 0px;
+        quiet: true; icon: root.searching ? "×" : "⌕"; glyph-size: root.dense ? 16px : 18px;
+        enabled: root.ready; accessible-label: root.searching ? "Close filter" : "Filter playlists";
+        clicked => {
+            if root.searching { root.close-search(); }
+            else { root.cancel(); root.searching = true; root.expanded = true; query.take-focus(); }
+        }
+    }
     create := OverflowMenu {
-        x: root.width - root.right-inset - self.width; y: 0px; width: 26px; height: heading.height;
-        visible: root.show-create && !root.locked;
+        x: root.width - root.right-inset - self.width; y: 0px; width: search.width; height: heading.height;
+        visible: root.show-create && !root.locked; accent: true;
         closed-icon: "+"; label: "Create playlist"; align-menu-left: true; window-height: root.window-height;
         context-key: root.scope;
         actions: !root.editable ? ["new-manual", "new-rules"]
-            : root.online ? (root.undoable ? ["new-manual", "new-rules", "new-folder", "undo-layout"] : ["new-manual", "new-rules", "new-folder"])
-            : root.undoable ? ["new-folder", "undo-layout"] : ["new-folder"];
+            : root.undoable ? ["new-manual", "new-rules", "new-folder", "undo-layout"] : ["new-manual", "new-rules", "new-folder"];
         action(op) => {
-            if op == "new-folder" { dialog.open(op, "", "", ""); }
+            if op == "new-folder" { dialog.open(op, "", ""); }
             else if op == "undo-layout" { root.submit(op, "", ""); }
             else { root.playlist-action("", "", op); }
         }
     }
     dialog := RailDialog {
         x: 0px; y: 0px; width: 0px; height: 0px; window-height: root.window-height;
-        destinations: root.destinations; scope: root.scope;
+        scope: root.editable ? root.scope : "";
         submitted(op, key, value) => { root.submit(op, key, value); }
     }
+    facets := Rectangle {
+        x: root.left-inset; y: heading.height + root.list-gap;
+        width: root.width - self.x - root.right-inset; height: root.dense ? 26px : 30px;
+        visible: root.expanded;
+        HorizontalLayout {
+            width: parent.width; height: parent.height; spacing: root.dense ? 3px : 5px;
+            visible: !root.active-move;
+            for choice in ["All", "Saved", "Rules"]: Action {
+                property <string> kind: choice == "All" ? "" : choice;
+                text: choice; label-font-size: root.dense ? 10px : 12px;
+                width: (root.dense ? 40px : 51px) - (choice == "All" ? 11px : 0px); height: facets.height;
+                quiet: self.selected; selected: self.kind == root.facet;
+                enabled: root.ready && root.expanded && !root.active-move;
+                accessible-checkable: true; accessible-checked: self.selected;
+                clicked => { root.facet = self.kind; root.filter(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            OverflowMenu {
+                width: root.dense ? 26px : 32px; height: facets.height;
+                closed-icon: "sort"; label: "Sort by: " + root.order; checked-action: root.order;
+                align-menu-left: true; window-height: root.window-height; accent: root.order == "Custom order";
+                context-key: root.scope;
+                actions: root.ready && root.expanded && !root.active-move ? ["Name", "Recently played", "Custom order"] : [];
+                action(op) => { root.edit("sort", "", op); }
+            }
+        }
+        if root.active-move: Caption {
+            x: 4px; y: 0px; width: parent.width - 38px; height: parent.height;
+            text: root.where == "root" ? "Top level" : root.where == "" ? "Lifted: " + root.rows[root.source].title
+                : (root.where == "inside" ? "In " : root.where == "before" ? "Before " : "After ") + root.rows[root.target].title;
+            color: Theme.primary; accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+        }
+        if root.active-move: Action {
+            x: parent.width - self.width; y: 0px; width: 28px; min-width: 0px; height: parent.height;
+            icon: "×"; quiet: true; accessible-label: "Cancel reorder"; keyboard-focusable: false;
+            clicked => { root.cancel(); }
+        }
+    }
+    Divider {
+        x: 0px; y: facets.y + facets.height + root.list-gap; width: root.width; visible: root.expanded;
+    }
+    if root.expanded && root.rows.length == 0 && (root.facet != "" || query.text != ""): Caption {
+        x: root.left-inset; y: list.y; width: facets.width; height: 32px; text: "No matches";
+        accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
+    }
     list := ScrollView {
-        x: 0px; y: heading.height + root.list-gap; width: parent.width; height: max(0px, parent.height - self.y);
+        x: 0px; y: facets.y + facets.height + 2 * root.list-gap + 1px; width: parent.width; height: max(0px, parent.height - self.y);
         visible: root.expanded && root.rows.length > 0;
         accessible-role: AccessibleRole.list; accessible-label: "Playlists"; accessible-item-count: root.rows.length;
         horizontal-scrollbar-policy: always-off; mouse-drag-pan-enabled: false;
@@ -427,12 +553,13 @@ export component PlaylistRail inherits Rectangle {
         changed content-height => { self.scroll-by(0px); }
         changed visible-height => { self.scroll-by(0px); }
         for row[i] in root.rows: PlaylistLeaf {
-            x: root.left-inset; y: root.slots[i].top; height: root.slots[i].pitch - 4px;
+            x: root.left-inset; y: root.slots[i].top; height: root.slots[i].pitch - root.row-gap;
             width: list.visible-width - self.x - (list.content-height > list.visible-height ? 15px : root.right-inset);
             entry: row; scope: root.scope; current: row.folder ? row.contains-active && !row.expanded : root.active != "" && row.id == root.active;
-            enabled: list.visible && !root.locked; dense: root.dense; editable: root.editable;
+            enabled: list.visible && !root.locked; dense: root.dense; editable: root.movable;
             focus-request: root.focus-serial; focus-key: root.focus-key; window-height: root.window-height;
             lifted: root.active-move && i == root.source; organizing: root.active-move;
+            lift-focus-y: clamp(self.y, -list.content-y, -list.content-y + list.visible-height - self.height) - self.y;
             destination: root.active-move && root.target == i && root.where == "inside";
             focused => { root.reveal(i); }
             activated(op) => { root.command(i, op); }
@@ -448,7 +575,7 @@ export component PlaylistRail inherits Rectangle {
         if root.active-move && root.target >= 0 && (root.where == "before" || root.where == "after"): Rectangle {
             property <RailSlot> slot: root.slots[root.where == "before" ? root.target : root.slots[root.target].last];
             x: root.left-inset + min(4, root.rows[root.target].depth) * (root.dense ? 8px : 12px);
-            y: max(0px, self.slot.top + (root.where == "before" ? 0px : self.slot.pitch) - 3px);
+            y: max(0px, self.slot.top + (root.where == "before" ? 0px : self.slot.pitch) - (root.row-gap + self.height) / 2);
             width: list.visible-width - self.x - root.right-inset; height: 2px; background: Theme.primary; accessible-role: none;
         }
     }

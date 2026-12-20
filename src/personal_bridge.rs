@@ -161,6 +161,7 @@ struct State {
     // Dropped with this account epoch. Row authority and artwork have separate clocks.
     artwork: watch::Sender<HashMap<String, u64>>,
     history_revision: u64,
+    snapshot_serial: u64,
     cache_binding: Option<CacheBinding>,
     replica: Replica,
     quick: QuickAdd,
@@ -182,6 +183,7 @@ impl Default for State {
             cache: Cache::default(),
             artwork: watch::Sender::new(HashMap::new()),
             history_revision: 0,
+            snapshot_serial: 0,
             cache_binding: None,
             detail_attempts: HashMap::new(),
             account_attempt: None,
@@ -1063,8 +1065,18 @@ impl PersonalAccess {
             }
             Self::observed_in(&state, before, effect)
         });
+        let snapshot = state
+            .cache
+            .snapshot
+            .as_deref()
+            .filter(|_| current && state.cache_binding.as_ref().is_none_or(|b| b.local(epoch)));
         BrowseView {
             status: state.status,
+            layout: snapshot.map(|s| s.layout.clone()).unwrap_or_default(),
+            playlist_played_at: snapshot
+                .map(|s| s.playlist_played_at.clone())
+                .unwrap_or_default(),
+            snapshot_serial: state.snapshot_serial,
             live,
             detail_live,
             detail_nonready,
@@ -1196,6 +1208,10 @@ pub(crate) struct HistoryPlays {
 
 pub(crate) struct BrowseView {
     pub status: Status,
+    pub layout: crate::personal::PlaylistLayout,
+    pub playlist_played_at: HashMap<String, u64>,
+    /// A full snapshot can answer a refused CAS without changing the layout.
+    pub snapshot_serial: u64,
     pub page: Option<crate::pages::Page>,
     pub live: bool,
     pub detail_live: bool,
@@ -1418,12 +1434,15 @@ impl PersonalHub {
             }
             _ => false,
         };
-        // An artwork delta cannot confirm a write, advance a read deadline,
+        // These clocks do not confirm a content write, advance a read deadline,
         // reseed cached rows or retire a live playback/reorder admission.
-        let artwork_only = matches!(&update, PersonalUpdate::Change(change)
-            if change.deleted.is_none() && change.recent.is_none() && state.replica.artwork_only(change));
+        let organization = matches!(&update, PersonalUpdate::Change(change)
+            if change.layout.is_some() || change.playlist_played_at.is_some());
+        let metadata_only = matches!(&update, PersonalUpdate::Change(change)
+            if change.deleted.is_none() && change.recent.is_none()
+                && (state.replica.artwork_only(change) || organization && change.playlist.is_none()));
         let now = Instant::now();
-        if !artwork_only {
+        if !metadata_only {
             state.expire_quick_read(now);
         }
         if !snapshot && state.status.link != Link::Ready {
@@ -1476,7 +1495,7 @@ impl PersonalHub {
         } else {
             None
         };
-        if !artwork_only
+        if !metadata_only
             && state.cache_binding.is_some()
             && let PersonalUpdate::Change(change) = &update
             && let Some(detail) = change
@@ -1516,7 +1535,7 @@ impl PersonalHub {
             }
             cache.accept(event, part.then_some(at));
             cache_changed = true;
-            if artwork_only {
+            if metadata_only {
                 return;
             }
             quick.observe(event);
@@ -1526,11 +1545,19 @@ impl PersonalHub {
         });
         let result = match received {
             Ok(mut command) => {
-                if artwork_only {
+                if snapshot || organization || deleted.is_some() {
+                    cache.sync_organization(replica.snapshot().expect("accepted projection"));
+                }
+                if metadata_only {
                     if let Some(binding) = &state.cache_binding {
                         binding.writer.publish(&state.cache);
                     }
-                    state.publish_artwork();
+                    if cache_changed {
+                        state.publish_artwork();
+                    }
+                    if organization {
+                        self.0.signal();
+                    }
                     return Ok(None);
                 }
                 quick.observe_scoped(replica);
@@ -1541,6 +1568,7 @@ impl PersonalHub {
                         }
                     }
                     state.status.link = Link::Ready;
+                    state.snapshot_serial = state.snapshot_serial.wrapping_add(1);
                     state.cache.snapshot_at = at;
                     state.account_attempt = None;
                     if state.cache_binding.is_some() && !state.quick.searching() {
@@ -1867,6 +1895,11 @@ impl PersonalHub {
         let state = self.0.state.lock().expect("personal state");
         state.scoped(epoch, generation)
             && state.status.link == Link::Ready
+            && (!matches!(command, PersonalCommand::SetPlaylistLayout { .. })
+                || state
+                    .cache_binding
+                    .as_ref()
+                    .is_none_or(|b| b.network(epoch)))
             && if matches!(command, PersonalCommand::SyncPlaylist { .. }) {
                 state.replica.accepts_sync(command)
             } else {
@@ -1894,7 +1927,7 @@ mod tests {
         };
         PersonalUpdate::Snapshot(crate::personal::Snapshot {
             playlists: vec![part.summary],
-            recent: vec![],
+            ..Default::default()
         })
     }
 
@@ -2033,7 +2066,7 @@ mod tests {
         let snapshot = |playlists| {
             PersonalUpdate::Snapshot(Snapshot {
                 playlists,
-                recent: vec![],
+                ..Default::default()
             })
         };
         hub.begin(1, 2);
@@ -2094,7 +2127,7 @@ mod tests {
         })).unwrap();
         let snapshot = PersonalUpdate::Snapshot(crate::personal::Snapshot {
             playlists: vec![playlist],
-            recent: vec![],
+            ..Default::default()
         });
         let unavailable = json!({"unavailable":{"code":"PERSONAL_UNAVAILABLE"}});
         assert!(
@@ -2149,7 +2182,7 @@ mod tests {
             7,
             PersonalUpdate::Snapshot(Snapshot {
                 playlists: vec![playlist.clone()],
-                recent: vec![],
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -2245,7 +2278,7 @@ mod tests {
             };
             PersonalUpdate::Snapshot(Snapshot {
                 playlists: vec![p.summary.clone()],
-                recent: vec![],
+                ..Default::default()
             })
         };
         let copy = PersonalCommand::CopyPlaylist {
@@ -2406,7 +2439,7 @@ mod tests {
         let snapshot = |summary: &PlaylistSummary| {
             PersonalUpdate::Snapshot(Snapshot {
                 playlists: vec![part.summary.clone(), summary.clone()],
-                recent: vec![],
+                ..Default::default()
             })
         };
         hub.receive(1, 2, snapshot(&second.summary)).unwrap();

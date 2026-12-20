@@ -25,8 +25,7 @@ export { ApiTokens, TokenPage, TokenCopy, TokenRow, TokenForm, TokenLifetime }
 import { WorkspaceRail } from "workspace-parts.slint";
 import { RailPlaylist, PlaylistArt, PlaylistImage, RailGeometry, RailSlot, RailDrop, RailMoves } from "playlist-rail.slint";
 import { RailDay, RailWeek } from "rail-history.slint";
-import { RailDestination } from "rail-dialog.slint";
-export { RailPlaylist, PlaylistArt, PlaylistImage, RailGeometry, RailSlot, RailDrop, RailMoves, RailDay, RailWeek, RailDestination }
+export { RailPlaylist, PlaylistArt, PlaylistImage, RailGeometry, RailSlot, RailDrop, RailMoves, RailDay, RailWeek }
 import { HistoryCalendar, HistoryTopControls, RecentControls, PeriodGrid } from "history-calendar.slint";
 export { HistoryTopControls }
 import { SearchAddChoice, SearchAddPicker, SearchAddProgress, SearchAddRow } from "search-add.slint";
@@ -194,7 +193,9 @@ export component AppWindow inherits Window {
     private property <int> spotlight-end;
     in property <[RailPlaylist]> rail-playlists;
     in property <RailWeek> rail-week;
-    in property <[RailDestination]> rail-destinations;
+    in property <string> rail-account;
+    in property <string> rail-order: "Custom order";
+    in property <bool> rail-editable;
     in property <string> rail-scope;
     in property <int> rail-count;
     in property <bool> rail-undo;
@@ -842,7 +843,9 @@ export component AppWindow inherits Window {
                 kind: root.page-kind; account: root.account-label; compact: root.compact;
                 locked: root.editor-open || root.form-busy;
                 playlists: root.rail-playlists; week: root.rail-week; playlist-count: root.rail-count;
-                destinations: root.rail-destinations; layout-scope: root.rail-scope; can-undo: root.rail-undo;
+                rail-account: root.rail-account; playlist-order: root.rail-order;
+                layout-editable: root.rail-editable && !root.local-mode;
+                layout-scope: root.rail-scope; can-undo: root.rail-undo;
                 edit-layout(op, key, value) => {
                     if !self.locked { root.rail-edit(root.rail-scope, op, key, value); }
                 }

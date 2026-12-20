@@ -1,12 +1,6 @@
-import { ScrollView } from "std-widgets.slint";
 import { Action, Caption, Field, Theme } from "theme.slint";
-import { Glyph } from "icon.slint";
-
-// parent is the full key path including this folder, e.g. "f:1/f:2/" (root: "").
-export struct RailDestination { key: string, title: string, parent: string }
 
 export component RailDialog inherits Rectangle {
-    in property <[RailDestination]> destinations;
     in property <length> window-height;
     in property <string> scope;
     callback submitted(string, string, string);
@@ -14,18 +8,14 @@ export component RailDialog inherits Rectangle {
     property <string> operation;
     property <string> source;
     property <string> subject;
-    property <string> source-path;
-    property <bool> moving: root.operation == "move-to";
     property <length> anchor-y: self.absolute-position.y;
     changed scope => { if dialog.is-open { dialog.close(); } }
 
-    // Only folder moves supply a nonempty path.
-    public function open(op: string, key: string, title: string, path: string) {
+    public function open(op: string, key: string, title: string) {
         if dialog.is-open { dialog.close(); }
         root.operation = op;
         root.source = key;
         root.subject = title;
-        root.source-path = path;
         dialog.show();
     }
 
@@ -36,28 +26,17 @@ export component RailDialog inherits Rectangle {
         height: footer.y + footer.height + 14px;
         close-policy: close-on-click-outside;
         property <bool> creating: root.operation == "new-folder";
+        property <bool> dissolving: root.operation == "dissolve";
         property <bool> too-long: name.text.character-count > 60;
-        property <int> highlight: 0;
-        pure function current-parent(destination: RailDestination) -> bool {
-            return root.source-path == destination.parent + root.source + "/";
-        }
-        pure function allowed(destination: RailDestination) -> bool {
-            return root.source-path == "" || (!destination.parent.starts-with(root.source-path) && !self.current-parent(destination));
-        }
-        function submit(value: string) {
+        function submit() {
+            let value = name.text;
             self.close();
             root.submitted(root.operation, root.source, value);
         }
-        function choose(index: int) {
-            if index < 0 || index >= root.destinations.length { return; }
-            let destination = root.destinations[index];
-            if self.allowed(destination) { self.submit(destination.key); }
-        }
         init => {
-            if root.moving { keys.focus(); }
+            if dialog.dissolving { cancel.take-focus(); }
             else { name.select-all(); }
         }
-
         Rectangle {
             width: parent.width; height: parent.height;
             background: Theme.panel; border-color: Theme.line;
@@ -71,100 +50,38 @@ export component RailDialog inherits Rectangle {
             }
             heading := Caption {
                 x: 14px; y: 8px; width: parent.width - 2 * self.x; height: 36px;
-                text: root.moving ? "Move “" + root.subject + "” to…" : dialog.creating ? "New folder" : "Rename folder";
+                text: dialog.dissolving ? "Dissolve “" + root.subject + "”?" : dialog.creating ? "New folder" : "Rename folder";
                 font-weight: 700; font-size: 15px; color: Theme.text;
                 accessible-role: text; accessible-label: self.text;
             }
             name := Field {
                 x: heading.x; y: 48px; width: heading.width;
-                visible: !root.moving; enabled: self.visible;
+                visible: !dialog.dissolving; enabled: self.visible;
                 field-label: "Folder name"; placeholder-text: self.field-label;
-                text: dialog.creating || root.moving ? "" : root.subject;
-                accepted => { if confirm.enabled { dialog.submit(self.text); } }
+                text: dialog.creating || dialog.dissolving ? "" : root.subject;
+                accepted => { if confirm.enabled { dialog.submit(); } }
+            }
+            if dialog.dissolving: Caption {
+                x: heading.x; y: heading.y + heading.height; width: heading.width; height: 40px;
+                text: "Its contents will move up one level."; wrap: word-wrap;
+                accessible-role: text; accessible-label: self.text;
             }
             if dialog.too-long: Caption {
                 x: name.x; y: name.y + name.height; width: name.width; height: 24px;
                 text: "60 characters maximum"; color: Theme.error;
                 accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
             }
-            keys := FocusScope {
-                x: 6px; y: 44px; width: parent.width - 2 * self.x;
-                height: min(rows.preferred-height, 252px);
-                visible: root.moving; enabled: self.visible; focus-on-click: false;
-                accessible-role: AccessibleRole.list; accessible-label: heading.text;
-                accessible-item-count: root.destinations.length;
-                accessible-delegate-focus: dialog.highlight;
-                key-pressed(event) => {
-                    let last = root.destinations.length - 1;
-                    if last < 0 { return reject; }
-                    if event.text == Key.Home || event.text == Key.End || event.text == Key.DownArrow || event.text == Key.UpArrow {
-                        dialog.highlight = event.text == Key.Home ? 0 : event.text == Key.End ? last
-                            : clamp(dialog.highlight + (event.text == Key.DownArrow ? 1 : -1), 0, last);
-                        return accept;
-                    }
-                    if event.text == Key.Return || event.text == Key.Space {
-                        if !event.repeat { dialog.choose(dialog.highlight); }
-                        return accept;
-                    }
-                    return reject;
-                }
-                list := ScrollView {
-                    horizontal-scrollbar-policy: always-off;
-                    content-width: self.visible-width; content-height: rows.preferred-height;
-                    rows := VerticalLayout {
-                        // Row height determines whether a scrollbar is needed, so
-                        // measure wrapped labels independently of its visibility.
-                        width: list.width;
-                        for destination[i] in (root.moving ? root.destinations : []): Action {
-                            property <bool> current: dialog.current-parent(destination);
-                            property <bool> highlighted: keys.has-focus && dialog.highlight == i;
-                            changed highlighted => {
-                                if self.highlighted {
-                                    list.content-y = clamp(min(list.content-y, list.visible-height - self.y - self.height), -self.y, 0px);
-                                }
-                            }
-                            height: max(38px, label.height + 14px); min-width: 0px;
-                            enabled: dialog.allowed(destination); quiet: true; keyboard-focusable: false;
-                            click-scope: destination.key;
-                            border-width: self.highlighted ? 2px : 0px; border-color: Theme.tertiary;
-                            accessible-role: list-item; accessible-label: destination.title;
-                            accessible-item-selectable: true; accessible-item-selected: self.current;
-                            clicked => { dialog.choose(i); }
-                            if destination.key == "": Glyph {
-                                x: 8px; y: (parent.height - self.height) / 2;
-                                width: 18px; height: self.width; name: "playlists"; ink: Theme.muted;
-                            }
-                            if destination.key != "": Path {
-                                x: 8px; y: (parent.height - self.height) / 2;
-                                width: 18px; height: self.width; viewbox-width: 24; viewbox-height: 24;
-                                commands: "M3 5H10L12 8H21V19H3Z"; stroke: Theme.muted; stroke-width: 1.5px;
-                                accessible-role: none;
-                            }
-                            label := Caption {
-                                x: 34px; y: (parent.height - self.height) / 2;
-                                width: parent.width - self.x - 38px; height: min(102px, self.preferred-height);
-                                text: destination.title; color: Theme.text; font-size: 13px; wrap: word-wrap;
-                                accessible-role: none;
-                            }
-                            if self.current: Caption {
-                                x: parent.width - 34px; width: 18px; height: parent.height;
-                                text: "✓"; color: Theme.primary; font-size: 15px; accessible-role: none;
-                            }
-                        }
-                    }
-                }
-            }
             footer := HorizontalLayout {
                 x: heading.x; width: heading.width; height: 34px;
-                y: (root.moving ? keys.y + keys.height : name.y + name.height + (dialog.too-long ? 24px : 0px)) + 12px;
-                spacing: root.moving ? 0px : 8px;
+                y: name.y + name.height + (dialog.too-long ? 24px : 0px) + 12px;
+                spacing: 8px;
                 Rectangle { horizontal-stretch: 1; }
-                Action { height: 34px; text: "Cancel"; quiet: true; clicked => { dialog.close(); } }
+                cancel := Action { height: 34px; text: "Cancel"; quiet: true; clicked => { dialog.close(); } }
                 confirm := Action {
-                    height: 34px; visible: !root.moving; width: self.visible ? 76px : 0px;
-                    text: dialog.creating ? "Create" : "Save"; primary: true;
-                    enabled: self.visible && !dialog.too-long && name.text.replace-all(" ", "") != "";
-                    clicked => { dialog.submit(name.text); }
+                    height: 34px; width: dialog.dissolving ? 94px : 76px;
+                    text: dialog.dissolving ? "Dissolve" : dialog.creating ? "Create" : "Save"; primary: true;
+                    enabled: dialog.dissolving || (!dialog.too-long && name.text.replace-all(" ", "") != "");
+                    clicked => { dialog.submit(); }
                 }
             }
         }
