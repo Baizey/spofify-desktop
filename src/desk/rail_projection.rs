@@ -19,7 +19,14 @@ impl Library {
     pub(crate) fn new(items: impl Iterator<Item = Item>) -> Self {
         let by_id: HashMap<_, _> = items.map(|p| (p.id.clone(), p)).collect();
         let mut ordered: Vec<_> = by_id.keys().cloned().collect();
-        ordered.sort_by_cached_key(|id| (by_id[id].name.to_lowercase(), id.clone()));
+        // Match Android's locale-independent UTF-16 comparison for the unarranged
+        // Custom tail, including supplementary characters and tied names.
+        ordered.sort_by_cached_key(|id| {
+            (
+                by_id[id].name.to_lowercase().encode_utf16().collect::<Vec<_>>(),
+                id.encode_utf16().collect::<Vec<_>>(),
+            )
+        });
         Self { by_id, ordered }
     }
 
@@ -168,4 +175,13 @@ impl Projection<'_> {
         }
         parent
     }
+}
+
+#[test]
+fn unarranged_custom_tail_matches_android() {
+    let source = [("z", "Zulu"), ("a", "alpha"), ("b", "Alpha"), ("music", "🎵"), ("other", "\u{e000}")];
+    let library = Library::new(source.into_iter().map(|(id, name)| Item {
+        id: id.into(), name: name.into(), played_at: 0, saved: false, rules: false,
+    }));
+    assert_eq!(library.ordered, ["a", "b", "z", "music", "other"]);
 }
