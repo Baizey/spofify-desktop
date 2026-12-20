@@ -198,6 +198,12 @@ async fn rail_layout_admission_tracks_live_revision_without_navigating_or_watchi
     assert_eq!(layout.revision, 0);
     assert_eq!(layout.rows[0].name.as_deref(), Some("Road trips"));
     assert!(!desk.browser.writing);
+    // A periodic account refresh can arrive between admission and the change.
+    let snapshot = access.personal.read(|_, r| r.snapshot().unwrap().clone());
+    hub.receive(7, 17, PersonalUpdate::Snapshot(snapshot))
+        .unwrap();
+    desk.browser.refresh_rail();
+    assert!(!desk.browser.layout.editable(&scope().shared));
     layout.revision += 1;
     hub.receive(
         7,
@@ -212,6 +218,13 @@ async fn rail_layout_admission_tracks_live_revision_without_navigating_or_watchi
     let current = scope();
     assert_eq!(current.shared.layout, layout);
     assert!(desk.browser.layout.can_undo(&current.shared));
+    let pins = PinDisplay::new(&desk.browser.pin_view, Some(&access));
+    let rows = desk
+        .browser
+        .layout
+        .visible(&current.shared, &current.library(&pins), None);
+    assert_eq!(rows[0].key, layout.rows[0].key);
+    assert!(rows[0].open);
     desk.browser.organize(&access, first, edit());
     hub.disconnect(7, 17);
     let offline = scope();

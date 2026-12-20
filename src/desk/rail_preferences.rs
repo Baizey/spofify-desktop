@@ -1,5 +1,6 @@
-//! Device-only preferences. Read v1's (account, preorder) until a confirmed
-//! snapshot lets us retire it. The personal cache owns the shared rows.
+//! Device-only preferences. The attempt marker prevents a second automatic
+//! import; it does not mean the v1 source was sent or accepted. Only the
+//! personal cache owns confirmed shared rows.
 use super::{Order, Result, Row, name};
 use crate::storage::{self, FILE_FLAGS, PRIVATE_FILE};
 use rustix::{
@@ -95,10 +96,8 @@ impl Store {
         self.disk.is_some() || self.scope.is_some() && self.job.is_none()
     }
 
-    pub fn retired(&self) -> bool {
-        self.disk
-            .as_ref()
-            .is_some_and(|p| p.legacy.is_empty() || p.attempted)
+    pub fn saved(&self) -> Option<&Preferences> {
+        self.disk.as_ref()
     }
 
     #[cfg(test)]

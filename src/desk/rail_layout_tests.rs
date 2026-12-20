@@ -55,8 +55,8 @@ fn online() -> Shared {
             mode: 0,
             interruption: 0,
             refused: 0,
-            snapshot: 1,
         }),
+        snapshot: 1,
     }
 }
 
@@ -172,6 +172,8 @@ fn direct_moves_require_unfiltered_custom_and_confirmed_ack_before_undo() {
             row("p:c", 0)
         ]
     );
+    shared.snapshot += 1;
+    layout.refresh(&shared, &library(), &tx).unwrap();
     assert!(!layout.editable(&shared));
     assert_eq!(keys(&layout, &shared), ["p:z", A, "p:a", "p:c"]);
     assert!(change(&mut layout, &shared, "after", A, "p:c").is_err());
@@ -188,8 +190,8 @@ fn direct_moves_require_unfiltered_custom_and_confirmed_ack_before_undo() {
     assert!(rx.try_recv().is_err());
 }
 
-#[test]
-fn local_migration_requires_durable_retirement_and_one_current_uninitialized_snapshot() {
+#[tokio::test]
+async fn migration_requires_a_durable_marker_and_an_unchanged_uninitialized_snapshot() {
     let mut shared = online();
     let legacy = vec![row(A, 0), row("p:b", 1), row("p:removed", 1)];
     let prefs = preferences::Preferences {
@@ -216,19 +218,148 @@ fn local_migration_requires_durable_retirement_and_one_current_uninitialized_sna
     let sent = command(&mut rx);
     assert_eq!(sent.revision, 0);
     assert_eq!(sent.rows, [row(A, 0), row("p:b", 1)]);
-    shared.witness.as_mut().unwrap().snapshot += 1; // current snapshot, not an ACK
-    assert_eq!(layout.refresh(&shared, &library(), &tx), Err(UNCONFIRMED));
+    // A rejection without a revision change is indistinguishable from a
+    // background snapshot. Neither can renew the original deadline.
+    let deadline = layout.pending.as_ref().unwrap().deadline;
+    shared.snapshot += 1;
+    layout.refresh(&shared, &library(), &tx).unwrap();
+    assert_eq!(layout.pending.as_ref().unwrap().deadline, deadline);
+    layout.pending.as_mut().unwrap().deadline = Instant::now();
+    assert_eq!(layout.wait().await, Err(UNCONFIRMED));
+    layout.refresh(&shared, &library(), &tx).unwrap();
+    assert!(layout.editable(&shared));
+    assert_eq!(layout.store.prefs.legacy, legacy);
     let mut restarted = Layout::fixture();
     restarted.store = Store::fixture(layout.store.prefs.clone());
     restarted.refresh(&shared, &library(), &tx).unwrap();
-    // A reconnect in the middle of marking the migration cannot borrow the
-    // original transport's authority either.
-    let mut raced = Layout::fixture();
-    raced.store = Store::fixture(prefs);
-    raced.refresh(&shared, &library(), &tx).unwrap();
-    shared.witness.as_mut().unwrap().generation += 1;
-    raced.store = Store::fixture(raced.store.prefs.clone());
-    raced.refresh(&shared, &library(), &tx).unwrap();
+    assert_eq!(keys(&restarted, &shared), [A, "p:a", "p:c", "p:d", "p:z"]);
+    assert!(rx.try_recv().is_err());
+}
+
+fn uninitialized(legacy: Vec<Row>) -> (Shared, Layout) {
+    let mut shared = online();
+    shared.layout = PlaylistLayout::default();
+    let mut layout = Layout::fixture();
+    layout.store = Store::fixture(preferences::Preferences {
+        legacy,
+        ..Default::default()
+    });
+    (shared, layout)
+}
+
+#[test]
+fn disconnect_during_marker_save_preserves_the_edit_base_without_replaying() {
+    let (mut shared, mut layout) =
+        uninitialized(vec![row(A, 0), row("p:b", 1), row("p:removed", 1)]);
+    let (tx, mut rx) = mpsc::channel(8);
+    layout.refresh(&shared, &library(), &tx).unwrap();
+    let mut source = shared.witness.take().unwrap();
+    layout.refresh(&shared, &library(), &tx).unwrap();
+    assert_eq!(keys(&layout, &shared), [A, "p:a", "p:c", "p:d", "p:z"]);
+    layout.store = Store::fixture(layout.store.prefs.clone()); // marker fsynced offline
+    source.generation += 1;
+    shared.witness = Some(source);
+    layout.refresh(&shared, &library(), &tx).unwrap();
+    assert!(layout.editable(&shared));
+    assert!(rx.try_recv().is_err());
+    layout
+        .edit(
+            &shared,
+            &library(),
+            Edit::Create {
+                parent: String::new(),
+                name: "Also new".into(),
+            },
+            &tx,
+        )
+        .unwrap();
+    let Ok(Command::Personal {
+        generation: 18,
+        command: PersonalCommand::SetPlaylistLayout { layout: mut sent },
+        ..
+    }) = rx.try_recv()
+    else {
+        panic!("expected a fresh edit")
+    };
+    let original = [row(A, 0), row("p:b", 1)];
+    assert_eq!(sent.revision, 0);
+    assert_eq!(sent.rows[1..], original);
+    sent.revision += 1;
+    shared.layout = sent;
+    layout.refresh(&shared, &library(), &tx).unwrap();
+    assert!(layout.store.prefs.legacy.is_empty());
+    assert_eq!(layout.undo.unwrap().rows, original);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn stale_marker_and_full_queue_never_replay_an_import() {
+    let (tx, mut rx) = mpsc::channel(1);
+    for stale in [true, false] {
+        let (mut shared, mut layout) = uninitialized(vec![row(A, 0)]);
+        layout.refresh(&shared, &library(), &tx).unwrap();
+        layout.store = Store::fixture(layout.store.prefs.clone());
+        if stale {
+            shared.snapshot += 1;
+            layout.refresh(&shared, &library(), &tx).unwrap();
+        } else {
+            let _full = tx.try_reserve().unwrap();
+            assert!(layout.refresh(&shared, &library(), &tx).is_err());
+        }
+        layout.refresh(&shared, &library(), &tx).unwrap();
+        assert!(layout.editable(&shared));
+        assert_eq!(keys(&layout, &shared)[0], A);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn rejected_import_keeps_the_source_but_only_projects_the_winning_layout() {
+    let legacy = vec![row(B, 0), row("p:d", 1)];
+    let (mut shared, mut layout) = uninitialized(legacy.clone());
+    let (tx, mut rx) = mpsc::channel(8);
+    layout.refresh(&shared, &library(), &tx).unwrap();
+    layout.store = Store::fixture(layout.store.prefs.clone());
+    layout.refresh(&shared, &library(), &tx).unwrap();
+    assert_eq!(command(&mut rx).rows, legacy);
+    shared.layout = online().layout;
+    assert_eq!(layout.refresh(&shared, &library(), &tx), Err(CONFLICT));
+    layout.refresh(&shared, &library(), &tx).unwrap();
+    assert_eq!(layout.store.prefs.legacy, legacy);
+    assert_eq!(keys(&layout, &shared), ["p:z", A, "p:a", "p:c"]);
+    assert!(layout.editable(&shared));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn oversized_legacy_stays_local_until_explicit_dissolves_make_it_valid() {
+    let legacy: Vec<_> = (0..102)
+        .map(|id| Row {
+            key: format!("f:{id:032x}"),
+            ..row(A, 0)
+        })
+        .collect();
+    let (mut shared, mut layout) = uninitialized(legacy.clone());
+    let (tx, mut rx) = mpsc::channel(8);
+    assert!(layout.refresh(&shared, &library(), &tx).is_err());
+    assert!(!layout.store.prefs.attempted);
+    assert_eq!(layout.store.prefs.legacy, legacy);
+    assert_eq!(keys(&layout, &shared).len(), 107);
+    for folder in &legacy[..2] {
+        layout.refresh(&shared, &library(), &tx).unwrap();
+        assert!(rx.try_recv().is_err());
+        layout
+            .edit(&shared, &library(), Edit::Dissolve(folder.key.clone()), &tx)
+            .unwrap();
+    }
+    let mut sent = command(&mut rx);
+    assert_eq!(sent.rows, legacy[2..]);
+    assert_eq!(layout.store.prefs.legacy, legacy[1..]);
+    sent.revision += 1;
+    shared.layout = sent;
+    layout.refresh(&shared, &library(), &tx).unwrap();
+    assert!(layout.store.prefs.legacy.is_empty());
+    assert!(!layout.can_undo(&shared)); // undo cannot send 101 folders
     assert!(rx.try_recv().is_err());
 }
 

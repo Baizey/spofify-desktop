@@ -1,5 +1,7 @@
 //! Account layout writes are whole-preorder CAS commands. Keep the confirmed
 //! projection visible while a command is in flight; never replay a command.
+//! At revision zero the device preorder remains the browse and edit base.
+//! A durable attempt marker fences only automatic import, not recovery.
 #[path = "rail_preferences.rs"]
 mod preferences;
 #[path = "rail_projection.rs"]
@@ -19,6 +21,7 @@ use tokio::{sync::mpsc::Sender, time::Instant};
 const STALE: &str = "That playlist or folder is no longer available.";
 const CONFLICT: &str = "The playlist layout changed. Your change wasn’t applied.";
 const UNCONFIRMED: &str = "Couldn’t confirm the playlist layout change.";
+const LIMITS: &str = "A layout can have up to 100 folders and 32 nested levels.";
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,13 +178,15 @@ struct Witness {
     mode: u64,
     interruption: u64,
     refused: u64,
-    snapshot: u64,
 }
 
 #[derive(Default)]
 pub(super) struct Shared {
     pub layout: PlaylistLayout,
     witness: Option<Witness>,
+    // Fence a not-yet-admitted import, not a pending write. Periodic account
+    // snapshots carry no command identity and cannot prove a rejection.
+    snapshot: u64,
 }
 
 impl Shared {
@@ -198,9 +203,12 @@ impl Shared {
             mode,
             interruption: status.interruption,
             refused: status.refused,
-            snapshot,
         });
-        Self { layout, witness }
+        Self {
+            layout,
+            witness,
+            snapshot,
+        }
     }
 }
 
@@ -219,9 +227,8 @@ pub(super) struct Layout {
     filter: Filter,
     pending: Option<Pending>,
     undo: Option<PlaylistLayout>,
-    // Retire the v1 source durably *before* admitting a single create-only
-    // write. A restart, disconnect, or stale response must never resubmit it.
-    import: Option<Witness>,
+    // Only the original connection and snapshot may use the saved marker.
+    import: Option<(Witness, u64)>,
     import_blocked: bool,
 }
 
@@ -253,8 +260,12 @@ impl Layout {
         self.store.ready()
     }
     pub(super) fn editable(&self, shared: &Shared) -> bool {
+        let settled = self
+            .store
+            .saved()
+            .is_some_and(|p| self.import_blocked || p.legacy.is_empty() || p.attempted);
         self.ready()
-            && (self.store.retired() || shared.layout.revision != 0)
+            && (shared.layout.revision != 0 || settled)
             && self.pending.is_none()
             && self.import.is_none()
             && shared.witness.is_some()
@@ -274,11 +285,7 @@ impl Layout {
     }
 
     fn rows<'a>(&'a self, shared: &'a Shared) -> &'a [Row] {
-        if shared.layout.revision == 0
-            && shared.witness.is_none()
-            && !self.store.prefs.attempted
-            && !self.store.prefs.legacy.is_empty()
-        {
+        if shared.layout.revision == 0 && !self.store.prefs.legacy.is_empty() {
             &self.store.prefs.legacy
         } else {
             &shared.layout.rows
@@ -324,7 +331,7 @@ impl Layout {
         engine: &Sender<Command>,
     ) -> Result<()> {
         if !sent.valid() {
-            return Err("A layout can have up to 100 folders and 32 nested levels.");
+            return Err(LIMITS);
         }
         engine
             .try_send(Command::Personal {
@@ -357,11 +364,18 @@ impl Layout {
         let Some(p) = &self.pending else {
             return Ok(());
         };
-        if shared.witness == Some(p.source) && current.revision == p.sent.revision {
+        if shared.witness == Some(p.source)
+            && current.revision == p.sent.revision
+            && Instant::now() < p.deadline
+        {
             return Ok(());
         }
         let p = self.pending.take().unwrap();
         if current.revision == p.sent.revision + 1 && current.rows == p.sent.rows {
+            if p.sent.revision == 0 {
+                self.import_blocked = false;
+                self.store.prefs.legacy.clear();
+            }
             self.undo = p.undo.map(|rows| PlaylistLayout {
                 revision: current.revision,
                 rows,
@@ -390,33 +404,47 @@ impl Layout {
             self.import = None;
             return Ok(());
         };
+        let candidate = |rows: &[Row]| PlaylistLayout {
+            revision: 0,
+            rows: library.existing(rows),
+        };
         let prefs = &mut self.store.prefs;
         if shared.layout.revision != 0 {
             self.import = None;
-            prefs.legacy.clear();
+            // An initialized account wins, but a competing layout is not
+            // confirmation of a fenced import or an oversized local repair.
+            if !prefs.legacy.is_empty() {
+                let local = candidate(&prefs.legacy);
+                if shared.layout.rows == local.rows || !prefs.attempted && local.valid() {
+                    prefs.legacy.clear();
+                }
+            }
             prefs
                 .open
                 .retain(|key| folder(&shared.layout.rows, key).is_ok());
             self.store.flush();
             return Ok(());
         }
-        // Retain the legacy source until a shared layout is confirmed, but
-        // durably mark the attempt before sending, even across a crash.
         if !prefs.legacy.is_empty() && !prefs.attempted {
+            let local = candidate(&prefs.legacy);
+            if !local.valid() {
+                self.import_blocked = true;
+                return Err(LIMITS);
+            }
+            if local.rows.is_empty() {
+                self.import_blocked = true;
+                return Ok(());
+            }
             prefs.attempted = true;
-            self.import = Some(source);
+            self.import = Some((source, shared.snapshot));
             self.store.flush();
         }
-        if self.store.retired() && self.import.take() == Some(source) {
-            let rows = library.existing(&self.store.prefs.legacy);
-            if !rows.is_empty() {
-                self.send(
-                    source,
-                    PlaylistLayout { revision: 0, rows },
-                    None,
-                    vec![],
-                    engine,
-                )?;
+        if self.store.saved().is_some_and(|p| p.attempted)
+            && self.import.take() == Some((source, shared.snapshot))
+        {
+            let local = candidate(&self.store.prefs.legacy);
+            if !local.rows.is_empty() {
+                self.send(source, local, None, vec![], engine)?;
             }
         }
         Ok(())
@@ -455,8 +483,13 @@ impl Layout {
         let Some(source) = shared.witness.filter(|_| self.editable(shared)) else {
             return Err("The account library is offline.");
         };
-        let mut next = shared.layout.clone();
-        let mut undo = Some(next.rows.clone());
+        let mut next = PlaylistLayout {
+            revision: shared.layout.revision,
+            rows: library.existing(self.rows(shared)),
+        };
+        let base = next.rows.clone();
+        let valid_base = next.valid();
+        let undo = valid_base && !matches!(edit, Edit::Undo);
         let mut expand = vec![];
         let rows = &mut next.rows;
         match edit {
@@ -494,6 +527,14 @@ impl Layout {
                     row.depth -= 1;
                 }
                 rows.remove(i);
+                // V1 allowed more than 100 folders. Explicit dissolves may
+                // need several local steps before any CAS can be admitted.
+                if !valid_base && !next.valid() {
+                    self.store.prefs.legacy = next.rows;
+                    self.store.prefs.open.remove(&key);
+                    self.store.flush();
+                    return Ok(());
+                }
             }
             Edit::Move { key, target, place } if self.custom() => {
                 let original = library.arrange(rows);
@@ -508,12 +549,11 @@ impl Layout {
             }
             Edit::Undo if self.can_undo(shared) => {
                 *rows = library.existing(&self.undo.as_ref().unwrap().rows);
-                undo = None;
             }
             _ => return Err(STALE),
         }
-        if next != shared.layout {
-            self.send(source, next, undo, expand, engine)?;
+        if next.rows != base {
+            self.send(source, next, undo.then_some(base), expand, engine)?;
         }
         Ok(())
     }
