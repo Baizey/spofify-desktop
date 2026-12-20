@@ -25,7 +25,7 @@ component DeviceRow inherits Rectangle {
     in property <string> detail;
     // Collapse the first two columns together, then move the action below them.
     property <bool> compact: root.width < 540px;
-    property <bool> stacked: root.width < 396px;
+    property <bool> stacked: controls.width > 0px && root.width < 396px;
     property <length> description-height: root.compact ? label.height + 5px + values.height : max(label.height, values.height);
     min-height: 28px + (root.stacked ? root.description-height + 12px + controls.height : max(root.description-height, controls.height));
     vertical-stretch: 0;
@@ -38,7 +38,7 @@ component DeviceRow inherits Rectangle {
     values := VerticalLayout {
         x: root.compact ? 0px : min(195px, parent.width - 400px);
         y: root.compact ? label.y + label.height + 5px : (parent.height - self.height) / 2;
-        width: root.stacked ? parent.width : controls.x - self.x - 16px;
+        width: (root.stacked || controls.width == 0px ? parent.width : controls.x - 16px) - self.x;
         height: self.preferred-height;
         spacing: 4px;
         if root.status != "": HorizontalLayout {
@@ -66,16 +66,10 @@ component DeviceRow inherits Rectangle {
 }
 
 export component PlayerSettings inherits Rectangle {
-    in property <bool> offline;
-    in property <bool> manual-offline;
-    in property <bool> reconnecting;
-    in property <string> music-storage;
     in property <bool> crossfade-enabled;
     in property <string> crossfade-status;
     in property <PlaybackSeekStyle> seekbar-style;
-    callback toggle-offline();
     callback crossfade-changed(bool);
-    callback open-downloads();
     callback seekbar-style-changed(PlaybackSeekStyle);
     callback focused(length, length);
     min-height: content.preferred-height;
@@ -89,7 +83,6 @@ export component PlayerSettings inherits Rectangle {
     content := VerticalLayout {
         width: parent.width;
         alignment: start;
-        spacing: 40px;
         PlayerGroup {
             title: "Seekbar style";
             heading-gap: 22px;
@@ -167,34 +160,36 @@ export component PlayerSettings inherits Rectangle {
             }
             if root.crossfade-status != "": SettingsNotice { text: root.crossfade-status; error: true; }
         }
-        PlayerGroup {
-            title: "This device";
-            heading-gap: 13px;
-            Divider { }
-            DeviceRow {
-                title: "Connection";
-                status: root.reconnecting ? "Reconnecting…" : root.offline ? "Offline" : "Online";
-                status-color: root.reconnecting ? Theme.tertiary : root.offline ? Theme.subtle : Theme.primary;
-                detail: root.offline ? "Downloaded music only" : "";
-                SettingsAction {
-                    text: root.manual-offline ? "Go online" : "Work offline";
-                    primary: root.manual-offline;
-                    height: 36px; label-min-inset: 30px;
-                    focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
-                    clicked => { root.toggle-offline(); }
-                }
-            }
-            Divider { }
-            DeviceRow {
-                title: "Music storage";
-                detail: root.music-storage;
-                SettingsAction {
-                    text: "Manage downloads";
-                    height: 36px; label-min-inset: 30px;
-                    focus-origin: root.origin; focused(y, h) => { root.focused(y, h); }
-                    clicked => { root.open-downloads(); }
-                }
-            }
+    }
+}
+
+export component DeviceSettings inherits PlayerGroup {
+    in property <bool> offline;
+    in property <bool> manual-offline;
+    in property <bool> reconnecting;
+    in property <string> music-storage;
+    callback toggle-offline();
+    callback focused(length, length);
+
+    title: "This device";
+    heading-gap: 13px;
+    Divider { }
+    DeviceRow {
+        title: "Connection";
+        status: root.reconnecting ? "Reconnecting…" : root.offline ? "Offline" : "Online";
+        status-color: root.reconnecting ? Theme.tertiary : root.offline ? Theme.subtle : Theme.primary;
+        detail: root.offline ? "Downloaded music only" : "";
+        SettingsAction {
+            text: root.manual-offline ? "Go online" : "Work offline";
+            primary: root.manual-offline;
+            height: 36px; label-min-inset: 30px;
+            focus-origin: root.absolute-position.y; focused(y, h) => { root.focused(y, h); }
+            clicked => { root.toggle-offline(); }
         }
+    }
+    Divider { }
+    DeviceRow {
+        title: "Music storage";
+        detail: root.music-storage;
     }
 }

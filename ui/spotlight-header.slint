@@ -1,6 +1,8 @@
 import { Action, Caption, Divider, Eyebrow, Theme } from "theme.slint";
 import { ArtistCredit, CreditLine, CreditTarget } from "credits.slint";
 import { Copy, SpotlightCover } from "catalog.slint";
+import { OfflineButton } from "offline-button.slint";
+import { PlaylistListOffline } from "playlist-list-offline.slint";
 
 export component SpotlightHeader inherits Rectangle {
     in property <string> kind;
@@ -9,6 +11,10 @@ export component SpotlightHeader inherits Rectangle {
     in property <image> artwork;
     in property <[ArtistCredit]> credits;
     in property <[string]> actions;
+    in property <string> offline-action;
+    in property <bool> saved;
+    in property <string> offline-feedback;
+    in property <PlaylistListOffline> offline-mark;
     in property <string> scope;
     in property <length> inset;
     in property <bool> active;
@@ -19,6 +25,7 @@ export component SpotlightHeader inherits Rectangle {
     callback entity(string, string);
     callback focused(length, length);
 
+    private property <bool> detail: self.kind == "artist" || self.kind == "album";
     private property <length> inner: max(0px, self.width - 2 * self.inset);
     private property <bool> stacked: self.inner < 430px;
     private property <bool> compact: self.short || self.width < 620px;
@@ -26,10 +33,11 @@ export component SpotlightHeader inherits Rectangle {
     private property <length> frame: self.stacked ? (self.short ? 78px : 92px)
         : self.short ? 116px : self.compact ? 130px : 156px;
     private property <length> button-height: self.short ? 32px : self.compact ? 34px : 38px;
+    private property <length> button-bottom: self.pad + self.frame + (self.stacked ? self.button-height + 10px : 0px);
     // Reserve the same artwork, metadata and command slots while the page loads.
     min-width: 0px;
     min-height: self.kind == "search" ? (self.short ? 46px : self.stacked ? 52px : 63px)
-        : self.frame + 2 * self.pad + (self.stacked ? self.button-height + 10px : 0px);
+        : (feedback.visible ? feedback.y + feedback.height : self.button-bottom) + self.pad;
     preferred-height: self.min-height;
     vertical-stretch: 0;
 
@@ -71,7 +79,7 @@ export component SpotlightHeader inherits Rectangle {
         Divider { y: parent.height - 1px; }
     }
 
-    if root.kind == "artist" || root.kind == "album": hero := Rectangle {
+    if root.detail: hero := Rectangle {
         property <color> plum: root.kind == "artist" ? #392833 : #402d34;
         background: self.plum;
         Rectangle {
@@ -141,23 +149,33 @@ export component SpotlightHeader inherits Rectangle {
         }
         buttons := HorizontalLayout {
             x: root.stacked ? root.inset : words.x;
-            y: parent.height - root.pad - self.height;
+            y: root.button-bottom - self.height;
             width: root.stacked ? root.inner : words.width; height: root.button-height;
             alignment: start; spacing: root.compact ? 6px : 8px;
             for op in root.actions: Action {
-                visible: op == "play" || op == "queue" || op == "save";
-                enabled: root.active && self.visible; click-scope: root.scope + "|" + op;
-                width: !self.visible ? 0px : op == "play" ? (root.compact ? 78px : 94px)
-                    : op == "queue" ? (root.compact ? 132px : 154px) : buttons.height;
+                enabled: root.active; click-scope: root.scope + "|" + op;
+                width: op == "play" ? (root.compact ? 78px : 94px) : (root.compact ? 132px : 154px);
                 height: buttons.height; round: true;
-                primary: op == "play"; quiet: op == "save"; pointer-focus-visible: false;
+                primary: op == "play"; pointer-focus-visible: false;
                 icon: Copy.action-mark(op); glyph-size: root.compact ? 16px : 18px;
-                text: self.quiet ? "" : Copy.action-label(op);
+                text: Copy.action-label(op);
                 label-font-size: root.compact ? 12px : 13px;
                 accessible-label: Copy.action-label(op);
                 keyboard-focus-changed(owns) => { if owns { root.focused(buttons.y, buttons.height); } }
                 clicked => { root.action(op); }
             }
+            if root.offline-action != "": offline := OfflineButton {
+                height: buttons.height; enabled: root.active; scope: root.scope;
+                offline-action: root.offline-action; saved: root.saved; offline-mark: root.offline-mark;
+                keyboard-focus-changed(owns) => { if owns { root.focused(buttons.y, buttons.height); } }
+                clicked => { root.action(self.offline-action); }
+            }
         }
+    }
+    feedback := Caption {
+        visible: root.detail && root.offline-feedback != "";
+        x: root.inset; y: root.button-bottom + 6px; width: root.inner; height: self.preferred-height;
+        text: root.offline-feedback; color: Theme.error; wrap: word-wrap;
+        accessible-role: text; accessible-label: self.text; accessible-live-region: polite;
     }
 }

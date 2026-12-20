@@ -1,6 +1,8 @@
 """Owned wire and audio fixture for offline_catalog_parity.py; never contacts Go."""
+from base64 import b64encode
 from collections import Counter
 from contextlib import contextmanager
+from email.utils import formatdate
 from hashlib import sha256
 import http.server
 from io import BytesIO
@@ -9,28 +11,50 @@ from math import pi, sin
 import re
 import struct
 from threading import Event, RLock
-from time import monotonic
+from time import monotonic, time
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 import wave
 
 from fixture import check
+from search_entity_menus import artwork
 import wire_ui as base
 
 COUNT = 108
 SECONDS = 120
 ARTIST = base.ARTIST
 ALBUM = base.ALBUM
-TITLES = ["Parity Opening", "Parity Refrain", "Parity Bridge", "Parity Closing", "Parity Unsaved Coda"]
-FREQUENCIES = dict(zip(TITLES, (220, 330, 440, 550, 660)))
+TITLES = ["Parity Opening", "Parity Refrain", "Parity Bridge", "Parity Closing",
+          "Parity Interlude", "Parity Encore", "Parity Unsaved Coda"]
+FREQUENCIES = dict(zip(TITLES, (220, 330, 440, 550, 770, 880, 660), strict=True))
 TRACKS = [dict(base.TRACK, id=f"parity-track-{i}", name=title, trackNumber=i + 1,
                durationMs=SECONDS * 1000) for i, title in enumerate(TITLES)]
 # Not just consecutive identical IDs: the marker between equal recordings
 # exposes both reordering and a row Play that accidentally selects the first match.
 ORDER = [0, 1, 2, 1, 3] + [2, 3, 0] * 34 + [1]
+# Singletons outside the opening artwork window. Online jumps straight to the
+# page boundary; only offline stops in the middle on the way there.
+OFFLINE_SONG, ONLINE_SONG = 51, 100
+ORDER[OFFLINE_SONG - 1], ORDER[ONLINE_SONG - 1] = 4, 5
 MANUAL = "Parity Manual Playlist"
 RULES = "Parity Rules Playlist"
+
+
+def art_path(item):
+    return f"/api/library/{item['kind']}s/{item['id']}/artwork"
+
+
+# No HTTP response, even for the right recording, can paint a bundle color.
+HTTP_COLORS = {art_path(item): bytes.fromhex(color) for item, color in zip(
+    (ARTIST, ALBUM, *TRACKS),
+    ("477de8", "ec7340", "dd4b88", "95b44d", "f2c842", "4272a0", "ce7cf0", "e03b24", "608d73"), strict=True)}
+BUNDLE_COLORS = {track["id"]: bytes.fromhex(color) for track, color in zip(
+    TRACKS, ("55d6aa", "8241da", None, "e884a9", "20bae0", "87de28", "8a92f2"), strict=True) if color}
+# The album is first visited after the playlist save, so no release-specific
+# image has been cached. Select the first eligible saved member by exact ID.
+ALBUM_FALLBACK = BUNDLE_COLORS[min(track["id"] for track in TRACKS[:-1]
+                                   if track["albumId"] == ALBUM["id"] and track["id"] in BUNDLE_COLORS)]
 
 
 def playlist(key, name, kind, sequence):
@@ -45,7 +69,7 @@ PLAYLISTS = {item[0]["id"]: item for item in (
     playlist("parity-manual", MANUAL, "manual", ORDER),
     # Rule list is observed online, but intentionally not pinned; share saved
     # recordings with Manual plus one genuinely unavailable recording offline.
-    playlist("parity-rules", RULES, "derived", [*ORDER[:4], 4, *ORDER[5:]]),
+    playlist("parity-rules", RULES, "derived", [*ORDER[:4], len(TRACKS) - 1, *ORDER[5:]]),
 )}
 
 
@@ -70,6 +94,9 @@ class Wire:
         self.events = []
         self.violations = []
         self.release_probe = Event()
+        self.allow_replay = Event()
+        self.release_catalog = Event()
+        self.release_catalog.set()
         self.accept_probe = False
         self.seen_probe = False
         self.waveforms = {}
@@ -99,6 +126,25 @@ class Wire:
         with self.lock:
             return [item for item in self.events if item["event"] == event and
                     all(item.get(key) == value for key, value in fields.items())]
+
+    def check_downloads(self, tracks):
+        # Shared recordings must not redownload descriptors or audio. Only the
+        # audio-only Bridge uses the compatibility /media path during a save.
+        prefix = "/api/me/offline/v1/tracks/"
+        expected = Counter(f"{prefix}{track['id']}/{resource}" for track in tracks
+                           for resource in ("bundle", "audio", "media")
+                           if resource != "media" or track["id"] not in BUNDLE_COLORS)
+        seen = Counter(e["path"] for e in self.matches("http")
+                       if e["path"].startswith(prefix) or e["path"].endswith("/audio"))
+        check(seen == expected, f"download requests: missing {expected - seen}, extra {seen - expected}")
+
+    def check_artwork(self):
+        seen = Counter(e["path"] for e in self.matches("http") if e["path"].endswith("/artwork"))
+        local = {art_path(ALBUM), *(art_path(TRACKS[ORDER[n - 1]]) for n in (ONLINE_SONG, OFFLINE_SONG))}
+        check(not local.intersection(seen), f"bundled covers requested over HTTP: {local.intersection(seen)}")
+        duplicates = {path: count for path, count in seen.items() if count > 1}
+        check(not duplicates, f"duplicate artwork requests: {duplicates}")
+        self.record("artwork-counts", requests=seen)
 
     def begin_probe(self):
         with self.lock:
@@ -177,10 +223,67 @@ class Wire:
                     if opcode == 137:
                         self.frame(10, payload)
 
+            def replay(self, command):
+                track = TRACKS[1]
+                action = command["action"]
+                check(wire.allow_replay.is_set() and not wire.matches("replay")
+                      and action["type"] == "play" and action["selection"]["kind"] == "track"
+                      and action["selection"]["track"]["id"] == track["id"]
+                      and command["basis"] == dict(sessionId="parity-room", generation=1, revision=1),
+                      "expected exactly one first online Play of the offline recording")
+                wire.record("replay", track=track["id"])
+                self.replay_id = command["id"]
+                row = dict(id=track["id"], name=track["name"], artists=track["artists"], albumId=ALBUM["id"],
+                           albumName=ALBUM["name"], duration=SECONDS, key=9, order=1, intent="low")
+                cursor = dict(key=9, occurrence="replay-visit", positionMs=0, desiredPlaying=True)
+                self.snapshot["revision"] = 2
+                self.snapshot["player"].update(queue=[row], cursor=cursor)
+                self.send(dict(type="state", generation=1, revision=2, command=command,
+                               delta=dict(queue=dict(kind="replace", rows=[row]), cursor=cursor)))
+
             def serve(self):
+                # AccountWire provides framing and personal parts, but its
+                # historical v1 player snapshot is not a valid Desktop session.
                 wire.record("socket-open")
                 try:
-                    super().serve()
+                    hello = self.message()
+                    check(hello.get("type") == "hello" and self.consume_ticket(hello["ticket"]),
+                          "invalid parity hello")
+                    device = {key: hello[key] for key in ("deviceId", "name", "canPlay")}
+                    owner = dict(generation=1)
+                    if device["canPlay"]:
+                        owner["deviceId"] = device["deviceId"]
+                    self.snapshot = dict(type="snapshot", sessionId="parity-room", connectionId=self.connection,
+                                         revision=1, owner=owner, devices=[device], serverTimeMs=int(time() * 1000),
+                                         player=dict(queue=[], repeat="off", shuffle=False,
+                                                     cursor=dict(key=0, positionMs=0, desiredPlaying=False)))
+                    self.initial()
+                    self.replay_id = None
+                    while True:
+                        msg = self.message()
+                        kind = msg["type"]
+                        if kind == "ping":
+                            self.send(dict(type="pong", clientTimeMs=msg["clientTimeMs"], serverTimeMs=int(time() * 1000)))
+                        elif kind == "sync":
+                            self.snapshot["serverTimeMs"] = int(time() * 1000)
+                            self.initial()
+                        elif kind == "personal" and msg["command"]["type"] == "syncPlaylist":
+                            self.playlist(msg["command"])
+                        elif kind == "command":
+                            self.replay(msg)
+                        elif kind == "report" and self.replay_id:
+                            for outcome in msg.get("settlements", []):
+                                check(outcome["id"] == self.replay_id and outcome["status"] == "applied",
+                                      "unexpected replay settlement")
+                                wire.record("replay-applied")
+                                self.send(dict(type="result", id=self.replay_id, status="applied", revision=2))
+                            observation = msg["observation"]
+                            if (observation.get("occurrence") == "replay-visit" and observation["status"] == "playing"
+                                    and observation["positionMs"] > 0):
+                                wire.record("replay-playing", position=observation["positionMs"])
+                        elif kind not in ("refresh", "report"):
+                            wire.bad(f"unexpected online command: {kind}")
+                            return
                 finally:
                     wire.record("socket-close")
 
@@ -211,13 +314,43 @@ class Wire:
 
                     def reply(self, value=None, status=200, headers=None):
                         if self.path == "/api/auth/login" and status == 200:
+                            mode = "X-Spofify-Session-Mode"
+                            if self.headers.get(mode) == "rolling-v1":
+                                headers = dict(headers, **{mode: "rolling-v1"})
+                                headers["Set-Cookie"] += "; Expires=" + formatdate(time() + 3600, usegmt=True)
+                                value = dict(value, sessionMode="rolling-v1")
                             session.update(value)
                         return super().reply(value, status, headers)
+
+                    def binary(self, mime, body, etag=None):
+                        self.close_connection = True
+                        self.send_response(200)
+                        self.send_header("Content-Type", mime)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.send_header("Connection", "close")
+                        if etag:
+                            self.send_header("ETag", f'"{etag}"')
+                        try:
+                            self.end_headers()
+                            self.wfile.write(body)
+                        except OSError:
+                            pass
 
                     def do_GET(self):
                         route = urlsplit(self.path)
                         args = parse_qs(route.query, keep_blank_values=True)
                         path = route.path
+                        if path.endswith("/artwork"):
+                            if not (self.trusted() and self.owned()):
+                                return
+                            if path not in HTTP_COLORS or self.path != path:
+                                wire.bad("unexpected catalog artwork request")
+                                return self.error(404)
+                            return self.binary("image/png", artwork(HTTP_COLORS[path]))
+                        if path == "/api/me/history/v1/recent":
+                            if self.trusted() and self.owned():
+                                return self.reply(dict(items=[]))
+                            return
                         if path == "/api/auth/session" and self.headers.get("Cache-Control") == "no-cache, no-store":
                             if not (self.trusted() and self.owned()):
                                 return
@@ -232,33 +365,56 @@ class Wire:
                                     self.reply(status=503)
                                     wire.record("probe-response", status=503)
                             return
-                        match = re.fullmatch(r"/api/me/offline/v1/(playlists|tracks)/([a-z0-9-]+)/(manifest|media|audio)", path)
+                        if path == "/api/me/history/v1/top" and args.get("artistId") == [ARTIST["id"]]:
+                            if not (self.trusted() and self.owned()):
+                                return
+                            check(args == dict(artistId=[ARTIST["id"]], period=["all"], kind=["tracks"], timeZone=["UTC"]),
+                                  "unexpected artist play query")
+                            rank = dict(id=TRACKS[0]["id"], name=TITLES[0], plays=2, item=TRACKS[0])
+                            return self.reply(dict(artistId=ARTIST["id"], period="all", kind="tracks", timeZone="UTC",
+                                                   asOf=base.DATE, totalPlays=2, items=[rank]))
+                        match = re.fullmatch(r"/api/me/offline/v1/(playlists|tracks|albums|artists)/([a-z0-9-]+)/(manifest|bundle|media|audio)", path)
                         if match:
                             if not (self.trusted() and self.owned()):
                                 return
                             kind, ident, resource = match.groups()
                             if kind == "playlists" and ident in PLAYLISTS and resource == "manifest":
                                 return wire.manifest(self, ident, args)
+                            target = {"albums": ALBUM, "artists": ARTIST}.get(kind)
+                            if target and ident == target["id"] and resource == "manifest" and args == {"limit": ["20"]}:
+                                if not wire.release_catalog.is_set():
+                                    wire.record("catalog-held", kind=kind)
+                                    if not wire.release_catalog.wait(8):
+                                        wire.bad("navigation did not finish during catalog transfer")
+                                        return self.error(503)
+                                return self.reply(dict(version=1, fence="f1_" + "b" * 64, limit=20,
+                                                       collection={k: target[k] for k in ("id", "kind", "name")},
+                                                       total=len(TRACKS), recordedAudioTotal=len(TRACKS), nextCursor=None,
+                                                       items=[dict(occurrenceId=f"row-{i}", position=i, track=track)
+                                                              for i, track in enumerate(TRACKS)]))
                             if kind == "tracks" and ident in wire.waveforms:
                                 digest, audio = wire.waveforms[ident]
                                 version = "sha256:" + digest
+                                media = dict(version=1, trackId=ident, sha256=digest, mediaVersion=version,
+                                             format="wav", contentType="audio/wav", byteLength=len(audio))
+                                if resource == "bundle" and not args:
+                                    if ident not in BUNDLE_COLORS:
+                                        return self.error(501)  # Exercise the supported media/audio fallback.
+                                    png = artwork(BUNDLE_COLORS[ident])
+                                    art = dict(contentType="image/png", base64=b64encode(png).decode("ascii"))
+                                    return self.reply(dict(media=media, content=dict(artwork=art)))
                                 if resource == "media" and not args:
-                                    return self.reply(dict(version=1, trackId=ident, sha256=digest, mediaVersion=version,
-                                                           format="wav", contentType="audio/wav", byteLength=len(audio)))
+                                    return self.reply(media)
                                 if resource == "audio" and args == {"version": [version]}:
-                                    self.close_connection = True
-                                    self.send_response(200)
-                                    for key, value in (("Content-Type", "audio/wav"), ("ETag", f'"{version}"'),
-                                                       ("Content-Length", str(len(audio))), ("Connection", "close")):
-                                        self.send_header(key, value)
-                                    try:
-                                        self.end_headers()
-                                        self.wfile.write(audio)
-                                    except OSError:
-                                        pass
-                                    return
+                                    return self.binary("audio/wav", audio, etag=version)
                             wire.bad("unexpected offline transfer request")
                             return self.error(404)
+                        if path == "/api/library" and args.get("artistId") == [ARTIST["id"]]:
+                            if not (self.trusted() and self.owned()):
+                                return
+                            check(args.get("kind") == ["albums"], "artist requested wrong catalog kind")
+                            return self.reply(dict(items=[dict(ALBUM, relation="release")], total=1,
+                                                   offset=0, limit=int(args["limit"][0]), revision=base.REVISION))
                         if path == "/api/library" and args.get("albumId") == [ALBUM["id"]]:
                             if not (self.trusted() and self.owned()):
                                 return

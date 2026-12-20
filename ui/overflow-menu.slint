@@ -4,7 +4,7 @@ export global ActionCopy {
     public pure function label(action: string) -> string {
         return action == "play" ? "Play" : action == "queue" ? "Add to queue" : action == "add" ? "Add to playlist"
             : action == "save" || action == "pin-playlist" ? "Save offline" : action == "unpin-playlist" ? "Remove offline save"
-            : action == "remove" ? "Remove"
+            : action == "undo-pin" ? "Undo removal" : action == "remove" ? "Remove"
             : action == "open-album" ? "Open album" : action == "open-artist" ? "Open artist"
             : action == "album" ? "Album" : action == "artist" ? "Artist" : action == "rename" ? "Rename"
             : action == "rules" ? "Edit rules" : action == "delete" ? "Delete" : action == "new-manual" ? "New playlist"
@@ -14,7 +14,7 @@ export global ActionCopy {
             : action == "order" ? "Edit order" : action == "reorder" ? "Reorder" : action == "undo-layout" ? "Undo sidebar change" : action;
     }
     public pure function mark(action: string) -> string {
-        return action == "play" ? "▶" : action == "queue" ? "≡" : action == "add" ? "+" : action == "save" || self.offline-toggle(action) ? "↓"
+        return action == "undo-pin" ? "undo" : action == "play" ? "▶" : action == "queue" ? "≡" : action == "add" ? "+" : action == "save" || self.offline-toggle(action) ? "↓"
             : action == "new-folder" || action == "subfolder" || action == "move-to" ? "folder"
             : action == "reorder" || action == "order" ? "≡" : action == "rename-folder" || action == "rename" ? "rename" : action == "undo-layout" ? "←"
             : action == "remove" || action == "delete" || action == "dissolve" ? "−"
@@ -22,7 +22,7 @@ export global ActionCopy {
             : action == "artist" || action == "open-artist" ? "◉" : "";
     }
     public pure function offline-toggle(action: string) -> bool {
-        return action == "pin-playlist" || action == "unpin-playlist";
+        return action == "pin-playlist" || action == "unpin-playlist" || action == "undo-pin";
     }
     public pure function separates(previous: string, action: string) -> bool {
         return action == "delete" || action == "dissolve" || action == "reorder" || self.offline-toggle(previous) || self.offline-toggle(action);
@@ -158,7 +158,7 @@ export component OverflowMenu inherits Rectangle {
                         border-width: self.selected && keys.has-focus ? 2px : 0px;
                         border-color: Theme.tertiary;
                         accessible-label: self.text + (root.item-context == "" ? "" : " · " + root.item-context);
-                        accessible-checkable: ActionCopy.offline-toggle(op);
+                        accessible-checkable: ActionCopy.offline-toggle(op) && op != "undo-pin";
                         accessible-checked: op == "unpin-playlist";
                         changed has-hover => { if self.has-hover { menu.highlighted = i; } }
                         clicked => { menu.choose(op); }

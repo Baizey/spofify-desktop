@@ -135,6 +135,8 @@ pub(super) struct Online {
     connection_id: String,
     pub detached: bool,
     pub(super) detached_owner: bool,
+    // The room snapshot was confirmed while the native output was private.
+    deferred_snapshot: bool,
     interrupted_route: Option<socket::ReattachBasis>,
     pub superseded: bool,
     gap: bool,
@@ -520,6 +522,7 @@ impl Engine {
         // Never export a speculative run as a detached visit or reattach claim.
         self.cancel_play_start(None);
         let departed = self.online.transport.take();
+        self.online.deferred_snapshot = false;
         self.disconnect_personal();
         self.online.return_offered = None;
         // A visit may have advanced again while the opening snapshot was in flight.
@@ -682,6 +685,7 @@ impl Engine {
                 }
                 self.update_bulk_device();
                 if private {
+                    self.online.deferred_snapshot = true;
                     if fresh {
                         self.publish_access();
                     }
@@ -727,9 +731,13 @@ impl Engine {
                         if cursor_changed && let Some(command) = &command {
                             self.submit_trial_pause(generation, command);
                         }
-                        if cursor_changed && self.online.claim_pending.take().is_some() {
-                            // An already-admitted shared transport update wins
-                            // even if it reaches us before the claim repair.
+                        if cursor_changed
+                            && (self.online.claim_pending.take().is_some()
+                                || self.online.deferred_snapshot)
+                        {
+                            // Open on the confirmed snapshot plus this cursor, not the
+                            // old intent from before an explicit Play left private
+                            // playback. A cursor also supersedes pending claim repair.
                             self.drive_native(NativeEvent::OpeningState(command.as_ref()));
                         } else {
                             // Recovery can acknowledge a Play/Jump with a
@@ -766,7 +774,9 @@ impl Engine {
                         .is_some_and(|owner| owner.generation == execute.generation)
                     && self.online.owns_output(&self.device_id)
                 {
-                    if self.online.claim_pending.take().is_some() {
+                    // Play may have retired private audio but been rejected without a
+                    // cursor echo. Bind the confirmed visit before executing Next/Seek.
+                    if self.online.claim_pending.take().is_some() || self.online.deferred_snapshot {
                         self.drive_native(NativeEvent::Snapshot);
                     }
                     self.cancel_play_start(None);
@@ -1349,10 +1359,20 @@ impl Engine {
                     }
                     _ => None,
                 };
-                if self.online.projection.register(id, basis, action)
-                    && let Some(start) = start
-                {
-                    self.begin_play_start(generation, start, true);
+                let leave_private =
+                    self.private_audio() && matches!(action, socket::Action::Play { .. });
+                if self.online.projection.register(id, basis, action) {
+                    if leave_private {
+                        // A refused write or an enqueue must not stop private audio.
+                        self.retire_private_audio();
+                        // This Play starts a new visit even for the same recording.
+                        // A device handoff, in contrast, continues its existing visit.
+                        if let Some(audio) = &mut self.audio {
+                            audio.discard_cache();
+                        }
+                    } else if let Some(start) = start {
+                        self.begin_play_start(generation, start, true);
+                    }
                 }
                 self.action_status = "";
                 self.online.result_status = "";
@@ -1687,6 +1707,10 @@ impl Engine {
         let Some(audio) = &mut self.audio else {
             return;
         };
+        let snapshot = matches!(event, NativeEvent::Snapshot | NativeEvent::OpeningState(_));
+        if snapshot {
+            self.online.deferred_snapshot = false;
+        }
         let cx = native::Context {
             mode,
             session_id: self.online.projection.session_id().unwrap_or_default(),
@@ -1700,7 +1724,7 @@ impl Engine {
                 NativeEvent::State(command) | NativeEvent::OpeningState(command) => *command,
                 NativeEvent::Execute(command) => Some(command),
             },
-            snapshot: matches!(event, NativeEvent::Snapshot | NativeEvent::OpeningState(_)),
+            snapshot,
             sampled_at_ms: now_ms(),
             clock_offset_ms: self.online.clock_offset_ms,
             crossfade: self.crossfade_enabled.load(Ordering::Acquire),
@@ -2265,6 +2289,246 @@ mod tests {
 
     fn next_command(peer: &mut socket::TestPeer) -> Option<serde_json::Value> {
         std::iter::from_fn(|| peer.read()).find(|frame| frame["type"] == "command")
+    }
+
+    #[tokio::test]
+    async fn first_online_play_of_the_same_saved_track_opens_on_the_echoed_visit() {
+        use crate::engine::Command;
+
+        async fn hear_audio(pcm: &mut rodio::mixer::MixerSource) {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !pcm.by_ref().take(80).any(|s| s != 0.0) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the verified file must produce PCM");
+        }
+
+        let dir = Fixture(
+            std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(uuid::Uuid::new_v4().to_string()),
+        );
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir.0)
+            .unwrap();
+        let store = OfflineStore::open(&dir.0).unwrap();
+        let (mut e, _old, mut pcm) = start_fixture();
+        let account = e.account.as_ref().unwrap();
+        let (api, session) = (account.api.clone(), account.session.clone());
+        store.test_install(&api, &session, "cached", &wav());
+        e.set_offline(true);
+        let input = store.read(&api, &session, "cached").unwrap();
+        let track = LocalTrack {
+            id: input.item.id.clone(),
+            recording: Some(input.recording),
+            duration: 1.0,
+            ..Default::default()
+        };
+        let mode_stamp = *session.network_changes().borrow();
+        e.command(
+            Command::PlaySaved {
+                mode_stamp,
+                queue: vec![track.clone(), track],
+                index: 1,
+                input,
+                store: store.clone(),
+            }
+            .scoped(e.epoch),
+        );
+        hear_audio(&mut pcm).await;
+        let run = e.audio.as_ref().unwrap().run_identity().unwrap();
+        let private = e.room_token().unwrap();
+        e.command(Command::toggle(private.clone(), true).scoped(e.epoch));
+
+        // The socket knows this desktop already owns a playing room. Neither
+        // reconnect nor an enqueue may start that stale intent over our pause.
+        let (socket, mut peer) = socket::Socket::test_peer(session.clone(), START_TRANSPORT);
+        e.socket = Some(socket);
+        e.set_offline(false);
+        e.local_read_slot = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut room = roster_snapshot(&e, Some("owner"), 1);
+        room.connection_id = "returned".into();
+        room.player.cursor.desired_playing = true;
+        peer.set_opening_snapshot(&room, true);
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(room))));
+        let selection: player::Selection = crate::pages::track_selection("cached", None).into();
+        e.command(
+            Command::Playback(Action::Enqueue {
+                selection: selection.clone(),
+            })
+            .scoped(e.epoch),
+        );
+        assert_eq!(next_command(&mut peer).unwrap()["action"]["type"], "add");
+        assert_eq!(e.room_token(), Some(private));
+        assert_eq!(e.local.entries.len(), 2);
+        assert!(!e.wants_pause());
+
+        e.command(
+            Command::Playback(Action::Play {
+                selection,
+                shuffle: false,
+            })
+            .scoped(e.epoch),
+        );
+        let sent = next_command(&mut peer).unwrap();
+        assert_eq!(sent["action"]["type"], "play");
+        assert!(!e.private_audio());
+        assert!(e.online.primary.is_none());
+        assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+        let mut echo = play_echo(sent["id"].as_str().unwrap(), "new-visit", 9, 3);
+        echo.command = Some(serde_json::from_value(sent.clone()).unwrap());
+        e.tick_with_event(Some(start_event(EventKind::State(echo))));
+        let (request, task) = e
+            .online
+            .primary
+            .as_ref()
+            .expect("Play must not need another snapshot");
+        task.abort();
+        assert_eq!(request.id, "cached");
+        assert!(!request.portable_only);
+        e.complete_online(
+            request.clone(),
+            Some(store.read(&api, &session, "cached").unwrap().source),
+        );
+        hear_audio(&mut pcm).await;
+        e.tick();
+        assert_ne!(e.audio.as_ref().unwrap().run_identity(), Some(run));
+        assert_eq!(
+            e.online.native.cursor().unwrap().occurrence.as_deref(),
+            Some("new-visit")
+        );
+        let view = e.player_view();
+        assert!(view.playing && !view.local_playback && view.saved_playback.is_some());
+        assert_eq!(view.queue.len(), 1);
+        assert_eq!(view.queue[0].key, "9");
+        assert!(
+            std::iter::from_fn(|| peer.read()).any(|f| f["settlements"][0]["id"] == sent["id"]
+                && f["settlements"][0]["status"] == "applied")
+        );
+    }
+
+    #[tokio::test]
+    async fn same_track_play_leaves_detached_audio_only_on_admission_and_rechecks_ownership() {
+        use crate::engine::Command;
+
+        let (mut e, _old, mut pcm) = start_fixture();
+        e.local_read_slot = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut room = roster_snapshot(&e, Some("owner"), 1);
+        room.player.queue.truncate(1);
+        room.player.queue[0].id = "cached".into();
+        room.player.cursor.desired_playing = true;
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(room.clone()))));
+        let request = e.online.primary.as_ref().unwrap().0.clone();
+        e.complete_online(request, Some(wav().into()));
+        assert!(pcm.by_ref().take(80).any(|s| s != 0.0));
+        let run = e.audio.as_ref().unwrap().run_identity();
+        e.set_offline(true);
+        e.tick();
+        let session = e.account.as_ref().unwrap().session.clone();
+        let (socket, mut peer) = socket::Socket::test_peer(session, START_TRANSPORT);
+        e.socket = Some(socket);
+        e.set_offline(false);
+        room.connection_id = "returned".into();
+        peer.set_opening_snapshot(&room, true);
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(room))));
+
+        let play = || {
+            Command::Playback(Action::Play {
+                selection: crate::pages::track_selection("cached", None).into(),
+                shuffle: false,
+            })
+        };
+        while e.socket.as_ref().unwrap().sync(START_TRANSPORT).is_ok() {}
+        e.command(play().scoped(e.epoch));
+        assert!(next_command(&mut peer).is_none());
+        assert!(e.private_audio());
+        assert_eq!(e.audio.as_ref().unwrap().run_identity(), run);
+        assert!(pcm.by_ref().take(80).any(|s| s != 0.0));
+
+        e.command(play().scoped(e.epoch));
+        let sent = next_command(&mut peer).unwrap();
+        let mut echo = play_echo(sent["id"].as_str().unwrap(), "new-visit", 9, 3);
+        echo.command = Some(serde_json::from_value(sent).unwrap());
+        e.tick_with_event(Some(start_event(EventKind::State(echo))));
+        // Even a cacheable completed input belongs to the retired occurrence.
+        let request = e.online.primary.as_ref().unwrap().0.clone();
+        assert!(!request.portable_only);
+        assert!(e.audio.as_ref().unwrap().cached("cached").is_none());
+        peer.set_owner_generation(None);
+        e.complete_online(request, Some(wav().into()));
+        assert!(e.audio.as_ref().unwrap().run_identity().is_none());
+        assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+    }
+
+    #[tokio::test]
+    async fn rejected_first_online_play_still_allows_conditional_next_and_seek() {
+        for (action, key, position_ms) in [(Action::Next, 2, 0), (Action::Seek(4.0), 1, 4000)] {
+            let (mut e, _old, _pcm) = start_fixture();
+            e.local_read_slot = Arc::new(tokio::sync::Semaphore::new(0));
+            let mut room = roster_snapshot(&e, Some("owner"), 1);
+            e.tick_with_event(Some(start_event(EventKind::Snapshot(room.clone()))));
+            e.set_offline(true);
+            e.detached_action(Action::Seek(1.0));
+
+            let session = e.account.as_ref().unwrap().session.clone();
+            let (socket, mut peer) = socket::Socket::test_peer(session, START_TRANSPORT);
+            e.socket = Some(socket);
+            e.set_offline(false);
+            room.connection_id = "returned".into();
+            peer.set_opening_snapshot(&room, true);
+            e.tick_with_event(Some(start_event(EventKind::Snapshot(room.clone()))));
+
+            // A peer's command cannot consume the opening while still private.
+            e.tick_with_event(Some(start_event(EventKind::Execute(socket::Execute {
+                generation: room.owner.generation,
+                revision: room.revision,
+                command: socket::Command {
+                    id: "peer:1".into(),
+                    issued_at_ms: 1,
+                    basis: e.online.projection.basis(&socket::Action::Next).unwrap(),
+                    action: socket::Action::Next,
+                },
+            }))));
+            assert!(e.private_audio());
+            assert_eq!(e.online.native.cursor().unwrap().position_ms, 1000);
+
+            e.online_action(Action::Play {
+                selection: crate::pages::track_selection("cached", None).into(),
+                shuffle: false,
+            });
+            let play = next_command(&mut peer).unwrap();
+            e.tick_with_event(Some(receipt(
+                &play,
+                room.revision,
+                socket::ResultStatus::Failed,
+            )));
+            assert!(!e.private_audio());
+            assert!(e.online.native.cursor().is_none());
+
+            e.online_action(action);
+            let sent = next_command(&mut peer).unwrap();
+            e.tick_with_event(Some(start_event(EventKind::Execute(socket::Execute {
+                generation: room.owner.generation,
+                revision: room.revision,
+                command: serde_json::from_value(sent.clone()).unwrap(),
+            }))));
+            let cursor = e.online.native.cursor().unwrap();
+            assert_eq!((cursor.key, cursor.position_ms), (key, position_ms));
+            assert_eq!(
+                e.online.projection.confirmed().unwrap().cursor,
+                room.player.cursor
+            );
+            assert!(std::iter::from_fn(|| peer.read()).any(|frame| {
+                let settlement = &frame["settlements"][0];
+                settlement["id"] == sent["id"]
+                    && settlement["status"] == "applied"
+                    && settlement["cursor"] == serde_json::json!(cursor)
+            }));
+        }
     }
 
     #[tokio::test]

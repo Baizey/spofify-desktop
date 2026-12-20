@@ -97,34 +97,6 @@ pub async fn waveform(api: &Api, session: &Session, track_id: &str) -> Result<Wa
     Ok(result)
 }
 
-/// A 404 is an ordinary no-cover result. Use the application's static fallback.
-pub async fn artwork(
-    api: &Api,
-    session: &Session,
-    track_id: &str,
-) -> Result<Option<Artwork>, ApiError> {
-    let network = session.network_changes();
-    let (mime, body) = match api
-        .track_resource(session, track_id, TrackResource::Artwork)
-        .await
-    {
-        Ok(value) => value,
-        Err(err) if err.status == 404 => {
-            api.authenticated_account(session)?;
-            return Ok(None);
-        }
-        Err(err) => return Err(err),
-    };
-    let result = tokio::task::spawn_blocking(move || decode_artwork(&mime, &body))
-        .await
-        .map_err(|_| INVALID)??;
-    api.authenticated_account(session)?;
-    if network.has_changed().unwrap_or(true) || session.is_offline() {
-        return Err(INVALID);
-    }
-    Ok(Some(result))
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LyricsState {
@@ -587,7 +559,7 @@ fn artwork_format(mime: &str) -> Option<ImageFormat> {
     }
 }
 
-fn decode_artwork(mime: &str, body: &[u8]) -> Result<Artwork, ApiError> {
+pub(crate) fn decode_artwork(mime: &str, body: &[u8]) -> Result<Artwork, ApiError> {
     if body.is_empty() || body.len() > TrackResource::Artwork.max_bytes() {
         return Err(INVALID);
     }

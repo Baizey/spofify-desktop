@@ -38,9 +38,9 @@ Click a sidebar playlist to open it. Double-click to play it. Use **+** to creat
 
 Drag between rows to reorder, onto a folder to file, or onto **Playlists** to return to the top level. With the keyboard, press **Space**, choose a position with **↑** or **↓**, then press **Enter** to place or **Esc** to cancel. **+ → Undo sidebar change** reverses the last edit. Folders and order are saved on this computer for this account. Dissolving a folder keeps its contents.
 
-While connected, choose **Save offline** on tracks, albums, artists, or playlists. Open **Settings → Saved offline** to see saved music and check playlist download progress. Streaming alone doesn't save a track.
+While connected, choose **Save offline** on tracks, albums, artists, or playlists. Albums, artists and playlists download in the background. Their save button shows progress, then a check when saved. Open **Settings → Saved offline** to see saved music and pending downloads. Removing a collection leaves it playable for 10 minutes. Choose **Undo** to keep it, even offline. Streaming alone doesn't save a track.
 
-Choose **Settings → Player & device → Work offline** to search and play downloaded music without connecting to the server. To reopen offline later, make sure **Keep me signed in** succeeds while online, finish your downloads, and switch to **Work offline** before quitting. The keyring must be unlocked when you reopen Spofify. Downloads stay on this computer and are tied to your account and server address. Lyrics are available offline only when included in the download. Offline listens aren't added to server history.
+Choose **Settings → Saved offline → Work offline** to search and play downloaded music without connecting to the server. To reopen offline later, make sure **Keep me signed in** succeeds while online, finish your downloads, and switch to **Work offline** before quitting. The keyring must be unlocked when you reopen Spofify. Downloads stay on this computer and are tied to your account and server address. Lyrics are available offline only when included in the download. Offline listens aren't added to server history.
 
 If the connection drops, Spofify keeps trying to reconnect in the background. **Work offline** stops those attempts. Choose **Go online** to leave manual offline mode and allow automatic reconnection again.
 

@@ -19,7 +19,7 @@ import { DeviceRow } from "output-picker.slint";
 import { NowPlaying, TimedLyricLine, LyricPosition, LyricSeekScale } from "now-playing.slint";
 export { LyricSeekScale }
 import { Settings } from "settings.slint";
-import { PlayerSettings } from "player-settings.slint";
+import { DeviceSettings, PlayerSettings } from "player-settings.slint";
 import { ApiTokens, TokenSettings, TokenPage, TokenCopy, TokenRow, TokenForm, TokenLifetime } from "tokens.slint";
 export { ApiTokens, TokenPage, TokenCopy, TokenRow, TokenForm, TokenLifetime }
 import { WorkspaceRail } from "workspace-parts.slint";
@@ -46,7 +46,7 @@ export struct PlaylistActions {
     play: bool, queue: bool, offline-action: string, rename: bool, rules: bool, remove-action: string,
 }
 
-export struct PlaylistOfflineState { saved: bool, feedback: string }
+export struct PlaylistOfflineState { saved: bool, feedback: string, indicator: PlaylistListOffline }
 
 struct RowRange { start: int, end: int }
 
@@ -300,7 +300,6 @@ export component AppWindow inherits Window {
     in property <string> playlist-order-scope;
     in property <bool> playlist-order-pending;
     callback playlist-order-drop(string, string, string);
-    in property <int> saved-pin-focus-serial;
     callback navigate(string);
     callback row-action(string, int);
     callback page-action(string, string);
@@ -445,7 +444,6 @@ export component AppWindow inherits Window {
     property <bool> queue-controls: local-playback ? queue-rows.length > 0 : !local-mode && remote-controls;
     property <string> catalog-title: page-kind == "offline" ? "Saved offline" : page-title != "" ? page-title : Copy.title(page-kind);
     in-out property <string> form-return;
-    property <string> saved-removal-key;
     property <string> confirmation-title;
     property <int> form-focus-serial;
     changed wide => { root.compact-queue-open = false; }
@@ -466,7 +464,7 @@ export component AppWindow inherits Window {
         root.form-description = "";
         root.form-value = "";
         root.form-mode = mode;
-        if mode != "remove-saved" { root.page-action("prepare-" + mode, ""); }
+        root.page-action("prepare-" + mode, "");
     }
     public function show-playlist-editor(key: string, mode: string, name: string, description: string, rules: string, target: string, revision: string) {
         if root.page-key == key && root.is-playlist && !root.editor-open && !root.compact-queue-open && !root.local-mode {
@@ -480,32 +478,18 @@ export component AppWindow inherits Window {
             if mode == "rules" { Filters.begin(target, revision); }
         }
     }
-    function confirm-saved-removal(action: string) {
-        root.edit-form("remove-saved");
-        root.form-return = action;
-        root.saved-removal-key = root.page-key;
-        root.confirmation-title = root.playlist-detail ? root.catalog-title : "";
-        root.form-error = "";
-    }
     function cancel-form() {
-        if root.form-mode != "remove-saved" { root.page-action("cancel-form", root.form-mode); }
+        root.page-action("cancel-form", root.form-mode);
         root.form-mode = "";
         root.form-name = "";
         root.form-description = "";
         root.form-value = "";
     }
     function submit-form() {
-        if root.form-mode == "remove-saved" {
-            if root.saved-removal-key == root.page-key
-                && (root.form-return == root.playlist-actions.remove-action || root.form-return == root.playlist-actions.offline-action) {
-                root.page-action(root.form-return, "");
-            } else { root.form-error = "This saved collection changed. Close the confirmation and open it again."; }
-        }
-        else { root.page-action(root.form-mode, root.form-mode == "rules" || root.form-mode == "new-rules" ? root.form-value : root.form-mode == "delete" ? "" : root.form-name); }
+        root.page-action(root.form-mode, root.form-mode == "rules" || root.form-mode == "new-rules" ? root.form-value : root.form-mode == "delete" ? "" : root.form-name);
     }
     function catalog-action(action: string) {
         if action == "new-manual" || action == "new-rules" { root.edit-form(action); }
-        else if action == "remove" { root.confirm-saved-removal(action); }
         else { root.page-action(action, ""); }
     }
 
@@ -761,11 +745,6 @@ export component AppWindow inherits Window {
                 else { rail.restore-focus(); }
                 root.form-focus-serial += 1;
             }
-        }
-        property <int> saved-pin-focus: root.saved-pin-focus-serial;
-        changed saved-pin-focus => {
-            if root.page-kind == "offline"
-                && !root.editor-open && !root.compact-queue-open { rail.restore-focus(); }
         }
         function toggle-queue(by-pointer: bool) {
             if root.editor-open { return; }
@@ -1092,6 +1071,9 @@ export component AppWindow inherits Window {
                                     kind: root.page-kind; title: root.catalog-title; subtitle: root.page-subtitle;
                                     scope: root.page-key + "|" + root.browse-model-key;
                                     artwork: root.page-artwork; credits: root.page-credits; actions: root.page-actions;
+                                    offline-action: root.playlist-actions.offline-action;
+                                    saved: root.playlist-offline-state.saved; offline-feedback: root.playlist-offline-state.feedback;
+                                    offline-mark: root.playlist-offline-state.indicator;
                                     search-kind: root.search-kind; active: self.visible && !root.editor-open && !root.compact-queue-open;
                                     filter(kind) => { root.filter-search(kind); }
                                     action(op) => { root.catalog-action(op); }
@@ -1125,6 +1107,7 @@ export component AppWindow inherits Window {
                                     offline-action: self.visible ? root.playlist-actions.offline-action : "";
                                     remove-action: self.visible ? root.playlist-actions.remove-action : "";
                                     saved: root.playlist-offline-state.saved; offline-feedback: root.playlist-offline-state.feedback;
+                                    offline-mark: root.playlist-offline-state.indicator;
                                     status: root.page-status; error: root.page-error; loading: root.page-busy;
                                     click-scope: root.page-key + "|" + root.browse-model-key;
                                     order-scope: root.playlist-order-scope;
@@ -1132,7 +1115,6 @@ export component AppWindow inherits Window {
                                     command(op) => {
                                         if op == "order" { main.begin-playlist-order(); }
                                         else if op == "add-songs" { shell.open-add-songs(); }
-                                        else if op == "remove" || op == "unpin-playlist" { root.confirm-saved-removal(op); }
                                         else { root.page-action(op, ""); }
                                     }
                                 }
@@ -1192,7 +1174,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
-                            if root.is-settings: settings := Settings {
+                            if root.is-settings: Settings {
                                 version: root.build-version;
                                 account: root.account-tab;
                                 saved: root.settings-saved;
@@ -1211,14 +1193,16 @@ export component AppWindow inherits Window {
                                     focused(y, h) => { catalog-scroll.reveal(self.absolute-position.y - catalog.absolute-position.y + y, h); }
                                     top => { catalog-scroll.set-scroll(0px); }
                                 }
-                                if !root.account-tab && !root.settings-saved: PlayerSettings {
+                                if root.settings-saved: DeviceSettings {
                                     offline: root.show-offline-status; manual-offline: root.manual-offline;
                                     reconnecting: root.show-reconnecting;
-                                    crossfade-enabled: root.crossfade-enabled; crossfade-status: root.crossfade-status;
                                     music-storage: root.music-storage;
-                                    open-downloads => { settings.open-saved(); }
-                                    crossfade-changed(enabled) => { root.crossfade-changed(enabled); }
                                     toggle-offline => { root.flip-offline(); }
+                                    focused(y, h) => { catalog-scroll.reveal(self.absolute-position.y - catalog.absolute-position.y + y, h); }
+                                }
+                                if !root.account-tab && !root.settings-saved: PlayerSettings {
+                                    crossfade-enabled: root.crossfade-enabled; crossfade-status: root.crossfade-status;
+                                    crossfade-changed(enabled) => { root.crossfade-changed(enabled); }
                                     seekbar-style: root.seekbar-style;
                                     seekbar-style-changed(style) => { root.seekbar-style-changed(style); }
                                     focused(y, h) => { catalog-scroll.reveal(self.absolute-position.y - catalog.absolute-position.y + y, h); }
@@ -1698,7 +1682,6 @@ export component AppWindow inherits Window {
                 if root.editor-open && !root.rule-editing: Editor {
                     x: 0px; y: root.toolbar-height; width: parent.width; height: parent.height - self.y;
                     confirm-subject: root.confirmation-title;
-                    remove-offline-save: root.form-return == "unpin-playlist";
                     mode: root.form-mode; name <=> root.form-name; description <=> root.form-description;
                     error: root.form-error; busy: root.form-busy;
                     cancel => { root.cancel-form(); } save => { root.submit-form(); }

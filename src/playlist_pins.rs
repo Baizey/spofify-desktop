@@ -1,4 +1,4 @@
-//! Durable playlist intent and its account-scoped background worker. The store
+//! Durable offline pins and their account-scoped background worker. The store
 //! owns intent tokens and committed membership; this actor only schedules work
 //! and projects lightweight status for the desk.
 
@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 
 use futures_util::future::BoxFuture;
@@ -20,18 +20,18 @@ use tokio::{
 
 use crate::{
     api::ApiError,
-    collections,
+    collections::{self, Kind},
     desk::Access,
     personal_bridge::Link,
-    playlist_pin_store::{Record, Store, Target, fingerprint},
+    playlist_pin_store::{CHANGED, Change, Record, Store, Target, fingerprint},
 };
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_PIN_ATTEMPTS: u8 = 3;
-const STALE: ApiError = error("The account or connection changed. Try again.");
-const OFFLINE: ApiError = error("Saving this playlist requires a connection.");
+const STALE: ApiError = error("The account or connection changed.");
+const OFFLINE: ApiError = error("Saving offline requires a connection.");
 const DETAIL_CHANGED: ApiError = error("This playlist is still updating.");
-const UNAVAILABLE: ApiError = error("Saved playlists are unavailable. Try again.");
+const UNAVAILABLE: ApiError = error("Saved collections are unavailable.");
 
 const fn error(message: &'static str) -> ApiError {
     ApiError {
@@ -55,8 +55,10 @@ pub(crate) struct Status {
     pub(crate) target: Target,
     pub(crate) key: String,
     pub(crate) wanted: bool,
+    pub(crate) undo_token: Option<String>,
     pub(crate) has_committed: bool,
     pub(crate) phase: Phase,
+    token: String,
     committed: Option<Fingerprint>,
     hint: Option<&'static str>,
 }
@@ -72,6 +74,7 @@ pub(crate) enum Phase {
 impl Status {
     pub(crate) fn label(&self) -> String {
         match (self.phase, self.has_committed) {
+            (_, _) if self.undo_token.is_some() => "Removal pending".into(),
             (_, _) if !self.wanted => "Not saved on this device".into(),
             (Phase::Saved, _) => "Saved on this device".into(),
             (Phase::Pending, true) => "Saved · Refresh pending".into(),
@@ -93,6 +96,7 @@ impl Status {
     /// actionable state information beside it.
     pub(crate) fn detail_feedback(&self) -> String {
         match (self.phase, self.has_committed) {
+            (_, _) if !self.wanted => String::new(),
             (Phase::Saved, _) => String::new(),
             (Phase::Pending, true) => "Refresh pending".into(),
             (Phase::Pending, false) => "Waiting to download".into(),
@@ -123,6 +127,7 @@ impl Status {
         self.target == other.target
             && self.key == other.key
             && self.wanted == other.wanted
+            && self.undo_token == other.undo_token
             && self.committed == other.committed
     }
 
@@ -132,10 +137,12 @@ impl Status {
             target: Target {
                 id: "mix".into(),
                 title: "Mix".into(),
-                kind: crate::api::library::PlaylistKind::Manual,
+                kind: Kind::Manual,
             },
             key: "mix".into(),
             wanted: true,
+            undo_token: None,
+            token: "fixture".into(),
             has_committed,
             phase,
             committed: None,
@@ -149,8 +156,8 @@ fn retry_feedback(error: ApiError, retrying: bool) -> (Phase, Option<&'static st
         Some(error.message)
     } else {
         Some(match error.status {
-            404 => "A song or playlist is no longer available.",
-            409 => "The playlist or its audio changed.",
+            404 => "A song or collection is no longer available.",
+            409 => "The collection or its audio changed.",
             429 => "The server is busy.",
             _ => "Download interrupted",
         })
@@ -162,29 +169,69 @@ fn retry_feedback(error: ApiError, retrying: bool) -> (Phase, Option<&'static st
 pub(crate) struct Controller {
     access: AccessRx,
     epoch: Arc<AtomicU64>,
-    requests: mpsc::Sender<Set>,
+    requests: mpsc::Sender<Command>,
+    view: watch::Receiver<View>,
 }
 
 impl Controller {
-    pub(crate) async fn set(
+    pub(crate) fn set(
         &self,
         access: &Access,
         target: Target,
         wanted: bool,
-    ) -> Result<(), ApiError> {
-        let scope = Scope::capture(access, &self.epoch)?;
-        scope.check_set(&self.access, wanted)?;
-        let (reply, result) = oneshot::channel();
-        self.requests
-            .send(Set {
-                scope,
-                target,
-                wanted,
-                reply,
-            })
-            .await
-            .map_err(|_| UNAVAILABLE)?;
-        result.await.map_err(|_| UNAVAILABLE)?
+    ) -> impl Future<Output = Result<(), ApiError>> + Send + 'static {
+        let change = if wanted {
+            Change::Save
+        } else {
+            // Capture the observed pin before handing the future to a task. A
+            // delayed removal must not cancel an intervening undo or re-admission.
+            let token = collections::pin_key(access, target.kind, &target.id)
+                .ok()
+                .and_then(|key| {
+                    self.view
+                        .borrow()
+                        .records
+                        .get(&key)
+                        .map(|s| s.token.clone())
+                });
+            Change::Remove(token)
+        };
+        self.change(access, target, change)
+    }
+
+    pub(crate) fn undo(
+        &self,
+        access: &Access,
+        target: Target,
+        token: String,
+    ) -> impl Future<Output = Result<(), ApiError>> + Send + 'static {
+        self.change(access, target, Change::Undo(token))
+    }
+
+    fn change(
+        &self,
+        access: &Access,
+        target: Target,
+        change: Change,
+    ) -> impl Future<Output = Result<(), ApiError>> + Send + 'static {
+        let scope = Scope::capture(access, &self.epoch);
+        let controller = self.clone();
+        async move {
+            let scope = scope?;
+            scope.check_set(&controller.access, matches!(change, Change::Save))?;
+            let (reply, result) = oneshot::channel();
+            controller
+                .requests
+                .send(Command {
+                    scope,
+                    target,
+                    change,
+                    reply,
+                })
+                .await
+                .map_err(|_| UNAVAILABLE)?;
+            result.await.map_err(|_| UNAVAILABLE)?
+        }
     }
 }
 
@@ -209,7 +256,7 @@ type Transfer = Arc<
             Target,
             watch::Sender<Progress>,
             Live,
-        ) -> BoxFuture<'static, Result<collections::PlaylistSave, ApiError>>
+        ) -> BoxFuture<'static, Result<collections::PinSave, ApiError>>
         + Send
         + Sync,
 >;
@@ -219,9 +266,9 @@ fn transfer(
     target: Target,
     report: watch::Sender<Progress>,
     live: Live,
-) -> BoxFuture<'static, Result<collections::PlaylistSave, ApiError>> {
+) -> BoxFuture<'static, Result<collections::PinSave, ApiError>> {
     Box::pin(async move {
-        collections::complete_playlist(
+        collections::complete_pin(
             &access,
             &target,
             |verified, total| {
@@ -254,6 +301,7 @@ fn start_with(
             access,
             epoch,
             requests,
+            view: updates.clone(),
         },
         updates,
     )
@@ -348,17 +396,17 @@ impl Scope {
                 return Err(OFFLINE);
             }
         } else {
-            // Unpin is a local mutation, valid through a mode transition.
+            // Removal, undo and expiry are local, valid through a mode transition.
             self.current_account(rx)?;
         }
         Ok(())
     }
 }
 
-struct Set {
+struct Command {
     scope: Scope,
     target: Target,
-    wanted: bool,
+    change: Change,
     reply: oneshot::Sender<Result<(), ApiError>>,
 }
 
@@ -432,6 +480,9 @@ struct Entry {
     intent: Arc<Record>,
     backoff: Backoff,
     stopped: bool,
+    // Only a pin first discovered by scanning may be removed by a request
+    // submitted before the controller had a token for it.
+    discovered: bool,
     turn: u64,
 }
 
@@ -480,6 +531,23 @@ impl Rows {
             .min()
     }
 
+    /// Wall time survives restarts; Tokio's monotonic clock only schedules the
+    /// next check. Reconcile with live storage before retiring a Saved detail:
+    /// another process may already have undone this removal.
+    fn expiry(&self, now: Instant) -> Option<(Instant, Arc<Record>)> {
+        let elapsed = UNIX_EPOCH.elapsed().ok()?;
+        self.entries
+            .values()
+            .filter(|entry| !entry.stopped)
+            .filter_map(|entry| {
+                let until = entry.intent.undo_until?;
+                let due = now + Duration::from_millis(until).saturating_sub(elapsed);
+                Some((entry.backoff.due.unwrap_or(now).max(due), entry))
+            })
+            .min_by_key(|(due, _)| *due)
+            .map(|(due, entry)| (due, entry.intent.clone()))
+    }
+
     fn interrupt(&mut self) {
         for entry in self.entries.values_mut() {
             if matches!(entry.status.phase, Phase::Downloading { .. }) {
@@ -503,17 +571,23 @@ impl Rows {
             if let Some(previous) = old.remove(key) {
                 self.entries.insert(key.clone(), previous);
             }
-            self.put(record);
+            self.update(record, true);
         }
     }
 
-    fn put(&mut self, Stored { intent, committed }: Stored) {
+    fn put(&mut self, record: Stored) {
+        self.update(record, false);
+    }
+
+    fn update(&mut self, Stored { intent, committed }: Stored, discovered: bool) {
         let has_committed = committed.is_some();
         let key = intent.key.clone();
         let status = Status {
             target: intent.target.clone(),
             key: key.clone(),
             wanted: intent.wanted,
+            undo_token: intent.undoable().then(|| intent.token.clone()),
+            token: intent.token.clone(),
             has_committed,
             phase: if has_committed {
                 Phase::Saved
@@ -524,7 +598,7 @@ impl Rows {
             hint: None,
         };
         if let Some(old) = self.entries.get_mut(&key)
-            && old.intent.token == intent.token
+            && *old.intent == intent
             && old.status.committed == committed
         {
             // Idempotent Set and local reloads do not restart the same job.
@@ -542,6 +616,7 @@ impl Rows {
                 intent: Arc::new(intent),
                 backoff: Backoff::default(),
                 stopped: false,
+                discovered,
                 turn: 0,
             },
         );
@@ -563,11 +638,16 @@ impl Rows {
                     durable = true;
                     view.records.insert(key.clone(), entry.status.clone());
                 } else if let Some(old) = view.records.get_mut(key)
-                    && (old.phase != entry.status.phase || old.hint != entry.status.hint)
+                    && (old.phase != entry.status.phase
+                        || old.hint != entry.status.hint
+                        || old.token != entry.status.token)
                 {
+                    // An identical refresh rotates the removal fence, but not the
+                    // Saved page's content revision.
                     phase = true;
                     old.phase = entry.status.phase;
                     old.hint = entry.status.hint;
+                    old.token.clone_from(&entry.status.token);
                 }
             }
             if durable {
@@ -640,7 +720,7 @@ impl Attempt {
                     live()?;
                     let store = open(&online)?;
                     let committed = fingerprint(&save.membership);
-                    let _audio_guard = collections::lock_playlist_members(&online, &save)?;
+                    let _audio_guard = collections::lock_pin_members(&online, &save)?;
                     live()?;
                     Ok(store
                         .publish(&online, &work, expected_committed, save.membership, || {
@@ -677,6 +757,11 @@ impl Drop for Attempt {
 
 enum StorageResult {
     Listed(Scope, Result<Vec<Stored>, ApiError>),
+    Expired {
+        scope: Scope,
+        job: Arc<Record>,
+        result: Result<Option<Stored>, ApiError>,
+    },
     Set {
         scope: Scope,
         before: Option<String>,
@@ -688,7 +773,7 @@ enum StorageResult {
 enum Event {
     Access,
     Reconnect(u64),
-    Command(Option<Set>),
+    Command(Option<Command>),
     Storage(StorageResult),
     Attempt(AttemptResult),
     Sample,
@@ -741,7 +826,7 @@ async fn reconnected(scope: Option<&Scope>, last: Option<u64>) -> u64 {
 async fn run(
     mut access: AccessRx,
     epoch: Arc<AtomicU64>,
-    mut commands: mpsc::Receiver<Set>,
+    mut commands: mpsc::Receiver<Command>,
     view: watch::Sender<View>,
     disk: Disk,
     transfer: Transfer,
@@ -843,6 +928,42 @@ async fn run(
             }
         }
         if let Some(scope) = &scope {
+            // A transfer can wait indefinitely on the network. Neither it nor
+            // offline mode may prevent a removal from expiring on time.
+            // Let user commands through between overdue records on startup.
+            if storage.is_none()
+                && commands.is_empty()
+                && let Some((due, job)) = rows.expiry(now)
+            {
+                if due <= now {
+                    let (disk, check, captured) = (disk.clone(), access.clone(), scope.clone());
+                    storage = Some(Box::pin(async move {
+                        let operation_scope = captured.clone();
+                        let work = job.clone();
+                        let result = disk
+                            .run(move |open| {
+                                let live = || operation_scope.check_set(&check, false);
+                                live()?;
+                                let access = &operation_scope.access;
+                                Ok(open(access)?
+                                    .expire(access, &work.key, &work.token, live)?
+                                    .map(Stored::from))
+                            })
+                            .await;
+                        StorageResult::Expired {
+                            scope: captured,
+                            job,
+                            result,
+                        }
+                    }));
+                } else {
+                    // Recheck the wall clock after sleep or a clock adjustment.
+                    wake = wake
+                        .into_iter()
+                        .chain([due, now + Duration::from_secs(30)])
+                        .min();
+                }
+            }
             rows.project(Some(scope.access.epoch), &view);
         } else {
             Rows::default().project(None, &view);
@@ -875,41 +996,54 @@ async fn run(
                 load_backoff = Backoff::default();
             }
             Event::Command(None) => receive = false,
-            Event::Command(Some(Set {
+            Event::Command(Some(Command {
                 scope: captured,
                 target,
-                wanted,
+                mut change,
                 reply,
             })) => {
-                if let Err(err) = captured.check_set(&access, wanted) {
+                let save = matches!(change, Change::Save);
+                if let Err(err) = captured.check_set(&access, save) {
                     let _ = reply.send(Err(err));
                     continue;
                 }
-                let key = match collections::playlist_key(&captured.access, &target.id) {
+                let key = match collections::pin_key(&captured.access, target.kind, &target.id) {
                     Ok(key) => key,
                     Err(err) => {
                         let _ = reply.send(Err(err));
                         continue;
                     }
                 };
-                if !wanted && attempt.as_ref().is_some_and(|a| a.job.key == key) {
-                    let work = attempt.take().unwrap();
-                    if let Some(entry) = rows.entries.get_mut(&work.job.key) {
-                        entry.status.phase = Phase::Pending;
-                    }
-                    drop(work);
-                }
                 let before = rows.entries.get(&key).map(|e| e.intent.token.clone());
+                if let Change::Remove(expected) = &mut change {
+                    // A request can arrive during the initial scan. Otherwise
+                    // reject stale cancellation before touching a new worker.
+                    if expected.is_none() && rows.entries.get(&key).is_some_and(|e| e.discovered) {
+                        *expected = before.clone();
+                    } else if *expected != before {
+                        let _ = reply.send(Err(CHANGED));
+                        continue;
+                    }
+                    if attempt
+                        .as_ref()
+                        .is_some_and(|a| a.job.key == key && a.job.target.kind == target.kind)
+                    {
+                        attempt = None;
+                        if let Some(entry) = rows.entries.get_mut(&key) {
+                            entry.status.phase = Phase::Pending;
+                        }
+                    }
+                }
                 let (disk, check) = (disk.clone(), access.clone());
                 storage = Some(Box::pin(async move {
                     let operation_scope = captured.clone();
                     let result = disk
                         .run(move |open| {
                             let live = || {
-                                operation_scope.check_set(&check, wanted)?;
+                                operation_scope.check_set(&check, save)?;
                                 let access = &operation_scope.access;
-                                if wanted
-                                    && target.kind == crate::api::library::PlaylistKind::Derived
+                                if save
+                                    && target.kind == Kind::Derived
                                     && !access
                                         .personal
                                         .can_download_playlist(access.epoch, &target.id)
@@ -921,7 +1055,7 @@ async fn run(
                             live()?;
                             let store = open(&operation_scope.access)?;
                             store
-                                .set(&operation_scope.access, target.clone(), wanted, live)
+                                .change(&operation_scope.access, &target, change, live)
                                 .map(Stored::from)
                         })
                         .await;
@@ -943,6 +1077,35 @@ async fn run(
                             load_backoff = Backoff::default();
                         }
                         Err(_) => load_backoff.fail(now),
+                    }
+                }
+            }
+            Event::Storage(StorageResult::Expired {
+                scope: captured,
+                job,
+                result,
+            }) => {
+                storage = None;
+                if captured.current_account(&access).is_ok()
+                    && let Some(entry) = rows.entries.get_mut(&job.key)
+                    && Arc::ptr_eq(&entry.intent, &job)
+                {
+                    match result {
+                        Ok(Some(record)) => rows.put(record),
+                        Ok(None) => {
+                            rows.entries.remove(&job.key);
+                        }
+                        Err(_) => {
+                            // Failed cleanup cannot extend the user's undo window.
+                            if !job.undoable() {
+                                entry.status.undo_token = None;
+                                entry.status.committed = None;
+                                entry.status.has_committed = false;
+                                entry.status.phase = Phase::Pending;
+                            }
+                            entry.backoff.fail(now);
+                            entry.stopped = entry.backoff.failures >= MAX_PIN_ATTEMPTS;
+                        }
                     }
                 }
             }
@@ -993,6 +1156,8 @@ async fn run(
                 {
                     match result {
                         AttemptResult::Saved { committed, token } => {
+                            entry.discovered = false;
+                            entry.status.token.clone_from(&token);
                             Arc::make_mut(&mut entry.intent).token = token;
                             entry.status.committed = Some(committed);
                             entry.status.has_committed = true;
@@ -1034,7 +1199,7 @@ async fn run(
 mod tests {
     use super::*;
     use crate::{
-        api::{Api, Origin, library::PlaylistKind},
+        api::{Api, Origin},
         playlist_pin_store::{Membership, Provenance},
     };
     use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
@@ -1044,7 +1209,7 @@ mod tests {
         Target {
             id: id.into(),
             title: "Playlist".into(),
-            kind: PlaylistKind::Manual,
+            kind: Kind::Manual,
         }
     }
 
@@ -1054,6 +1219,7 @@ mod tests {
             target: target(key),
             token: "synthetic-token".into(),
             wanted: true,
+            undo_until: None,
             committed: None,
         }
     }
@@ -1279,7 +1445,7 @@ mod tests {
         let (_access, rx) = watch::channel(Some(online.clone()));
         let fake: Transfer = Arc::new(move |_, _, _, _| {
             Box::pin(async move {
-                Ok(collections::PlaylistSave {
+                Ok(collections::PinSave {
                     membership: snapshot("Stale candidate"),
                     verified_ids: vec![],
                 })
@@ -1352,7 +1518,7 @@ mod tests {
             });
             let (controller, mut view) = start_with(rx, epoch.clone(), open, fake);
             let pin = target("lost");
-            let key = collections::playlist_key(&online, &pin.id).unwrap();
+            let key = collections::pin_key(&online, pin.kind, &pin.id).unwrap();
             controller.set(&online, pin.clone(), true).await.unwrap();
             assert_eq!(attempts.recv().await, Some(7));
             let terminal = |v: &View| v.records.get(&key).is_some_and(|s| s.phase == Phase::Retry);
@@ -1399,6 +1565,387 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn catalog_pins_resume_cancel_and_refresh_independently_for_the_same_id() {
+        use crate::{personal::PersonalUpdate, personal_bridge::PersonalHub};
+
+        let root = Fixture::new();
+        timeout(Duration::from_secs(5), async {
+            let hub = PersonalHub::default();
+            let api = Arc::new(Api::new(Origin::parse("https://music.invalid").unwrap()).unwrap());
+            let online = Access {
+                epoch: 7,
+                session: api.test_session(),
+                api,
+                offline: false,
+                personal: hub.access(),
+            };
+            let ready = |generation| {
+                hub.begin(online.epoch, generation);
+                hub.receive(
+                    online.epoch,
+                    generation,
+                    PersonalUpdate::Snapshot(Default::default()),
+                )
+                .unwrap();
+            };
+            ready(1);
+            let epoch = Arc::new(AtomicU64::new(online.epoch));
+            let (_access, rx) = watch::channel(Some(online.clone()));
+            let path = root.0.clone();
+            let open: Open = Arc::new(move |access| Store::open(&path, access));
+            let store = open(&online).unwrap();
+            let pin = |kind| Target {
+                kind,
+                ..target("shared")
+            };
+            let album = store
+                .set(&online, pin(Kind::Album), true, || Ok(()))
+                .unwrap();
+            let artist_key = collections::pin_key(&online, Kind::Artist, "shared").unwrap();
+            let (started, mut attempts) = mpsc::unbounded_channel();
+            let fake: Transfer = Arc::new(move |_, target, _, live| {
+                let started = started.clone();
+                Box::pin(async move {
+                    live()?;
+                    let (finish, result) = oneshot::channel();
+                    assert!(started.send((target.kind, live, finish)).is_ok());
+                    Ok(collections::PinSave {
+                        membership: result.await.unwrap(),
+                        verified_ids: vec![],
+                    })
+                })
+            });
+            let (controller, mut view) = start_with(rx, epoch, open, fake);
+            let (kind, live, finish) = attempts.recv().await.unwrap();
+            assert_eq!(kind, Kind::Album);
+
+            // Accept and queue other domains without waiting for the album.
+            let absent_removal = controller.set(&online, pin(Kind::Artist), false);
+            for kind in [Kind::Artist, Kind::Manual] {
+                controller.set(&online, pin(kind), true).await.unwrap();
+            }
+            assert_eq!(view.borrow().records.len(), 3);
+            assert_eq!(absent_removal.await, Err(CHANGED));
+            assert_eq!(
+                controller.set(&online, pin(Kind::Derived), true).await,
+                Err(DETAIL_CHANGED)
+            );
+            controller
+                .set(&online, pin(Kind::Manual), false)
+                .await
+                .unwrap();
+            assert!(live().is_ok());
+            controller.set(&online, album.target, false).await.unwrap();
+            assert_eq!(live(), Err(STALE));
+            assert!(finish.is_closed());
+            assert!(!view.borrow().records[&album.key].wanted);
+
+            let saved = |title: &str| Membership {
+                title: title.into(),
+                tracks: vec![],
+                provenance: None,
+            };
+            let (kind, _, finish) = attempts.recv().await.unwrap();
+            assert_eq!(kind, Kind::Artist);
+            finish.send(saved("First")).unwrap();
+            let complete = |v: &View| v.records[&artist_key].phase == Phase::Saved;
+            view.wait_for(complete).await.unwrap();
+            let first = store.get(&online, &artist_key).unwrap().unwrap();
+            assert_eq!(first.committed, Some(saved("First")));
+
+            ready(2);
+            let (kind, _, finish) = attempts.recv().await.unwrap();
+            assert_eq!(kind, Kind::Artist);
+            assert!(view.borrow().records[&artist_key].has_committed);
+            assert_eq!(store.get(&online, &artist_key), Ok(Some(first.clone())));
+            let stale_removal = controller.set(&online, pin(Kind::Artist), false);
+            finish.send(saved("Refreshed")).unwrap();
+            view.wait_for(complete).await.unwrap();
+            let refreshed = store.get(&online, &artist_key).unwrap().unwrap();
+            assert_ne!(refreshed.token, first.token);
+            assert_eq!(refreshed.committed, Some(saved("Refreshed")));
+            assert_eq!(stale_removal.await, Err(CHANGED));
+
+            ready(3);
+            let (kind, live, finish) = attempts.recv().await.unwrap();
+            assert_eq!(kind, Kind::Artist);
+            let delayed_save = controller.set(&online, pin(kind), true);
+            controller.set(&online, pin(kind), false).await.unwrap();
+            assert!(finish.is_closed());
+            assert_eq!(live(), Err(STALE));
+            let removed = store.get(&online, &artist_key).unwrap().unwrap();
+            assert!(removed.undoable());
+            assert_eq!(removed.committed, refreshed.committed);
+            assert_eq!(delayed_save.await, Err(CHANGED));
+            assert_eq!(store.get(&online, &artist_key), Ok(Some(removed.clone())));
+            controller
+                .undo(&online, pin(kind), removed.token)
+                .await
+                .unwrap();
+            assert_eq!(view.borrow().records[&artist_key].phase, Phase::Saved);
+            assert_eq!(
+                store.get(&online, &artist_key).unwrap().unwrap().committed,
+                refreshed.committed
+            );
+            ready(4);
+            let (kind, _, finish) = attempts.recv().await.unwrap();
+            assert_eq!(kind, Kind::Artist);
+            finish.send(saved("After undo")).unwrap();
+            view.wait_for(complete).await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn offline_restart_can_undo_saved_and_pending_derived_pins_without_detail() {
+        let root = Fixture::new();
+        timeout(Duration::from_secs(5), async {
+            let api = Arc::new(Api::new(Origin::parse("https://music.invalid").unwrap()).unwrap());
+            let online = Access {
+                epoch: 7,
+                session: api.test_session(),
+                api,
+                offline: false,
+                personal: Default::default(),
+            };
+            online.session.set_offline(true);
+            let offline = Access {
+                offline: true,
+                ..online.clone()
+            };
+            let epoch = Arc::new(AtomicU64::new(online.epoch));
+            let path = root.0.clone();
+            let open: Open = Arc::new(move |access| Store::open(&path, access));
+            let store = open(&offline).unwrap();
+            let derived = |id| Target {
+                kind: Kind::Derived,
+                ..target(id)
+            };
+            let saved = store
+                .set(&offline, derived("saved"), true, || Ok(()))
+                .unwrap();
+            let waiting = store
+                .set(&offline, derived("waiting"), true, || Ok(()))
+                .unwrap();
+            let membership = Membership {
+                title: "Original".into(),
+                tracks: vec!["same".into(), "same".into()],
+                provenance: Some(Provenance {
+                    revision: 15,
+                    occurrence_ids: vec!["a".into(), "b".into()],
+                }),
+            };
+            store
+                .publish(&offline, &saved, None, membership.clone(), || Ok(()))
+                .unwrap()
+                .unwrap();
+            let (started, mut attempts) = mpsc::unbounded_channel();
+            let fake: Transfer = Arc::new(move |_, target, _, _| {
+                started.send(target.id).unwrap();
+                Box::pin(pending())
+            });
+            let (access, rx) = watch::channel(Some(offline.clone()));
+            let (controller, mut view) = start_with(rx, epoch.clone(), open.clone(), fake.clone());
+            view.wait_for(|v| v.records.len() == 2).await.unwrap();
+            for pin in [&saved, &waiting] {
+                let before = view.borrow().revision;
+                controller
+                    .set(&offline, pin.target.clone(), false)
+                    .await
+                    .unwrap();
+                let latest = view.borrow();
+                let status = &latest.records[&pin.key];
+                assert!(latest.revision > before);
+                assert!(!status.wanted && status.undo_token.is_some());
+                assert_eq!(status.label(), "Removal pending");
+                assert_eq!(status.detail_feedback(), "");
+            }
+            let removed = store.get(&offline, &saved.key).unwrap().unwrap();
+            drop(access);
+            view.wait_for(|v| v.epoch.is_none()).await.unwrap();
+            drop(controller);
+
+            let (access, rx) = watch::channel(Some(offline.clone()));
+            let (controller, mut view) = start_with(rx, epoch.clone(), open, fake);
+            view.wait_for(|v| v.records.len() == 2).await.unwrap();
+            assert_eq!(store.get(&offline, &saved.key), Ok(Some(removed.clone())));
+            let token = |key: &str| view.borrow().records[key].undo_token.clone().unwrap();
+            assert_eq!(token(&saved.key), removed.token);
+            let before = view.borrow().revision;
+            controller
+                .undo(&offline, saved.target, removed.token)
+                .await
+                .unwrap();
+            let restored = store.get(&offline, &saved.key).unwrap().unwrap();
+            assert!(restored.wanted && restored.undo_until.is_none());
+            assert_eq!(restored.committed, Some(membership));
+            assert_eq!(view.borrow().records[&saved.key].phase, Phase::Saved);
+            assert!(view.borrow().revision > before);
+            let pending_token = token(&waiting.key);
+            let undo = controller.undo(&offline, waiting.target.clone(), pending_token.clone());
+            epoch.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(undo.await, Err(STALE));
+            assert!(
+                store
+                    .get(&offline, &waiting.key)
+                    .unwrap()
+                    .unwrap()
+                    .undoable()
+            );
+            assert!(attempts.try_recv().is_err());
+
+            // A reauthenticated owner can still undo the pending intent offline.
+            let offline = Access {
+                epoch: 8,
+                ..offline
+            };
+            access.send_replace(Some(offline.clone()));
+            controller
+                .undo(&offline, waiting.target, pending_token)
+                .await
+                .unwrap();
+            assert_eq!(view.borrow().records[&waiting.key].phase, Phase::Pending);
+            assert!(attempts.try_recv().is_err());
+            online.session.set_offline(false);
+            access.send_replace(Some(Access { epoch: 8, ..online }));
+            assert_eq!(attempts.recv().await.as_deref(), Some("waiting"));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn removal_expires_offline_and_during_an_unrelated_transfer() {
+        for offline in [true, false] {
+            let root = Fixture::new();
+            timeout(Duration::from_secs(5), async {
+                let api =
+                    Arc::new(Api::new(Origin::parse("https://music.invalid").unwrap()).unwrap());
+                let access = Access {
+                    epoch: 7,
+                    session: api.test_session(),
+                    api,
+                    offline,
+                    personal: Default::default(),
+                };
+                access.session.set_offline(offline);
+                let path = root.0.clone();
+                let open: Open = Arc::new(move |access| Store::open(&path, access));
+                let store = open(&access).unwrap();
+                let pin = store
+                    .set(
+                        &access,
+                        Target {
+                            kind: Kind::Album,
+                            ..target("album")
+                        },
+                        true,
+                        || Ok(()),
+                    )
+                    .unwrap();
+                if !offline {
+                    let saved = Membership {
+                        title: "Album".into(),
+                        tracks: vec!["track".into()],
+                        provenance: None,
+                    };
+                    store
+                        .publish(&access, &pin, None, saved, || Ok(()))
+                        .unwrap()
+                        .unwrap();
+                }
+                let removed = store
+                    .set(&access, pin.target.clone(), false, || Ok(()))
+                    .unwrap();
+                store
+                    .set(&access, target("other"), true, || Ok(()))
+                    .unwrap();
+                // Simulate reopening near the end of the persisted grace period.
+                let dir = fs::read_dir(&root.0)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                let path = dir.join(format!("{}.json", pin.key));
+                let mut disk: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                let deadline = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64 + 750;
+                disk["record"]["undo_until"] = deadline.into();
+                fs::write(&path, serde_json::to_vec(&disk).unwrap()).unwrap();
+
+                let (_access, rx) = watch::channel(Some(access.clone()));
+                let (started, mut attempts) = mpsc::unbounded_channel();
+                let fake: Transfer = Arc::new(move |_, job, _, live| {
+                    assert_eq!(job.id, "other");
+                    assert!(started.send(live).is_ok());
+                    Box::pin(pending())
+                });
+                let (controller, mut view) =
+                    start_with(rx, Arc::new(access.epoch.into()), open, fake);
+                if !offline {
+                    // Submit before the initial scan has projected the pending removal.
+                    assert_eq!(
+                        controller.set(&access, pin.target.clone(), true).await,
+                        Err(CHANGED)
+                    );
+                    let retained = store.get(&access, &pin.key).unwrap().unwrap();
+                    assert_eq!(retained.token, removed.token);
+                    assert_eq!(retained.undo_until, Some(deadline));
+                    assert_eq!(retained.committed, removed.committed);
+                }
+                let revision = view
+                    .wait_for(|v| {
+                        v.records
+                            .get(&pin.key)
+                            .is_some_and(|s| s.undo_token.is_some())
+                    })
+                    .await
+                    .unwrap()
+                    .revision;
+                let unrelated = if offline { None } else { attempts.recv().await };
+                view.wait_for(|v| {
+                    v.revision > revision && v.records[&pin.key].undo_token.is_none()
+                })
+                .await
+                .unwrap();
+                assert!(!view.borrow().records[&pin.key].has_committed);
+                assert!(
+                    controller
+                        .undo(&access, pin.target.clone(), removed.token.clone())
+                        .await
+                        .is_err()
+                );
+                let expired = store.get(&access, &pin.key).unwrap().unwrap();
+                assert!(
+                    !expired.wanted && expired.undo_until.is_none() && expired.committed.is_none()
+                );
+                assert_ne!(expired.token, removed.token);
+                if let Some(live) = unrelated {
+                    live().unwrap();
+                    controller
+                        .set(&access, pin.target.clone(), true)
+                        .await
+                        .unwrap();
+                    assert!(
+                        controller
+                            .undo(&access, pin.target, removed.token)
+                            .await
+                            .is_err()
+                    );
+                    let new = store.get(&access, &pin.key).unwrap().unwrap();
+                    assert!(new.wanted && new.committed.is_none());
+                    live().unwrap();
+                }
+                assert!(attempts.try_recv().is_err());
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1479,7 +2026,9 @@ mod tests {
                 title: "Renamed".into(),
                 ..original.target.clone()
             };
+            let delayed_save = controller.set(&online, original.target.clone(), true);
             controller.set(&online, renamed, false).await.unwrap();
+            assert_eq!(delayed_save.await, Err(CHANGED));
             second_dropped.await.unwrap();
             assert!(second_live().is_err());
             assert!(!view.borrow().records[&original.key].wanted);
@@ -1502,6 +2051,24 @@ mod tests {
             let (good, unreadable) = store.scan(&online).unwrap();
             assert!(good.iter().all(|record| !record.wanted));
             assert_eq!(unreadable, [damaged.key]);
+
+            let removed = store.get(&online, &original.key).unwrap().unwrap();
+            assert!(removed.undoable() && removed.committed.is_none());
+            let delayed = controller.set(&online, original.target.clone(), false);
+            let undo = || controller.undo(&online, original.target.clone(), removed.token.clone());
+            undo().await.unwrap();
+            let (resumed_live, resumed_dropped) = attempts.recv().await.unwrap();
+            assert_eq!(delayed.await, Err(CHANGED));
+            assert!(undo().await.is_err());
+            resumed_live().unwrap();
+            controller
+                .set(&online, original.target.clone(), false)
+                .await
+                .unwrap();
+            resumed_dropped.await.unwrap();
+            assert_eq!(resumed_live(), Err(STALE));
+            assert!(undo().await.is_err());
+            assert!(!view.borrow().records[&original.key].wanted);
 
             // Logout must fence existing work even before Access is published.
             controller

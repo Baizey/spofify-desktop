@@ -102,19 +102,22 @@ component SettingsTab inherits Action {
     accessible-checkable: true;
     accessible-checked: root.selected;
     selected-icon-only: true;
-    width: words.preferred-width + 16px;
+    in property <bool> compact;
+    out property <length> tab-inset: root.compact ? 6px : 8px;
+    width: words.preferred-width + 2 * self.tab-inset;
+    height: root.compact ? 59px : 39px;
     words := Text {
-        x: 8px; y: 0px; width: parent.width - 16px; height: parent.height - 8px;
+        x: root.tab-inset; y: 0px; width: parent.width - 2 * root.tab-inset; height: parent.height - 8px;
         text: root.caption;
         horizontal-alignment: center;
         color: root.selected ? Theme.primary : Theme.muted;
-        font-size: 15px;
+        font-size: root.compact ? 14px : 15px;
         font-weight: 630;
         vertical-alignment: center;
         accessible-role: none;
     }
     if root.selected && !root.focus-visible: Rectangle {
-        x: 8px; width: parent.width - 16px;
+        x: words.x; width: words.width;
         y: parent.height - 3px; height: 3px;
         background: Theme.primary; border-radius: 1.5px;
         accessible-role: none;
@@ -130,11 +133,6 @@ export component Settings inherits VerticalLayout {
     callback select-saved();
     callback top();
     property <bool> compact: root.width < 380px;
-    public function open-saved() {
-        if root.writing { return; }
-        saved-tab.take-focus();
-        root.select-saved();
-    }
     vertical-stretch: 0;
     spacing: root.width < 400px ? 20px : 36px;
     alignment: start;
@@ -148,27 +146,26 @@ export component Settings inherits VerticalLayout {
             accessible-role: none;
         }
         tabs := HorizontalLayout {
-            x: -8px; y: 0px; width: self.preferred-width; height: root.compact ? 59px : 39px;
+            x: -first-tab.tab-inset; y: 0px; width: self.preferred-width; height: self.preferred-height;
             spacing: root.width < 426px ? 4px : 26px;
-            SettingsTab {
-                height: tabs.height;
-                label: "Player & device";
-                caption: root.compact ? "Player &\ndevice" : self.label;
+            first-tab := SettingsTab {
+                compact: root.compact;
+                label: "Customization";
                 selected: !root.account && !root.saved;
                 enabled: !root.writing;
                 keyboard-focus-changed(focused) => { if focused { root.top(); } }
                 clicked => { root.select-account(false); }
             }
             SettingsTab {
-                height: tabs.height;
+                compact: root.compact;
                 label: "Account";
                 selected: root.account;
                 enabled: root.account || !root.writing;
                 keyboard-focus-changed(focused) => { if focused { root.top(); } }
                 clicked => { root.select-account(true); }
             }
-            saved-tab := SettingsTab {
-                height: tabs.height;
+            SettingsTab {
+                compact: root.compact;
                 label: "Saved offline";
                 caption: root.compact ? "Saved\noffline" : self.label;
                 selected: root.saved;

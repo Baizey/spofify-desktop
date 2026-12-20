@@ -2,33 +2,37 @@
 //! in the same UI callback as the new models.
 //! An empty image lets Slint render its monogram; there is no fallback URL.
 
+#[path = "artwork/disk.rs"]
+mod disk;
+#[path = "artwork/source.rs"]
+mod source;
+pub(crate) use source::{player, saved_fallback};
+
 use std::{
     collections::{HashMap, VecDeque},
-    io::Cursor,
     ops::Range,
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
 use futures_util::{StreamExt, stream};
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use image::{DynamicImage, RgbaImage};
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{broadcast, watch};
 
 use crate::{
     AppWindow,
     api::catalog::CatalogKind,
     desk::Access,
+    media, offline,
     pages::{Page, Route, Row, RowKey},
-    presentation::{Account, Worker},
+    presentation::{Account, Worker, scope_changed},
 };
 
 #[cfg(test)]
 const WINDOW: usize = 12;
 const MAX_IN_FLIGHT: usize = 3;
 const MAX_BODY: usize = 2 * 1024 * 1024;
-const MAX_PIXELS: u64 = 4 * 1024 * 1024;
-const MAX_DIMENSION: u32 = 4096;
 const THUMBNAIL: u32 = 256;
 const CACHE_BYTES: usize = 6 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 64;
@@ -129,9 +133,29 @@ pub(crate) struct Handle {
 }
 
 /// Install on the UI thread; keep the handle alive through the Slint event loop.
-/// Main owns the watch channel and desk owns the accepted-page sender.
-pub(crate) fn install(ui: &AppWindow, access: AccessRx, requests: Requests) -> Handle {
+/// Desk supplies the accepted page. Scrolling updates that same request.
+pub(crate) fn install(
+    ui: &AppWindow,
+    access: AccessRx,
+) -> (watch::Sender<Option<Request>>, Handle) {
     clear(ui);
+    let (art, requests) = watch::channel(None);
+    let viewport = art.clone();
+    let window = ui.as_weak();
+    ui.on_artwork_viewport(move || {
+        let Some(ui) = window.upgrade() else { return };
+        viewport.send_if_modified(|request: &mut Option<Request>| {
+            let Some(request) = request else { return false };
+            let previous = request.clone();
+            if !request.set_viewport(&ui) {
+                return false;
+            }
+            if previous.filtered.is_some() || request.filtered.is_some() {
+                retain_covers(&ui, Some(&previous), Some(request));
+            }
+            true
+        });
+    });
     let lifetime = Arc::new(());
     let publisher = Publisher {
         ui: ui.as_weak(),
@@ -141,21 +165,15 @@ pub(crate) fn install(ui: &AppWindow, access: AccessRx, requests: Requests) -> H
         pending: Arc::default(),
     };
     let worker = Worker::start("desktop-catalog-artwork", move || async move {
-        // A decode already executing can't be interrupted. Its owned permit
-        // prevents canceled generations from piling up more blocking decodes.
-        let decode = Arc::new(Semaphore::new(1));
-        run(
-            access,
-            requests,
-            |update| publisher.post(update),
-            async |account, key| fetch(account, key, &decode).await,
-        )
-        .await;
+        run(access, requests, |update| publisher.post(update), fetch).await;
     });
-    Handle {
-        _lifetime: lifetime,
-        _worker: worker,
-    }
+    (
+        art,
+        Handle {
+            _lifetime: lifetime,
+            _worker: worker,
+        },
+    )
 }
 
 fn clear(ui: &AppWindow) {
@@ -272,7 +290,10 @@ impl Targets {
                 .saturating_sub(request.window.start),
         };
         Self {
-            hero: Key::for_route(&request.route),
+            hero: Key::for_route(&request.route).or_else(|| {
+                let pin = request.page.saved_pin.as_ref()?;
+                Key::for_route(&pin.route())
+            }),
             rows: request
                 .window
                 .clone()
@@ -348,18 +369,46 @@ struct Cache {
 }
 
 impl Cache {
-    fn scope(&mut self, account: Option<&Account>) {
-        if !self
+    fn scope(&mut self, account: Option<&Account>) -> bool {
+        let changed = !self
             .owner
             .as_ref()
             .zip(account)
-            .is_some_and(|(a, b)| a.same(b))
-        {
-            self.lru.clear();
-            self.visible.clear();
-            self.bytes = 0;
+            .is_some_and(|(a, b)| a.same(b));
+        if changed {
+            *self = Self::default();
         }
         self.owner = account.cloned();
+        changed
+    }
+
+    fn invalidate_download(
+        &mut self,
+        albums: &mut source::Albums,
+        requested: &[Key],
+        event: offline::DownloadChange,
+    ) -> bool {
+        let Some(account) = &self.owner else {
+            return false;
+        };
+        if offline::download_scope(&account.api, &account.session)
+            .ok()
+            .as_ref()
+            != Some(&event.scope)
+        {
+            return false;
+        }
+        let previous = albums.changed(&event);
+        let affected = |key: &Key| match key.0 {
+            CatalogKind::Artist => false,
+            CatalogKind::Track => key.1 == event.track,
+            CatalogKind::Album => key.1 == event.album || previous.as_ref() == Some(&key.1),
+        };
+        self.lru.retain(|entry| !affected(&entry.key));
+        self.bytes = self.lru.iter().map(|e| e.value.bytes()).sum();
+        self.visible.retain(|entry| !affected(&entry.key));
+        // A failed HTTP read or local miss has no cache entry to evict.
+        requested.iter().any(affected)
     }
 
     fn begin_frame(&mut self, keys: &[Key], now: Instant) {
@@ -408,62 +457,26 @@ impl Cache {
     }
 }
 
-async fn fetch(account: &Account, key: Key, decode: &Arc<Semaphore>) -> Option<Cached> {
-    if account.offline || account.session.is_offline() {
-        return None;
-    }
-    let payload = account
-        .api
-        .catalog_artwork(&account.session, key.0, &key.1)
+async fn fetch(account: &Account, key: Key, albums: &source::Albums) -> Option<Cached> {
+    // Only definitive remote misses are negative cache entries. A miss while
+    // offline must remain eligible for a real fetch on reconnect.
+    source::resolve(account, key, Some(albums), thumbnail)
         .await
-        .ok()?;
-    let Some((mime, body)) = payload else {
-        return Some(Cached::Missing);
-    };
-    let permit = decode.clone().acquire_owned().await.ok()?;
-    let image = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        decode_artwork(&mime, &body)
-    })
-    .await
-    .ok()?;
-    // A definite 404 or an unusable image is negatively cached; auth failures,
-    // canceled operations, and transient transport errors are not.
-    Some(image.map_or(Cached::Missing, Cached::Cover))
+        .ok()
+        .map(|cover| cover.map_or(Cached::Missing, Cached::Cover))
 }
 
-fn decode_artwork(mime: &str, body: &[u8]) -> Option<Pixels> {
-    if body.is_empty() || body.len() > MAX_BODY {
-        return None;
-    }
-    let format = match mime {
-        "image/png" => ImageFormat::Png,
-        "image/jpeg" => ImageFormat::Jpeg,
-        _ => return None,
-    };
-    let mut reader = ImageReader::with_format(Cursor::new(body), format);
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_DIMENSION);
-    limits.max_image_height = Some(MAX_DIMENSION);
-    limits.max_alloc = Some(48 * 1024 * 1024);
-    reader.limits(limits);
-    let decoder = reader.into_decoder().ok()?;
-    let (width, height) = decoder.dimensions();
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
-        return None;
-    }
-    let image = DynamicImage::from_decoder(decoder).ok()?;
-    let thumb = if width > THUMBNAIL || height > THUMBNAIL {
-        image.thumbnail(THUMBNAIL, THUMBNAIL)
+fn thumbnail(art: media::Artwork) -> Pixels {
+    let image =
+        RgbaImage::from_raw(art.width, art.height, art.rgba).expect("decoded RGBA dimensions");
+    let thumb = if art.width > THUMBNAIL || art.height > THUMBNAIL {
+        DynamicImage::ImageRgba8(image)
+            .thumbnail(THUMBNAIL, THUMBNAIL)
+            .into_rgba8()
     } else {
         image
-    }
-    .into_rgba8();
-    Some(Pixels::clone_from_slice(
-        thumb.as_raw(),
-        thumb.width(),
-        thumb.height(),
-    ))
+    };
+    Pixels::clone_from_slice(thumb.as_raw(), thumb.width(), thumb.height())
 }
 
 #[derive(Clone, Default)]
@@ -583,34 +596,6 @@ fn active(access: &AccessRx, requests: &Requests) -> bool {
             .is_some_and(|(account, epoch)| account.epoch == epoch)
 }
 
-async fn scope_changed(access: &mut AccessRx, account: Option<&Account>) -> bool {
-    let mut network = account.map(|a| a.session.network_changes());
-    loop {
-        access.mark_unchanged();
-        if access.has_changed().is_err() {
-            return false;
-        }
-        let unchanged = match account {
-            Some(account) => account.matches(access),
-            None => Account::current(access).is_none(),
-        };
-        if !unchanged {
-            return true;
-        }
-        if let Some(network) = &mut network {
-            tokio::select! {
-                _ = access.changed() => (),
-                _ = network.changed() => return true,
-                // Check revocation via Account::matches: an offline session
-                // can still access local data beyond the network cookie deadline.
-                _ = tokio::time::sleep(Duration::from_millis(100)) => (),
-            }
-        } else if access.changed().await.is_err() {
-            return false;
-        }
-    }
-}
-
 async fn changed(
     access: &mut AccessRx,
     requests: &mut Requests,
@@ -627,16 +612,21 @@ async fn run(
     mut access: AccessRx,
     mut requests: Requests,
     emit: impl Fn(Update),
-    fetch: impl AsyncFn(&Account, Key) -> Option<Cached>,
+    fetch: impl AsyncFn(&Account, Key, &source::Albums) -> Option<Cached>,
 ) {
     let mut cache = Cache::default();
+    let mut albums = source::Albums::default();
+    let mut downloads = offline::download_changes();
     'pages: loop {
         if access.has_changed().is_err() || requests.has_changed().is_err() {
             break;
         }
         let account = Account::current(&access);
         let request = requests.borrow_and_update().clone();
-        cache.scope(account.as_ref());
+        if cache.scope(account.as_ref()) {
+            albums = source::Albums::default();
+        }
+        let mut requested = Vec::new();
         if let Some((account, request)) = account
             .as_ref()
             .zip(request)
@@ -648,14 +638,14 @@ async fn run(
                 ..Frame::default()
             };
             let mut missing = Vec::new();
-            let keys = targets.keys();
+            requested = targets.keys();
             let now = Instant::now();
-            cache.begin_frame(&keys, now);
-            for key in keys {
-                match cache.for_frame(&key, now) {
-                    Some(Cached::Cover(pixels)) => targets.place(&mut frame, &key, pixels),
+            cache.begin_frame(&requested, now);
+            for key in &requested {
+                match cache.for_frame(key, now) {
+                    Some(Cached::Cover(pixels)) => targets.place(&mut frame, key, pixels),
                     Some(Cached::Missing) => (),
-                    None => missing.push(key),
+                    None => missing.push(key.clone()),
                 }
             }
             let show = |frame: &Frame| {
@@ -666,10 +656,11 @@ async fn run(
                 }))
             };
             show(&frame);
-            if !account.offline {
+            if !missing.is_empty() {
                 let fetch = &fetch;
+                let albums = &albums;
                 let mut results = stream::iter(missing.into_iter().map(|key| async move {
-                    let value = fetch(account, key.clone()).await;
+                    let value = fetch(account, key.clone(), albums).await;
                     (key, value)
                 }))
                 .buffer_unordered(MAX_IN_FLIGHT);
@@ -700,8 +691,26 @@ async fn run(
             cache.visible.clear();
             emit(Update::Invalidate);
         }
-        if !changed(&mut access, &mut requests, account.as_ref()).await {
-            break;
+        // A local publication may supply a cover for a previous HTTP miss.
+        // Refresh only affected slots and never cancel unrelated transfers.
+        loop {
+            tokio::select! {
+                biased;
+                open = changed(&mut access, &mut requests, account.as_ref()) => {
+                    if !open { break 'pages; }
+                    break;
+                }
+                event = downloads.recv() => match event {
+                    Ok(event) => if cache.invalidate_download(&mut albums, &requested, event) { break; },
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        cache = Cache::default();
+                        albums = source::Albums::default();
+                        downloads = offline::download_changes();
+                        break;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break 'pages,
+                }
+            }
         }
     }
     emit(Update::Invalidate);
@@ -711,7 +720,8 @@ async fn run(
 mod tests {
     use super::*;
     use crate::api::{Api, Origin};
-    use image::{ImageBuffer, Rgb};
+    use image::{ImageBuffer, ImageFormat, Rgb};
+    use std::io::Cursor;
     use tokio::sync::mpsc;
 
     fn request(epoch: u64, generation: u64, route: Route, rows: Vec<Row>) -> Request {
@@ -977,6 +987,39 @@ mod tests {
     }
 
     #[test]
+    fn downloads_refresh_only_the_matching_account_recording_and_album() {
+        let (_tx, rx) = watch::channel(Some(access(1)));
+        let account = Account::current(&rx).unwrap();
+        let mut albums = source::Albums::default();
+        let mut cache = Cache::default();
+        cache.scope(Some(&account));
+        let change = offline::DownloadChange {
+            scope: offline::download_scope(&account.api, &account.session).unwrap(),
+            track: "same".into(),
+            album: "same".into(),
+        };
+        let now = Instant::now();
+        let keys = [CatalogKind::Artist, CatalogKind::Track, CatalogKind::Album]
+            .map(|kind| Key(kind, "same".into()));
+        for key in &keys {
+            let entry = cache.insert(key.clone(), Cached::Cover(Pixels::new(1, 1)), now);
+            cache.visible.push(entry);
+        }
+        let foreign = offline::DownloadChange {
+            scope: "other".into(),
+            ..change.clone()
+        };
+        assert!(!cache.invalidate_download(&mut albums, &keys, foreign));
+        assert_eq!(cache.bytes, 12);
+        assert!(cache.invalidate_download(&mut albums, &keys, change.clone()));
+        assert_eq!(cache.bytes, 4);
+        assert_eq!(cache.visible.len(), 1);
+        assert_eq!(cache.visible[0].key, keys[0]);
+        assert!(!cache.invalidate_download(&mut albums, &keys[..1], change.clone()));
+        assert!(cache.invalidate_download(&mut albums, &keys[1..], change));
+    }
+
+    #[test]
     fn decoder_validates_format_and_limits_and_bounds_cached_pixels() {
         fn encoded(width: u32, height: u32, format: ImageFormat) -> Vec<u8> {
             let mut data = Cursor::new(Vec::new());
@@ -985,6 +1028,8 @@ mod tests {
                 .unwrap();
             data.into_inner()
         }
+        let decode_artwork =
+            |mime: &str, body: &[u8]| media::decode_artwork(mime, body).ok().map(thumbnail);
         let png = encoded(512, 256, ImageFormat::Png);
         let pixels = decode_artwork("image/png", &png).unwrap();
         assert_eq!((pixels.width(), pixels.height()), (256, 128));
@@ -993,7 +1038,7 @@ mod tests {
         assert!(decode_artwork("image/svg+xml", &png).is_none());
         assert!(decode_artwork("image/png", &png[..24]).is_none());
         assert!(decode_artwork("image/png", &vec![0; MAX_BODY + 1]).is_none());
-        let wide = encoded(MAX_DIMENSION + 1, 1, ImageFormat::Png);
+        let wide = encoded(4097, 1, ImageFormat::Png);
         assert!(decode_artwork("image/png", &wide).is_none());
         let jpeg = encoded(2, 1, ImageFormat::Jpeg);
         let pixels = decode_artwork("image/jpeg", &jpeg).unwrap();
@@ -1022,7 +1067,7 @@ mod tests {
             |update| {
                 let _ = published.send(update);
             },
-            async |_, Key(_, id)| {
+            async |_, Key(_, id), _| {
                 let missing = id == "absent";
                 fetched.send(id).unwrap();
                 Some(if missing {
@@ -1099,7 +1144,10 @@ mod tests {
             |update| {
                 let _ = updates_tx.send(update);
             },
-            async |_, Key(_, id)| {
+            async |account, Key(_, id), _| {
+                if account.offline {
+                    return None;
+                }
                 fetch_tx.send(FetchEvent::Start(id.clone())).unwrap();
                 if id.starts_with("stalled") {
                     let _probe = CancelProbe(fetch_tx.clone(), id);

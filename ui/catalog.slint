@@ -585,7 +585,8 @@ export component MediaLine inherits Rectangle {
                     font-weight: root.card ? 700 : 600;
                     text: root.title; album-id: root.album-id; album-name: root.album-name;
                     current-album-id: root.current-album-id;
-                    links-enabled: root.title-opens-album && root.metadata-enabled;
+                    // Saved rows can show an album link below the title as well.
+                    links-enabled: root.kind == "track" && root.metadata-enabled;
                     ink: root.current-track || root.selected ? Theme.primary : Theme.text;
                     plain-accessible: !root.body-actionable;
                     track-description: root.track-state-label + (root.availability-status
@@ -655,7 +656,8 @@ export component MediaLine inherits Rectangle {
                     keyboard-focus-changed(owns) => { root.keyboard-focus-changed(owns, false); }
                 }
             }
-            if !root.card && (root.trailing-detail || root.availability-status || !root.compact || root.sequence > 0) && root.detail != "": Caption {
+            if !root.card && (root.trailing-detail || root.availability-status || !root.compact || root.sequence > 0)
+                && root.detail != "" && (!root.show-album-line || root.detail != root.album-name): Caption {
                 property <length> column-width: root.numbered-row ? (root.width < 575px ? 34px : 48px)
                     : root.sequence > 0 ? (root.compact ? 42px : 64px) : 126px;
                 width: root.trailing-detail ? min(root.width / 3, self.preferred-width) : root.availability-status ? self.preferred-width

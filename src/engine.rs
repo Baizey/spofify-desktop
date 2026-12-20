@@ -1244,9 +1244,6 @@ impl Engine {
         }
         let explicit_online = self.online_generation().is_some()
             && matches!(action, Action::Play { .. } | Action::Enqueue { .. });
-        if explicit_online && self.private_audio() && !matches!(action, Action::Enqueue { .. }) {
-            self.retire_private_audio();
-        }
         if explicit_online || !self.local_transport() {
             if !self.online.reconciling_claim() {
                 self.online_action(action);

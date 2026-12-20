@@ -240,6 +240,8 @@ pub struct Row {
     pub title: String,
     pub subtitle: String,
     pub detail: String,
+    /// Durable removal deadline for a standalone Saved entry, not a catalog ID.
+    pub(crate) snapshot_undo: Option<u64>,
     /// Device-calendar day of this Recent play, in the same zone as its displayed time.
     pub(crate) played_on: Option<chrono::NaiveDate>,
     pub playable: bool,
@@ -263,6 +265,8 @@ pub struct Row {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Page {
     pub title: String,
+    /// From the same inventory as the Saved offline rows, before grouping.
+    pub(crate) storage_label: Option<String>,
     pub subtitle: String,
     pub rows: Vec<Row>,
     // Ranked tracks precede releases in the artist view. Catalog offsets still count releases only.
@@ -291,7 +295,8 @@ pub struct Page {
     pub total: Option<u64>,
     pub music: MusicMetadata,
     pub picker_track_id: Option<String>,
-    /// The durable source read with a Saved playlist detail, not its mutable status.
+    pub(crate) snapshot_undo: Option<u64>,
+    /// The durable source read with a Saved detail, not its mutable status.
     pub(crate) saved_pin: Option<crate::playlist_pin_store::Target>,
     #[doc(hidden)]
     pub state: PageState,
@@ -1266,8 +1271,8 @@ pub(crate) fn playlist_detail_copy(page: &Page) -> (String, String) {
             page.saved_pin
                 .as_ref()
                 .map_or_else(String::new, |target| match target.kind {
-                    PlaylistKind::Manual => String::new(),
-                    PlaylistKind::Derived => "Rule playlist".into(),
+                    crate::collections::Kind::Manual => String::new(),
+                    other => other.label().into(),
                 })
         } else {
             page.subtitle.clone()
@@ -1572,6 +1577,15 @@ mod tests {
         let multibyte = "音".repeat(190);
         assert_eq!(artist_label(&multibyte), multibyte);
         assert_eq!(legacy_artist_label("Unknown artist"), "");
+    }
+
+    #[test]
+    fn download_preserves_authored_artist_links_without_an_album_owner() {
+        let source = track();
+        let saved = catalog_row(source.clone(), None).item.unwrap();
+        assert_eq!(saved.album_id, source.album_id);
+        assert_eq!(saved.artist_credits, source.artists);
+        assert!(saved.album_artist.is_none());
     }
 
     #[test]

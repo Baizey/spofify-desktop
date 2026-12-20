@@ -89,9 +89,7 @@ pub(crate) fn saved_artist_credits(
     credits: &[ArtistCredit],
     owner: Option<&ArtistCredit>,
 ) -> Vec<ArtistCredit> {
-    let Some(owner) = owner else {
-        return Vec::new();
-    };
+    // Authored artist links are independent of whether the album has an owner.
     // Manual sources allow 32 authors. If a legacy row exceeds that bound,
     // still retain the exact owner credit (if authored) for UI deduplication.
     let mut saved: Vec<_> = credits
@@ -100,6 +98,7 @@ pub(crate) fn saved_artist_credits(
         .cloned()
         .collect();
     if credits.len() > saved.len()
+        && let Some(owner) = owner
         && !saved.iter().any(|credit| credit.id == owner.id)
         && let Some(authored) = credits[saved.len()..]
             .iter()

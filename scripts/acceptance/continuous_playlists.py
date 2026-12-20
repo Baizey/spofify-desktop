@@ -20,7 +20,7 @@ from time import sleep
 
 sys.dont_write_bytecode = True
 from fixture import Failure, check, private_env
-from native import (DOWN, END, ESCAPE, F10, RETURN, SAVED, SHIFT, assert_playlist_spacing, bounds,
+from native import (CUSTOMIZATION, DOWN, END, ESCAPE, F10, RETURN, SAVED, SHIFT, assert_playlist_spacing, bounds,
                     contains, desktop, element_id, element_type, named, visible_playlist_lines, wait)
 
 
@@ -421,8 +421,7 @@ class Review:
         self.window.click_element(self.window.back_control(enabled=True))
         self.expect("navigate", "offline", "back")
         self.window.back_control(enabled=False)
-        check(self.window.find("Player & device", roles=("Button",)).get("accessibleChecked"),
-              "Back from Saved offline did not restore the default Settings tab")
+        self.window.settings_tab(CUSTOMIZATION)
         print("PASS Saved continuous boundaries, unavailable occurrence, exact last-row play and Back", flush=True)
 
 

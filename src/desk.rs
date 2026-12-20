@@ -645,10 +645,9 @@ enum Update {
     LocalRead(u64, Result<Page, ApiError>),
     Availability(u64, Result<Page, ApiError>),
     VerifyUnavailable(u64, Vec<String>),
-    Storage(Result<String, ApiError>),
     Changed(Result<Option<Route>, ApiError>),
     Local(String, Result<Command, ApiError>),
-    CollectionSaved(Result<crate::collections::SaveSummary, ApiError>),
+    PinAdmissionFailed(ApiError),
     PinChanged(Result<(), ApiError>),
 }
 struct Delivery {
@@ -761,7 +760,6 @@ struct Browser {
     pins: playlist_pins::Controller,
     pin_view: playlist_pins::View,
     saved_reload_due: bool,
-    unpinning: bool,
 }
 /// Opaque, account-session-local identity for the shell's scroll position.
 /// Hash the exact typed route, not its display title or refresh generation, and
@@ -793,7 +791,7 @@ enum Navigation {
     Follow(Route),
     AddSongs,
     Untracked(Route), // Refresh or land after a mutation without adding a Back entry.
-    OnlinePin { saved: Route, playlist: Route },
+    OnlinePin { saved: Route, source: Route },
     Back,
 }
 
@@ -846,7 +844,7 @@ impl Navigation {
                 trail.visit_from_title(current, &next);
                 Some(next)
             }
-            Self::Untracked(next) | Self::OnlinePin { playlist: next, .. } => Some(next),
+            Self::Untracked(next) | Self::OnlinePin { source: next, .. } => Some(next),
             Self::Back => trail.pop(),
         }
     }
@@ -996,13 +994,26 @@ fn strings(v: Vec<&str>) -> ModelRc<slint::SharedString> {
             .collect::<Vec<_>>(),
     ))
 }
-fn playlist_pin_action(pinned: bool, can_pin: bool) -> Option<&'static str> {
-    if pinned {
-        Some("unpin-playlist")
-    } else if can_pin {
-        Some("pin-playlist")
-    } else {
-        None
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PinState {
+    Absent,
+    Pinned,
+    Undo,
+}
+impl PinState {
+    fn of(pin: Option<&playlist_pins::Status>) -> Self {
+        match pin {
+            Some(p) if p.wanted => Self::Pinned,
+            Some(p) if p.undo_token.is_some() => Self::Undo,
+            _ => Self::Absent,
+        }
+    }
+    fn action(self, can_pin: bool) -> Option<&'static str> {
+        match self {
+            Self::Undo => Some("undo-pin"),
+            Self::Pinned => Some("unpin-playlist"),
+            Self::Absent => can_pin.then_some("pin-playlist"),
+        }
     }
 }
 fn playlist_list_target(row: &pages::Row) -> Option<&pages::PlaylistMetadata> {
@@ -1106,7 +1117,7 @@ fn row_actions(
     r: &pages::Row,
     offline: bool,
     personal_actions: bool,
-    pinned: bool,
+    pinned: PinState,
 ) -> Vec<&'static str> {
     let mut v = Vec::new();
     if p.kind == "picker" {
@@ -1124,12 +1135,18 @@ fn row_actions(
         return v;
     }
     if p.kind == "offline" {
-        v.push(if pinned { "unpin-playlist" } else { "remove" });
+        v.push(if r.snapshot_undo.is_some() {
+            "undo-pin"
+        } else {
+            pinned.action(false).unwrap_or("remove")
+        });
         return v;
     }
     if p.kind == "playlists" {
-        if pinned && matches!(&r.route, Some(Route::Playlist(id)) if id == &r.id) {
-            v.push("unpin-playlist");
+        if let Some(action) = pinned.action(false)
+            && matches!(&r.route, Some(Route::Playlist(id)) if id == &r.id)
+        {
+            v.push(action);
         }
         if let Some(m) = playlist_list_target(r) {
             let can_use_account = !offline && personal_actions;
@@ -1137,7 +1154,7 @@ fn row_actions(
                 v.insert(0, "queue");
             }
             if can_use_account {
-                if !pinned && m.capabilities.play {
+                if pinned == PinState::Absent && m.capabilities.play {
                     v.push("pin-playlist");
                 }
                 v.extend(
@@ -1173,7 +1190,7 @@ fn row_actions(
 fn playlist_detail_actions(
     route: &Route,
     page: &Page,
-    pinned: bool,
+    pinned: PinState,
     can_use_account: bool,
 ) -> PlaylistActions {
     let local_play = page.local_audio && page.rows.iter().any(|r| r.playable);
@@ -1183,9 +1200,7 @@ fn playlist_detail_actions(
             PlaylistActions {
                 play: playback,
                 queue: playback,
-                offline_action: playlist_pin_action(pinned, can_use_account)
-                    .unwrap_or("")
-                    .into(),
+                offline_action: pinned.action(can_use_account).unwrap_or("").into(),
                 rename: can_use_account && can_edit_playlist(m, "rename"),
                 rules: !page.local_audio && page.live_rules && can_edit_playlist(m, "rules"),
                 remove_action: if can_use_account && can_edit_playlist(m, "delete") {
@@ -1195,16 +1210,27 @@ fn playlist_detail_actions(
                 },
             }
         }
+        Route::Album(_) | Route::Artist(_) => PlaylistActions {
+            offline_action: pinned
+                .action(can_use_account && playlist_browser::target(route, page, None).is_some())
+                .unwrap_or_default()
+                .into(),
+            ..Default::default()
+        },
         Route::Playlist(_) if page.local_audio => PlaylistActions {
             play: local_play,
             queue: local_play,
-            offline_action: playlist_pin_action(pinned, false).unwrap_or("").into(),
+            offline_action: pinned.action(false).unwrap_or("").into(),
             ..Default::default()
         },
         Route::SavedCollection(_) if page.kind == "saved-collection" => PlaylistActions {
-            play: local_play,
-            queue: local_play,
-            remove_action: if page.saved_pin.is_some() {
+            // Standalone snapshots have no server context. Only an offline
+            // player can accept collection-wide playback of their local queue.
+            play: local_play && !can_use_account,
+            queue: local_play && !can_use_account,
+            remove_action: if page.snapshot_undo.is_some() || pinned == PinState::Undo {
+                "undo-pin"
+            } else if page.saved_pin.is_some() {
                 "unpin-playlist"
             } else {
                 "remove"
@@ -1229,6 +1255,13 @@ fn pin_subtitle(row: &pages::Row, status: Option<&playlist_pins::Status>) -> sli
 fn playlist_list_offline(status: Option<&playlist_pins::Status>) -> PlaylistListOffline {
     use playlist_pins::Phase;
 
+    if PinState::of(status) == PinState::Undo {
+        return PlaylistListOffline {
+            mark: PlaylistOfflineMark::Undo,
+            description: "Removal pending".into(),
+            ..Default::default()
+        };
+    }
     let Some(status) = status.filter(|status| status.wanted) else {
         return PlaylistListOffline::default();
     };
@@ -1275,7 +1308,10 @@ fn playlist_detail_offline(
         && page.kind == "saved-collection"
         && page.total.is_some();
     PlaylistOfflineState {
-        saved: saved_snapshot || pin.is_some_and(|status| status.has_committed),
+        indicator: playlist_list_offline(pin),
+        saved: page.snapshot_undo.is_none()
+            && PinState::of(pin) != PinState::Undo
+            && (saved_snapshot || pin.is_some_and(|status| status.has_committed)),
         feedback: pin.map_or_else(
             || {
                 if matches!(route, Route::SavedCollection(_))
@@ -1287,7 +1323,15 @@ fn playlist_detail_offline(
                     Default::default()
                 }
             },
-            |status| status.detail_feedback().into(),
+            |status| {
+                if matches!(route, Route::Album(_) | Route::Artist(_))
+                    && status.phase != playlist_pins::Phase::Retry
+                {
+                    Default::default()
+                } else {
+                    status.detail_feedback().into()
+                }
+            },
         ),
     }
 }
@@ -1295,7 +1339,7 @@ fn playlist_detail_offline(
 // Detail pin state is published independently of the track model and notices.
 struct PinDisplay<'a> {
     view: Option<&'a playlist_pins::View>,
-    sources: HashMap<&'a str, &'a playlist_pins::Status>,
+    sources: HashMap<Route, &'a playlist_pins::Status>,
 }
 impl<'a> PinDisplay<'a> {
     fn new(view: &'a playlist_pins::View, access: Option<&Access>) -> Self {
@@ -1304,23 +1348,31 @@ impl<'a> PinDisplay<'a> {
             sources: view
                 .into_iter()
                 .flat_map(|v| v.records.values())
-                .filter(|r| r.wanted)
-                .map(|r| (r.target.id.as_str(), r))
+                .filter(|r| PinState::of(Some(r)) != PinState::Absent)
+                .map(|r| (r.target.route(), r))
                 .collect(),
             view,
         }
     }
     fn row(&self, row: &pages::Row) -> Option<&'a playlist_pins::Status> {
         match &row.route {
-            Some(Route::Playlist(id)) if id == &row.id => self.sources.get(id.as_str()).copied(),
-            Some(Route::SavedCollection(key)) => self.view?.records.get(key).filter(|r| r.wanted),
+            Some(route @ Route::Playlist(id)) if id == &row.id => self.sources.get(route).copied(),
+            Some(Route::SavedCollection(key)) => self.by_key(key),
             _ => None,
         }
     }
+    fn by_key(&self, key: &str) -> Option<&'a playlist_pins::Status> {
+        self.view?
+            .records
+            .get(key)
+            .filter(|r| PinState::of(Some(r)) != PinState::Absent)
+    }
     fn page(&self, route: &Route) -> Option<&'a playlist_pins::Status> {
         match route {
-            Route::Playlist(id) => self.sources.get(id.as_str()).copied(),
-            Route::SavedCollection(key) => self.view?.records.get(key).filter(|r| r.wanted),
+            Route::Playlist(_) | Route::Album(_) | Route::Artist(_) => {
+                self.sources.get(route).copied()
+            }
+            Route::SavedCollection(key) => self.by_key(key),
             _ => None,
         }
     }
@@ -1421,7 +1473,6 @@ impl Browser {
             task: None,
             pin_view: playlist_pins::View::default(),
             saved_reload_due: false,
-            unpinning: false,
         }
     }
 
@@ -1431,13 +1482,13 @@ impl Browser {
             task.abort();
         }
         self.serial += 1;
+        self.saved_reload_due = false;
         self.busy = false;
         self.silent_read = false;
         // Same-view cancellation (for example, a save starting) must not
         // re-arm observer demand for the same in-flight boundary.
         self.continuation.stopped |= std::mem::take(&mut self.continuation.loading);
         self.writing = false;
-        self.unpinning = false;
     }
     fn scoped_ui(&self, f: impl FnOnce(AppWindow) + Send + 'static) {
         let ui = self.ui.clone();
@@ -1887,6 +1938,18 @@ impl Browser {
             ui.set_page_key(key.into());
             ui.set_page_title(title.into());
             ui.set_page_subtitle(pages::catalog_subtitle(&p).into());
+            if route == Route::Offline {
+                ui.set_music_storage(
+                    p.storage_label
+                        .as_deref()
+                        .unwrap_or(if busy {
+                            "Checking downloads…"
+                        } else {
+                            "Storage unavailable"
+                        })
+                        .into(),
+                );
+            }
             ui.set_search_opening(if p.local_audio {
                 crate::api::PAGE_SIZE as i32
             } else {
@@ -1925,10 +1988,10 @@ impl Browser {
                                 r,
                                 offline,
                                 personal_actions,
-                                status.is_some(),
+                                PinState::of(status),
                             )),
                             occurrence_key: playlist_occurrence_key(r, &route).as_ref().into(),
-                            playlist_pinned: status.is_some(),
+                            playlist_pinned: PinState::of(status) == PinState::Pinned,
                             can_open: if matches!(route, Route::Picker(_)) {
                                 !offline && personal_actions
                             } else {
@@ -1971,10 +2034,18 @@ impl Browser {
                     }
                 }
             }
+            // Pin intent can change while the exact same track model stays
+            // mounted. Publish the action and mark together on every render.
+            ui.set_playlist_actions(playlist_detail_actions(
+                &route,
+                &p,
+                PinState::of(pin.page(&route)),
+                !offline && personal_actions,
+            ));
             if models {
-                let pinned = pin.page(&route).is_some();
                 let mut actions = Vec::new();
-                if p.local_audio
+                if offline
+                    && p.local_audio
                     && matches!(route, Route::Offline | Route::Album(_) | Route::Artist(_))
                     && (p.local_collection_playable || p.rows.iter().any(|r| r.playable))
                 {
@@ -1987,21 +2058,11 @@ impl Browser {
                     {
                         actions.extend(["play", "queue"]);
                     }
-                    if matches!(kind.as_str(), "album" | "artist") {
-                        actions.push("save");
-                    }
                     if kind == "picker" {
                         actions.push("new-manual");
                     }
                 }
                 ui.set_page_actions(strings(actions));
-                ui.set_playlist_actions(playlist_detail_actions(
-                    &route,
-                    &p,
-                    pinned,
-                    !offline && personal_actions,
-                ));
-
                 shown.store(token, Ordering::SeqCst);
             }
             if models || append_from.is_some() {
@@ -2062,18 +2123,18 @@ impl Browser {
         self.refresh_rail();
         if structural {
             self.cache.saved_changed();
-            if saved_route(&self.route)
-                || self.page.local_audio && matches!(self.route, Route::Playlist(_))
+            if let Some(Route::SavedCollection(key)) = &self.saved_origin
+                && old.records.get(key).is_some_and(|p| p.undo_token.is_some())
+                && PinState::of(self.pin_view.records.get(key)) == PinState::Absent
             {
-                if self.writing {
-                    self.saved_reload_due = true;
-                } else {
-                    self.visit(Navigation::Untracked(self.route.clone()));
-                }
-                return;
+                self.saved_origin = None;
             }
         }
-        if !matches!(self.route, Route::Playlist(_)) && !saved_route(&self.route) {
+        if !matches!(
+            self.route,
+            Route::Playlist(_) | Route::Album(_) | Route::Artist(_)
+        ) && !saved_route(&self.route)
+        {
             return;
         }
         // Update the status and, only when intent changes, the menu actions in
@@ -2089,8 +2150,8 @@ impl Browser {
                 .enumerate()
                 .filter_map(|(i, row)| {
                     let (old, new) = (prev.row(row), next.row(row));
-                    let actions = (old.is_some() != new.is_some()).then(|| {
-                        let pinned = new.is_some();
+                    let actions = (PinState::of(old) != PinState::of(new)).then(|| {
+                        let pinned = PinState::of(new);
                         (
                             row_actions(&self.page, row, offline, personal_actions, pinned),
                             pinned,
@@ -2105,23 +2166,12 @@ impl Browser {
             Vec::new()
         };
         let (old, new) = (prev.page(&self.route), next.page(&self.route));
-        let detail_actions = (old.is_some() != new.is_some()).then(|| {
-            playlist_detail_actions(
-                &self.route,
-                &self.page,
-                new.is_some(),
-                !offline && personal_actions,
-            )
-        });
-        if !changes.is_empty() || detail_actions.is_some() {
+        if !changes.is_empty() {
             let generation = self.generation;
             let shown = self.shown.clone();
             self.scoped_ui(move |ui| {
                 if shown.load(Ordering::SeqCst) != generation {
                     return;
-                }
-                if let Some(actions) = detail_actions {
-                    ui.set_playlist_actions(actions);
                 }
                 let rows = ui.get_browse_rows();
                 for (index, subtitle, actions) in changes {
@@ -2129,7 +2179,7 @@ impl Browser {
                         row.subtitle = subtitle;
                         if let Some((actions, pinned)) = actions {
                             row.actions = strings(actions);
-                            row.playlist_pinned = pinned;
+                            row.playlist_pinned = pinned == PinState::Pinned;
                         }
                         rows.set_row_data(index, row);
                     }
@@ -2138,12 +2188,41 @@ impl Browser {
         }
         let detail_state = |status: Option<&playlist_pins::Status>| {
             let state = playlist_detail_offline(&self.route, &self.page, status);
-            (state.saved, state.feedback)
+            (
+                state.saved,
+                state.feedback,
+                state.indicator.mark,
+                state.indicator.percent,
+                state.indicator.description,
+            )
         };
-        if detail_state(old) != detail_state(new) {
+        if PinState::of(old) != PinState::of(new) || detail_state(old) != detail_state(new) {
             self.render(false);
         }
+        if structural && saved_route(&self.route) {
+            if self.writing {
+                self.saved_reload_due = true;
+            } else {
+                self.reload_saved();
+            }
+        }
     }
+
+    fn reload_saved(&mut self) {
+        self.saved_reload_due = false;
+        let expired = self
+            .page
+            .snapshot_undo
+            .is_some_and(|deadline| !playlist_pin_store::before_deadline(deadline))
+            || matches!(&self.route, Route::SavedCollection(key) if self.page.saved_pin.is_some() && self.pin_view.records.get(key).is_some_and(|p| !p.wanted && p.undo_token.is_none()));
+        if expired {
+            self.trail.landed(&Route::Offline);
+            self.visit(Navigation::Untracked(Route::Offline));
+        } else {
+            self.visit(Navigation::Untracked(self.route.clone()));
+        }
+    }
+
     fn reset(&mut self, access: Option<Access>) {
         self.abort_search_bulk();
         self.cancel();
@@ -2210,15 +2289,6 @@ impl Browser {
         if old.offline != offline {
             for visit in self.catalog_visits.values_mut() {
                 visit.retire_snapshot();
-            }
-            if self.unpinning {
-                // Durable unpin needs the same local account grant, not the
-                // previous online connection. Finish before refreshing Saved.
-                self.personal_due = None;
-                self.personal_view = None;
-                self.personal_ready = false;
-                self.render(true);
-                return;
             }
             let interrupted = self.pending.take();
             self.cancel();
@@ -2741,6 +2811,22 @@ impl Browser {
         ) else {
             return;
         };
+        // Back remembers the Saved key, but catalog snapshots and cursor
+        // demand belong to the canonical album or artist. Resolve the live
+        // pin before consuming the snapshot, never under a Saved route.
+        let origin = if back
+            && matches!(next, Route::SavedCollection(_))
+            && let Some(pin) = PinDisplay::new(&self.pin_view, self.access.as_ref()).page(&next)
+            && pin.target.kind.playlist().is_none()
+            && self
+                .access
+                .as_ref()
+                .is_some_and(|a| a.usable() && !a.local())
+        {
+            Some(std::mem::replace(&mut next, pin.target.route()))
+        } else {
+            origin
+        };
         let origin = origin.or_else(|| {
             self.saved_origin
                 .as_ref()
@@ -2883,6 +2969,7 @@ impl Browser {
             return;
         }
         if let Some((page, continuation)) = restored_snapshot
+            && next.catalog_continuity()
             && !page.local_audio
             && self.access.as_ref().is_some_and(|a| !a.local())
         {
@@ -2908,18 +2995,7 @@ impl Browser {
             self.render(true);
             return;
         };
-        if next == Route::Appearance {
-            self.scoped_ui(|ui| ui.set_music_storage("Checking downloads…".into()));
-            let tx = self.results.clone();
-            let serial = self.serial;
-            self.task = Some(tokio::spawn(async move {
-                let result = Update::Storage(saved::storage_summary(&a).await);
-                let _ = tx.send(Delivery { serial, result }).await;
-            }));
-            self.render(true);
-            return;
-        }
-        if matches!(next, Route::Now | Route::Queue)
+        if matches!(next, Route::Now | Route::Queue | Route::Appearance)
             || matches!(&next, Route::Search(q) if q.is_empty())
         {
             self.render(true);
@@ -3017,7 +3093,7 @@ impl Browser {
         }
         Some(Navigation::OnlinePin {
             saved: route.clone(),
-            playlist: Route::Playlist(target?.id.clone()),
+            source: target?.route(),
         })
     }
 
@@ -3048,6 +3124,12 @@ impl Browser {
                 .personal
                 .cached_page(access.epoch, &next)
                 .unwrap_or_default();
+            // Legacy downloads may rely on the playlist's exact links, even
+            // when the user reaches the catalog via Now Playing. Keep only the
+            // scoped metadata snapshot, never the local availability overlay.
+            if matches!(next, Route::Playlist(_)) && !page.rows.is_empty() {
+                self.cache.put(next.clone(), Arc::new(page.clone()));
+            }
             reset_local_admissions(&mut page);
             self.page = Arc::new(page);
         } else if retire_admissions {
@@ -3109,7 +3191,7 @@ impl Browser {
                 self.error = true;
                 self.render(false);
             } else if editor.op == "pin-playlist" {
-                self.save_current_playlist();
+                self.save_current_collection();
             } else {
                 self.open_playlist_editor(editor.op);
             }
@@ -3441,39 +3523,39 @@ impl Browser {
             self.scoped_ui(|ui| ui.set_form_error(STALE_PLAYLIST_FORM.into()));
             return;
         }
-        let pin = if op == "unpin-playlist" {
-            let pins = PinDisplay::new(&self.pin_view, Some(&a));
-            if matches!(route, Route::SavedCollection(_)) && idx.is_none() {
-                page.saved_pin.clone()
-            } else {
-                match (&route, row.as_ref()) {
-                    (Route::Offline, Some(row)) => pins.row(row),
-                    (Route::Playlist(_), None) => pins.page(&route),
-                    _ => None,
-                }
-                .map(|pin| pin.target.clone())
-            }
-        } else {
-            None
+        // Pin mutations are local, including Undo while disconnected. A row
+        // command can only act on its own Saved key, not another catalog row.
+        let snapshot_undo = match (&route, row.as_ref()) {
+            (Route::SavedCollection(_), None) => page.snapshot_undo,
+            (Route::Offline, Some(r)) => r.snapshot_undo,
+            _ => None,
         };
-        let unpin = op == "unpin-playlist" && pin.is_some();
-        if op == "unpin-playlist" && !unpin {
-            if idx.is_none() {
-                self.scoped_ui(|ui| ui.set_form_error("This playlist is no longer saved.".into()));
+        let undo_snapshot = op == "undo-pin" && snapshot_undo.is_some();
+        if matches!(op.as_str(), "unpin-playlist" | "undo-pin") && !undo_snapshot {
+            let pins = PinDisplay::new(&self.pin_view, Some(&a));
+            let pin = match (&route, row.as_ref()) {
+                (Route::Offline, Some(r)) => pins.row(r),
+                (_, None) => pins.page(&route),
+                _ => None,
+            };
+            if let Some(pin) = pin {
+                self.update_pin(&a, pin, &op);
             }
             return;
         }
-        if offline && !page.local_audio && !saved_route(&route) {
-            return; // The previous online projection may still be painted, but is inert.
-        }
+        // The dock and queue can navigate over any page, including Settings
+        // and Now Playing. Those shells never acquire local audio admissions.
         let is_credit = matches!(op.as_str(), "album" | "artist");
+        let metadata_link = is_credit || route == Route::Now && op.starts_with("context-");
+        if offline && !page.local_audio && !saved_route(&route) && !metadata_link {
+            return; // Never admit playback or edits from a retained online view.
+        }
         let saved_action = saved_route(&route) && matches!(op.as_str(), "play" | "queue");
         let local_action = offline
             && (saved_action || page.local_audio && matches!(op.as_str(), "play" | "queue"));
         if route.personal()
             && !self.personal_ready
-            && !(unpin
-                || op == "rules" && page.live_rules
+            && !(op == "rules" && page.live_rules
                 || local_action
                 || is_credit
                 || op == "open" && !matches!(route, Route::Picker(_)))
@@ -3571,26 +3653,19 @@ impl Browser {
             return;
         }
         if op == "pin-playlist" {
-            if !offline && idx.is_none() && matches!(route, Route::Playlist(_)) {
-                self.save_current_playlist();
+            if !offline && idx.is_none() {
+                self.save_current_collection();
             }
             return;
         }
-        if let Some(target) = pin {
-            self.change_pin(a, target, false);
-            return;
-        }
-        let remove_saved = op == "remove" && saved_page;
-        if remove_saved && idx.is_none() && page.saved_pin.is_some() {
-            self.scoped_ui(|ui| {
-                ui.set_form_error(
-                    "This saved collection changed. Close the confirmation and open it again."
-                        .into(),
-                )
-            });
+        let remove_saved = (op == "remove" || undo_snapshot) && saved_page;
+        if remove_saved && (page.saved_pin.is_some() || snapshot_undo.is_some() != undo_snapshot) {
             return;
         }
         let save = op == "save";
+        if save && row.is_none() {
+            return;
+        }
         if offline && !local_action && !remove_saved {
             return;
         }
@@ -3627,7 +3702,6 @@ impl Browser {
         self.render(false);
         let tx = self.results.clone();
         let serial = self.serial;
-        let pins = self.pins.clone();
         let local_target = local_action
             .then(|| {
                 row.as_ref()
@@ -3646,32 +3720,26 @@ impl Browser {
                     local_playback(&a, &route, &page, idx, local_target, &known, op == "queue")
                         .await,
                 )
-            } else if save && row.is_none() {
-                Update::CollectionSaved(crate::collections::save(&a, &route, &page).await)
             } else if save || remove_saved {
-                if remove_saved
-                    && let Route::SavedCollection(id) = &route
-                    && row.is_none()
-                {
+                let snapshot = match (&route, row.as_ref()) {
+                    (Route::SavedCollection(id), None) => Some(id),
+                    (Route::Offline, Some(r)) => match &r.route {
+                        Some(Route::SavedCollection(id)) if id == &r.id => Some(id),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if remove_saved && let Some(id) = snapshot {
                     Update::Changed(
-                        // A catalog collection confirmation cannot remove a pin.
-                        playlist_browser::remove_collection(&a, id)
+                        playlist_browser::change_snapshot(&a, id, snapshot_undo)
                             .await
-                            .map(|_| Some(Route::Offline)),
+                            .map(|_| Some(route)),
                     )
                 } else {
-                    let res = if let Some(r) = row.as_ref() {
-                        if remove_saved && matches!(r.route, Some(Route::SavedCollection(_))) {
-                            playlist_browser::remove(&a, &pins, &r.id).await
-                        } else {
-                            if save {
-                                saved::save(&a, r).await
-                            } else {
-                                saved::remove(&a, r).await
-                            }
-                        }
-                    } else {
-                        Err(unavailable("Choose a track to save or remove."))
+                    let res = match row.as_ref() {
+                        Some(r) if save => saved::save(&a, r).await,
+                        Some(r) if !undo_snapshot => saved::remove(&a, r).await,
+                        _ => Err(unavailable("Choose a track to save or remove.")),
                     };
                     Update::Changed(res.map(|_| None))
                 }
@@ -3681,7 +3749,7 @@ impl Browser {
             let _ = tx.send(Delivery { serial, result }).await;
         }));
     }
-    fn save_current_playlist(&mut self) {
+    fn save_current_collection(&mut self) {
         let Some(access) = self.access.clone().filter(|a| !a.local()) else {
             self.personal_write_error("The account library is offline.".into());
             return;
@@ -3693,35 +3761,78 @@ impl Browser {
             self.render(false);
             return;
         }
-        if let Some(target) = playlist_browser::target(&self.route, &self.page, None)
-            && access
+        let Some(target) = playlist_browser::target(&self.route, &self.page, None) else {
+            if matches!(self.route, Route::Playlist(_)) {
+                self.personal_write_error(
+                    "Playlist details are unavailable for offline use.".into(),
+                );
+            }
+            return;
+        };
+        if target.kind.playlist().is_some() {
+            if access
                 .personal
                 .can_download_playlist(access.epoch, &target.id)
-        {
-            self.change_pin(access, target, true);
+            {
+                self.pin_playlist(access, target);
+            } else {
+                self.personal_write_error(
+                    "Playlist details are unavailable for offline use.".into(),
+                );
+            }
+            return;
+        }
+        // Catalog pins need no watched personal detail. Capture admission now,
+        // but never attach it to the page's cancellable read or write lock.
+        self.submit_pin(self.pins.set(&access, target, true));
+    }
+
+    fn update_pin(&self, access: &Access, pin: &playlist_pins::Status, op: &str) {
+        if PinState::of(Some(pin)).action(false) != Some(op) {
+            return;
+        }
+        if let Some(token) = &pin.undo_token {
+            self.submit_pin(self.pins.undo(access, pin.target.clone(), token.clone()));
         } else {
-            self.personal_write_error("Playlist details are unavailable for offline use.".into());
+            self.submit_pin(self.pins.set(access, pin.target.clone(), false));
         }
     }
 
-    fn change_pin(&mut self, a: Access, target: playlist_pin_store::Target, wanted: bool) {
+    // Success is projected only by the durable pin view. Leaving a page
+    // discards its errors, but cannot cancel the user's intent.
+    fn submit_pin(&self, admission: impl Future<Output = Result<(), ApiError>> + Send + 'static) {
+        let (tx, serial) = (self.results.clone(), self.serial);
+        tokio::spawn(async move {
+            if let Err(error) = admission.await {
+                let _ = tx
+                    .send(Delivery {
+                        serial,
+                        result: Update::PinAdmissionFailed(error),
+                    })
+                    .await;
+            }
+        });
+    }
+
+    fn pin_playlist(&mut self, a: Access, target: playlist_pin_store::Target) {
+        // Unlike catalog saves, keep the personal detail watch until it is durable.
         let pins = self.pins.clone();
         self.cancel();
         self.writing = true;
-        self.unpinning = !wanted;
         self.error = false;
         self.message.clear();
         self.render(false);
         let (tx, serial) = (self.results.clone(), self.serial);
         self.task = Some(tokio::spawn(async move {
-            let saved = !wanted || a.personal.save_playlist_details(a.epoch, &target.id).await;
-            let result = Update::PinChanged(if saved {
-                pins.set(&a, target, wanted).await
-            } else {
-                Err(unavailable(
-                    "Playlist details could not be saved on this device.",
-                ))
-            });
+            let result = Update::PinChanged(
+                if a.personal.save_playlist_details(a.epoch, &target.id).await {
+                    pins.set(&a, target, true).await
+                } else {
+                    Err(unavailable(
+                        "Playlist details could not be saved on this device.",
+                    ))
+                },
+            );
             let _ = tx.send(Delivery { serial, result }).await;
         }));
     }
@@ -3734,6 +3845,16 @@ impl Browser {
             return;
         };
         let route = self.route.clone();
+        if self
+            .page
+            .snapshot_undo
+            .is_some_and(|deadline| !playlist_pin_store::before_deadline(deadline))
+        {
+            self.cache.saved_changed();
+            self.trail.landed(&Route::Offline);
+            self.visit(Navigation::Untracked(Route::Offline));
+            return;
+        }
         if !(route == Route::Offline
             || access.local() && matches!(route, Route::Playlist(_) | Route::History))
         {
@@ -3808,6 +3929,12 @@ impl Browser {
                 .as_ref()
                 .is_some_and(|a| a.epoch == self.epoch.load(Ordering::SeqCst))
         {
+            return;
+        }
+        if let Update::PinAdmissionFailed(error) = &d.result {
+            self.message = readable(error);
+            self.error = true;
+            self.render(false);
             return;
         }
         if let Update::LocalRead(mode, _) = &d.result
@@ -3904,13 +4031,20 @@ impl Browser {
         self.busy = false;
         self.silent_read = false;
         self.writing = false;
-        let unpinning = std::mem::take(&mut self.unpinning);
         self.error = false;
         self.message.clear();
         match d.result {
             Update::CatalogAppend(..)
             | Update::Availability(..)
-            | Update::VerifyUnavailable(..) => unreachable!("handled above"),
+            | Update::VerifyUnavailable(..)
+            | Update::PinAdmissionFailed(_) => unreachable!("handled above"),
+            Update::PinChanged(result) => {
+                if let Err(e) = result {
+                    self.message = readable(&e);
+                    self.error = true;
+                }
+                self.render(false);
+            }
             Update::OnlinePin(mode, target) => {
                 if self
                     .access
@@ -3926,10 +4060,6 @@ impl Browser {
                 self.page = Arc::new(page);
                 self.cache.put(self.route.clone(), self.page.clone());
                 self.render(changed);
-            }
-            Update::Storage(result) => {
-                let summary = result.unwrap_or_else(|_| "Storage unavailable".into());
-                self.scoped_ui(move |ui| ui.set_music_storage(summary.into()));
             }
             Update::LocalRead(_, result) => match result {
                 Ok(page) => {
@@ -3985,71 +4115,7 @@ impl Browser {
                     route.unwrap_or_else(|| self.route.clone()),
                 ));
             }
-            Update::CollectionSaved(result) => {
-                self.cache.saved_changed();
-                match result {
-                    Ok(summary) => {
-                        self.message = if summary.present == summary.total {
-                            format!("Saved all {} tracks on this device.", summary.total)
-                        } else {
-                            format!(
-                                "Saved {} of {} tracks. Some audio is unavailable.",
-                                summary.present, summary.total
-                            )
-                        };
-                    }
-                    Err(e) => {
-                        self.message = readable(&e);
-                        self.error = true;
-                    }
-                }
-                self.render(false);
-            }
-            Update::PinChanged(result) => {
-                if unpinning {
-                    let error = result.as_ref().err().map(readable);
-                    self.scoped_ui(move |ui| {
-                        if ui.get_form_mode() == "remove-saved"
-                            && ui.get_form_return() == "unpin-playlist"
-                        {
-                            if let Some(error) = error {
-                                ui.set_form_error(error.into());
-                            } else {
-                                clear_form(&ui);
-                            }
-                        }
-                    });
-                }
-                let landed_offline = self.access.as_ref().is_some_and(|a| a.offline);
-                if unpinning
-                    && (saved_route(&self.route) || self.saved_origin.is_some())
-                    && result.is_ok()
-                {
-                    self.cache.saved_changed();
-                    self.saved_reload_due = false;
-                    if matches!(self.route, Route::SavedCollection(_))
-                        || self.saved_origin.is_some()
-                    {
-                        self.trail.landed(&Route::Offline);
-                    }
-                    self.visit(Navigation::Untracked(Route::Offline));
-                    // The original popup trigger may no longer exist.
-                    self.scoped_ui(|ui| {
-                        ui.set_saved_pin_focus_serial(
-                            ui.get_saved_pin_focus_serial().wrapping_add(1),
-                        )
-                    });
-                    return;
-                }
-                if unpinning && landed_offline && !saved_route(&self.route) {
-                    self.visit(Navigation::Untracked(self.route.clone()));
-                }
-                if let Err(e) = result {
-                    self.message = readable(&e);
-                    self.error = true;
-                }
-                self.render(false);
-            }
+
             Update::Changed(Err(e)) => {
                 // A removal can be visible even if the final disk sync failed.
                 self.cache.saved_changed();
@@ -4064,13 +4130,17 @@ impl Browser {
             }
             Update::Local(_, Ok(command)) => {
                 self.playback(command);
-                if std::mem::take(&mut self.saved_reload_due) && self.page.local_audio {
-                    self.visit(Navigation::Untracked(self.route.clone()));
+                if self.saved_reload_due && saved_route(&self.route) {
+                    self.reload_saved();
                 } else {
                     self.render(false);
                 }
             }
             Update::Local(id, Err(e)) => {
+                if self.saved_reload_due && saved_route(&self.route) {
+                    self.reload_saved();
+                    return;
+                }
                 self.message = readable(&e);
                 self.error = true;
                 self.cache.saved_changed();
@@ -4138,7 +4208,7 @@ fn apply_download_availability(
     for row in page.rows.iter_mut().filter(|row| row.item.is_some()) {
         let record = records.get(&row.id);
         if let Some(record) = record {
-            crate::local_catalog::attach_downloaded_album_artist(row, &record.item);
+            crate::local_catalog::attach_downloaded_links(row, &record.item);
         }
         row.local_recording = record.map(|record| record.recording);
         row.playable = row.local_recording.is_some();
@@ -4160,16 +4230,20 @@ async fn local_playback(
         return saved::play(access, route, page, index, enqueue).await;
     }
     let route = target.as_ref().unwrap_or(route);
+    let known = known
+        .iter()
+        .map(|(route, page)| (route, page.as_ref()))
+        .collect::<Vec<_>>();
     let page = match route {
         Route::Playlist(_) => cached_local_page(access, route).await?,
-        Route::SavedCollection(id) => playlist_browser::detail(access, id).await?,
+        Route::SavedCollection(id) => {
+            // Direct Play from Saved must carry the same links as opening it first.
+            let page = playlist_browser::detail(access, id).await?;
+            project_local_page(route, page, &known, retained_history(access).as_ref(), None)
+        }
         Route::Album(_) | Route::Artist(_) => {
             let records = saved::inventory(access).await?;
             let recent = retained_history(access);
-            let known = known
-                .iter()
-                .map(|(route, page)| (route, page.as_ref()))
-                .collect::<Vec<_>>();
             catalog_page(route, &records, &known, recent.as_ref(), true)
         }
         _ => return Err(unavailable("No songs are available on this device.")),
@@ -4223,8 +4297,8 @@ fn project_local_page(
             .collect();
         for row in &mut page.rows {
             if let Some(old) = rows.get(&row.key).filter(|old| old.item == row.item) {
-                // A verified inventory row has no typed catalog IDs. Keep
-                // already resolved links if the catalog source was evicted.
+                // Legacy downloads may lack IDs. Keep already resolved
+                // links if the catalog source was evicted.
                 row.music = old.music.clone();
             }
         }
@@ -4241,7 +4315,7 @@ fn project_local_page(
 
 async fn downloads_page(access: &Access) -> Result<Page, ApiError> {
     let mut page = saved::page(access).await?;
-    let (mut groups, warning) = playlist_browser::saved_rows(access).await?;
+    let (mut groups, warning) = playlist_browser::saved_rows(access, &page.rows).await?;
     if let Some(error) = warning {
         page.status = readable(&error);
     }
@@ -4576,6 +4650,44 @@ mod tests {
         assert_eq!(projected_music(Some(&credit), true), ("ar", "Artist"));
         assert_eq!(projected_music(Some(&credit), false), ("", "Artist"));
     }
+    #[tokio::test]
+    async fn offline_player_links_navigate_without_page_playback_admissions() {
+        for (start, op, id, target) in [
+            (Route::Now, "artist", "ar", Route::Artist("ar".into())),
+            (Route::Now, "album", "al", Route::Album("al".into())),
+            (Route::Appearance, "album", "al", Route::Album("al".into())),
+            (Route::Queue, "artist", "ar", Route::Artist("ar".into())),
+            (
+                Route::Now,
+                "context-playlist",
+                "p",
+                Route::Playlist("p".into()),
+            ),
+        ] {
+            let (_hub, mut desk) = sidebar_fixture(start.clone());
+            let browser = &mut desk.browser;
+            let access = browser.access.as_mut().unwrap();
+            access.offline = true;
+            access.session.set_offline(true);
+            assert!(!browser.page.local_audio);
+            let generation = browser.generation;
+            let click = |value: &str| Input {
+                epoch: 7,
+                generation,
+                intent: Intent::Page(op.into(), value.into()),
+                title_origin: None,
+                catalog_position: None,
+            };
+            let valid = click(id);
+            browser.input(click("bad/id"));
+            assert_eq!(browser.route, start);
+            browser.input(valid);
+            assert_eq!(browser.route, target);
+            assert_eq!(browser.trail.pop(), Some(start));
+            browser.cancel();
+        }
+    }
+
     #[test]
     fn title_target_comes_only_from_an_addressable_track_album() {
         let mut row = pages::Row {
@@ -5218,7 +5330,7 @@ mod tests {
             playable: true,
             ..Default::default()
         };
-        assert!(row_actions(&p, &r, true, true, false).is_empty());
+        assert!(row_actions(&p, &r, true, true, PinState::Absent).is_empty());
     }
 
     fn editable_playlist() -> crate::api::library::PlaylistSummary {
@@ -5267,18 +5379,30 @@ mod tests {
                 playable: true,
                 ..pages::Row::default()
             };
-            assert_eq!(row_actions(&page, &row, false, true, false), [open]);
-            assert_eq!(row_actions(&page, &row, true, false, false), [open]);
+            assert_eq!(
+                row_actions(&page, &row, false, true, PinState::Absent),
+                [open]
+            );
+            assert_eq!(
+                row_actions(&page, &row, true, false, PinState::Absent),
+                [open]
+            );
             page.local_audio = true;
             assert_eq!(
-                row_actions(&page, &row, true, false, false),
+                row_actions(&page, &row, true, false, PinState::Absent),
                 ["play", "queue"]
             );
-            assert_eq!(row_actions(&page, &row, false, true, false), [open]);
+            assert_eq!(
+                row_actions(&page, &row, false, true, PinState::Absent),
+                [open]
+            );
             row.playable = false;
-            assert_eq!(row_actions(&page, &row, true, false, false), [open]);
+            assert_eq!(
+                row_actions(&page, &row, true, false, PinState::Absent),
+                [open]
+            );
             row.route = Some(Route::Album("unrelated".into()));
-            assert!(row_actions(&page, &row, true, false, false).is_empty());
+            assert!(row_actions(&page, &row, true, false, PinState::Absent).is_empty());
             page.local_audio = false;
         }
     }
@@ -5412,6 +5536,54 @@ mod tests {
             Some(Route::Artist("owner".into()))
         );
         assert_eq!(top_route(&row, "artist", "another"), None);
+    }
+
+    #[test]
+    fn verified_links_reach_browse_rows_and_ranked_history_without_an_online_page() {
+        let view = ranked_view(&["song"], history_calendar::Kind::Tracks);
+        let source = pages::calendar_rank(&view.data.as_ref().unwrap().items[0], true);
+        let mut item = source.item.clone().unwrap();
+        item.album_id = "al".into();
+        item.album_name = "Release".into();
+        item.artist_credits = vec![crate::api::catalog::ArtistCredit {
+            id: "ar".into(),
+            name: "Performer".into(),
+        }];
+        let record = crate::collections::synthetic_download(item);
+        let saved = crate::collections::local_track_row(&record, RowKey::Track("song".into()), 0);
+        let records = HashMap::from([("song".into(), record)]);
+        let check = |row: &pages::Row| {
+            let ui = browse_row(row, Default::default());
+            assert_eq!(ui.album_id, "al");
+            assert_eq!(ui.credits.row_data(0).unwrap().id, "ar");
+            assert_eq!(
+                top_route(row, "album", "al"),
+                Some(Route::Album("al".into()))
+            );
+            assert_eq!(
+                top_route(row, "artist", "ar"),
+                Some(Route::Artist("ar".into()))
+            );
+            assert!(row.local_recording.is_some());
+        };
+        let personal = Page {
+            rows: vec![source],
+            ..Default::default()
+        };
+        let personal = apply_download_availability(personal, Ok(records.clone())).unwrap();
+        check(&personal.rows[0]);
+        let saved = Page {
+            rows: vec![saved],
+            ..Default::default()
+        };
+        check(&project_local_page(&Route::Offline, saved, &[], None, None).rows[0]);
+        let album = catalog_page(&Route::Album("al".into()), &records, &[], None, false);
+        check(&album.rows[0]);
+        let mut downloads = TopDownloads::default();
+        downloads.complete(Some(records));
+        let mut showing = TopShowing::default();
+        showing.update(&view, Some((1, true, false)), Some(&downloads));
+        check(&showing.page.rows[0]);
     }
 
     #[test]
@@ -5802,6 +5974,174 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saved_pin_expiry_during_playback_admission_retires_the_detail() {
+        let saved = Route::SavedCollection("key".into());
+        let (_hub, mut desk) = sidebar_fixture(saved.clone());
+        let browser = &mut desk.browser;
+        let mut status = playlist_pins::Status::fixture(playlist_pins::Phase::Saved, true, None);
+        status.wanted = false;
+        status.undo_token = Some("removed".into());
+        browser.pin_view.epoch = Some(7);
+        browser
+            .pin_view
+            .records
+            .insert("key".into(), status.clone());
+        browser.page = Arc::new(Page {
+            kind: "saved-collection".into(),
+            local_audio: true,
+            saved_pin: Some(status.target),
+            ..Default::default()
+        });
+        browser.writing = true;
+        let mut expired = browser.pin_view.clone();
+        expired.revision += 1;
+        expired.records.get_mut("key").unwrap().undo_token = None;
+        browser.pins_changed(expired);
+        assert!(browser.saved_reload_due && browser.route == saved);
+        browser.result(Delivery {
+            serial: browser.serial,
+            result: Update::Local("song".into(), Err(unavailable("interrupted"))),
+        });
+        assert_eq!(browser.route, Route::Offline);
+        assert!(!browser.saved_reload_due);
+        browser.cancel();
+    }
+
+    #[tokio::test]
+    async fn saved_catalog_back_restores_source_and_removal_preserves_continuation() {
+        let album = Route::Album("mix".into());
+        let saved = Route::SavedCollection("key".into());
+        let (_hub, mut desk) = sidebar_fixture(album.clone());
+        let browser = &mut desk.browser;
+        let mut status = playlist_pins::Status::fixture(playlist_pins::Phase::Saved, true, None);
+        status.target.kind = crate::collections::Kind::Album;
+        browser.pin_view.epoch = Some(7);
+        browser.pin_view.records.insert("key".into(), status);
+        browser.saved_origin = Some(saved.clone());
+        browser.page = Arc::new(Page {
+            kind: "album".into(),
+            rows: vec![pages::Row::default()],
+            ..Default::default()
+        });
+        browser.catalog_position = Some(CatalogPosition {
+            y: -70.,
+            anchor: -1,
+            anchor_key: None,
+            anchor_offset: 0.,
+            row: 0,
+            row_key: None,
+            part: "album".into(),
+            credit: "other".into(),
+        });
+        browser.visit(Navigation::Follow(Route::Search(Default::default())));
+        browser.visit(Navigation::Back);
+        assert_eq!(browser.route, album);
+        assert_eq!(browser.saved_origin, Some(saved));
+        assert_eq!(browser.page.kind, "album");
+        browser.saved_origin = None;
+        browser.task = Some(tokio::spawn(std::future::pending()));
+        browser.continuation.loading = true;
+        let serial = browser.serial;
+        browser.update_pin(
+            browser.access.as_ref().unwrap(),
+            &browser.pin_view.records["key"],
+            "unpin-playlist",
+        );
+        assert_eq!(browser.serial, serial);
+        assert!(browser.task.is_some() && browser.continuation.loading);
+        assert!(!browser.writing && !browser.continuation.stopped);
+        browser.cancel();
+    }
+
+    #[tokio::test]
+    async fn catalog_pin_admission_leaves_navigation_and_the_current_read_alone() {
+        use crate::collections::Kind;
+        use playlist_pins::{Phase, Status, View};
+        for (route, kind) in [
+            (Route::Album("mix".into()), Kind::Album),
+            (Route::Artist("mix".into()), Kind::Artist),
+        ] {
+            let (_hub, mut desk) = sidebar_fixture(route.clone());
+            let browser = &mut desk.browser;
+            browser.page = Arc::new(Page {
+                kind: route.kind().into(),
+                title: "Mix".into(),
+                ..Default::default()
+            });
+            let target = playlist_browser::target(&route, &browser.page, None).unwrap();
+            assert_eq!(target.kind, kind);
+            let saved = Route::SavedCollection("key".into());
+            assert!(
+                matches!(browser.online_pin(&saved, Some(&target)), Some(Navigation::OnlinePin {source, ..}) if source == route)
+            );
+            let input = |browser: &mut Browser, intent| {
+                browser.input(Input {
+                    epoch: 7,
+                    generation: browser.generation,
+                    intent,
+                    catalog_position: None,
+                    title_origin: None,
+                })
+            };
+            let serial = browser.serial;
+            input(browser, Intent::Page("pin-playlist".into(), String::new()));
+            assert!(!browser.writing && !browser.busy && browser.message.is_empty());
+            assert_eq!(browser.serial, serial);
+            input(browser, Intent::Navigate("search".into()));
+            assert!(browser.route.is_search());
+            let mut view = View {
+                epoch: Some(7),
+                revision: 1,
+                ..Default::default()
+            };
+            let mut status = Status::fixture(
+                Phase::Downloading {
+                    verified: 3,
+                    total: 4,
+                },
+                false,
+                None,
+            );
+            status.target = target;
+            view.records.insert("key".into(), status);
+            browser.pins_changed(view.clone());
+            assert!(browser.route.is_search() && browser.message.is_empty());
+            let pins = PinDisplay::new(&view, browser.access.as_ref());
+            assert!(pins.page(&Route::Playlist("mix".into())).is_none());
+            let detail = playlist_detail_offline(&route, &browser.page, pins.page(&route));
+            assert!(!detail.saved && detail.feedback.is_empty());
+            assert_eq!(detail.indicator.percent, "75%");
+            let status = view.records.get_mut("key").unwrap();
+            status.phase = Phase::Saved;
+            status.has_committed = true;
+            browser.pins_changed(view.clone());
+            assert!(browser.route.is_search() && browser.message.is_empty());
+            let detail = playlist_detail_offline(&route, &browser.page, view.records.get("key"));
+            assert!(detail.saved && detail.feedback.is_empty());
+            assert_eq!(detail.indicator.mark, PlaylistOfflineMark::Saved);
+            let removed = view.records.get_mut("key").unwrap();
+            removed.wanted = false;
+            removed.undo_token = Some("removed".into());
+            let pins = PinDisplay::new(&view, browser.access.as_ref());
+            let status = pins.page(&route);
+            let during_grace = playlist_detail_offline(&route, &browser.page, status);
+            assert!(!during_grace.saved && during_grace.feedback.is_empty());
+            assert_eq!(during_grace.indicator.mark, PlaylistOfflineMark::Undo);
+            assert_eq!(
+                playlist_detail_actions(&route, &browser.page, PinState::of(status), false)
+                    .offline_action,
+                "undo-pin"
+            );
+            view.epoch = Some(8);
+            assert!(
+                PinDisplay::new(&view, browser.access.as_ref())
+                    .page(&route)
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn sidebar_save_rejects_stale_scopes_and_holds_the_watch_until_timeout() {
         let (_hub, mut desk) = sidebar_fixture(Route::Appearance);
         let browser = &mut desk.browser;
@@ -5892,17 +6232,21 @@ mod tests {
         let list = pages::personal_list(&Route::Playlists, &[editable_playlist()]);
         let row = &list.rows[0];
         assert_eq!(
-            row_actions(&list, row, false, true, false),
+            row_actions(&list, row, false, true, PinState::Absent),
             ["queue", "pin-playlist", "rename", "rules", "delete"]
         );
         assert_eq!(
-            row_actions(&list, row, false, true, true),
+            row_actions(&list, row, false, true, PinState::Pinned),
             ["queue", "unpin-playlist", "rename", "rules", "delete"]
         );
-        assert!(row_actions(&list, row, false, false, false).is_empty());
+        assert!(row_actions(&list, row, false, false, PinState::Absent).is_empty());
         assert_eq!(
-            row_actions(&list, row, true, false, true),
+            row_actions(&list, row, true, false, PinState::Pinned),
             ["unpin-playlist"]
+        );
+        assert_eq!(
+            row_actions(&list, row, true, false, PinState::Undo),
+            ["undo-pin"]
         );
 
         let mut unavailable = editable_playlist();
@@ -5911,7 +6255,7 @@ mod tests {
         unavailable.capabilities.edit_definition = false;
         unavailable.capabilities.delete = false;
         let list = pages::personal_list(&Route::Playlists, &[unavailable]);
-        assert!(row_actions(&list, &list.rows[0], false, true, false).is_empty());
+        assert!(row_actions(&list, &list.rows[0], false, true, PinState::Absent).is_empty());
     }
 
     #[test]
@@ -5919,7 +6263,7 @@ mod tests {
         let summary = editable_playlist();
         let mut detail = pages::personal_playlist(&summary, None, &[]);
         let route = Route::Playlist(summary.id);
-        let online = playlist_detail_actions(&route, &detail, false, true);
+        let online = playlist_detail_actions(&route, &detail, PinState::Absent, true);
         assert!(online.play && online.queue && online.rename && !online.rules);
         assert_eq!(online.offline_action, "pin-playlist");
         assert_eq!(online.remove_action, "delete");
@@ -5931,11 +6275,11 @@ mod tests {
             .unwrap(),
         );
         detail.live_rules = true;
-        let pinned = playlist_detail_actions(&route, &detail, true, true);
+        let pinned = playlist_detail_actions(&route, &detail, PinState::Pinned, true);
         assert!(pinned.rules);
         assert_eq!(pinned.offline_action, "unpin-playlist");
         detail.live_rules = false;
-        let disconnected = playlist_detail_actions(&route, &detail, true, false);
+        let disconnected = playlist_detail_actions(&route, &detail, PinState::Pinned, false);
         assert!(
             !disconnected.play
                 && !disconnected.queue
@@ -5954,10 +6298,10 @@ mod tests {
         saved.saved_pin = Some(crate::playlist_pin_store::Target {
             id: "mix".into(),
             title: "Mix".into(),
-            kind: crate::api::library::PlaylistKind::Derived,
+            kind: crate::collections::Kind::Derived,
         });
         // The detail's source determines removal even if the status stream lags.
-        let pending = playlist_detail_actions(&route, &saved, false, false);
+        let pending = playlist_detail_actions(&route, &saved, PinState::Absent, false);
         assert!(!pending.play && !pending.queue);
         assert_eq!(pending.remove_action, "unpin-playlist");
         saved.saved_pin = None;
@@ -5965,11 +6309,13 @@ mod tests {
             playable: true,
             ..Default::default()
         });
-        let collection = playlist_detail_actions(&route, &saved, false, false);
+        let collection = playlist_detail_actions(&route, &saved, PinState::Absent, false);
         assert!(collection.play && collection.queue);
         assert_eq!(collection.remove_action, "remove");
+        let online = playlist_detail_actions(&route, &saved, PinState::Absent, true);
+        assert!(!online.play && !online.queue);
         assert!(
-            playlist_detail_actions(&route, &Page::default(), false, false)
+            playlist_detail_actions(&route, &Page::default(), PinState::Absent, false)
                 .remove_action
                 .is_empty()
         );
@@ -6011,7 +6357,7 @@ mod tests {
             saved_pin: Some(crate::playlist_pin_store::Target {
                 id: "mix".into(),
                 title: "Mix".into(),
-                kind: crate::api::library::PlaylistKind::Derived,
+                kind: crate::collections::Kind::Derived,
             }),
             ..Default::default()
         };
@@ -6028,13 +6374,13 @@ mod tests {
         assert_eq!(pages::playlist_detail_copy(&page).0, page.subtitle);
         assert_eq!(page.status, "1 song not available on this device.");
         assert_eq!(
-            playlist_detail_actions(&route, &page, false, false).remove_action,
+            playlist_detail_actions(&route, &page, PinState::Absent, false).remove_action,
             "unpin-playlist"
         );
         page.saved_pin = None;
         assert!(playlist_detail_offline(&route, &page, None).saved);
         assert_eq!(
-            playlist_detail_actions(&route, &page, false, false).remove_action,
+            playlist_detail_actions(&route, &page, PinState::Absent, false).remove_action,
             "remove"
         );
         assert!(!playlist_detail_offline(&Route::Playlist("mix".into()), &page, None).saved);
@@ -6109,7 +6455,7 @@ mod tests {
             .page
             .unwrap();
         assert_eq!(
-            row_actions(&list, &list.rows[0], false, true, false),
+            row_actions(&list, &list.rows[0], false, true, PinState::Absent),
             ["rules"]
         );
         let ticket = RowEditor::select(&list.rows[0], "rules").unwrap();
@@ -6118,7 +6464,7 @@ mod tests {
         assert!(ticket.matches(&route, &pending));
         assert!(!ticket.ready(&pending, false));
         assert!(pending.definition.is_none());
-        assert!(!playlist_detail_actions(&route, &pending, false, false).rules);
+        assert!(!playlist_detail_actions(&route, &pending, PinState::Absent, false).rules);
         assert!(personal.start_playlist_sync(3, 17, &read, || true));
         hub.receive(3, 17, accepted(summary.clone(), current.clone()))
             .unwrap();
@@ -6126,7 +6472,7 @@ mod tests {
         let view = personal.browse_view(3, &route, None);
         assert!(!view.detail_live && view.detail_nonready);
         let page = view.page.unwrap();
-        let actions = playlist_detail_actions(&route, &page, false, false);
+        let actions = playlist_detail_actions(&route, &page, PinState::Absent, false);
         assert!(
             actions.rules && !actions.play && !actions.queue && actions.offline_action.is_empty()
         );
@@ -6559,7 +6905,7 @@ impl TopShowing {
                     .then(|| records.and_then(|rows| rows.get(&row.id)))
                     .flatten();
                 if let Some(record) = record {
-                    crate::local_catalog::attach_downloaded_album_artist(&mut row, &record.item);
+                    crate::local_catalog::attach_downloaded_links(&mut row, &record.item);
                     row.local_recording = Some(record.recording);
                     row.item = Some(record.item.clone());
                     row.playable = true;

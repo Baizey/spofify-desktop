@@ -1,0 +1,31 @@
+import { Action } from "theme.slint";
+import { PlaylistListIndicator, PlaylistListOffline, PlaylistOfflineMark } from "playlist-list-offline.slint";
+
+export component OfflineButton inherits Action {
+    in property <string> offline-action;
+    in property <bool> saved;
+    in property <PlaylistListOffline> offline-mark;
+    in property <string> scope;
+    private property <bool> undo: self.offline-action == "undo-pin";
+    single-pointer-activation: true;
+    pointer-focus-visible: false;
+    click-scope: self.scope + "|" + self.offline-action;
+    width: self.undo ? 56px : 38px;
+    quiet: true;
+    selected: self.saved || self.undo;
+    text: self.undo ? "Undo" : ""; label-font-size: 13px;
+    accessible-label: self.undo ? "Undo removal" : self.offline-action == "remove" ? "Remove from Saved"
+        : self.offline-action == "unpin-playlist" ? "Remove offline save" : "Save offline";
+    accessible-description: self.undo ? "Keep saved offline" : self.saved ? "Saved on this device" : self.offline-mark.description;
+    accessible-checkable: !self.undo && self.offline-action != "remove";
+    accessible-checked: self.saved;
+
+    // A pin can be removed before its first download commits. Refreshing an
+    // existing save keeps the check rather than replacing it with progress.
+    private property <bool> progress: !self.saved && (self.offline-mark.mark == PlaylistOfflineMark.Pending
+        || self.offline-mark.mark == PlaylistOfflineMark.Downloading);
+    icon: self.undo ? "" : self.saved ? "downloaded" : self.progress ? "" : "↓";
+    if root.progress: PlaylistListIndicator {
+        width: root.width; height: root.height; status: root.offline-mark;
+    }
+}
