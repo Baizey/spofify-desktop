@@ -1,12 +1,12 @@
 import { ScrollView } from "std-widgets.slint";
-import { Action, Caption, Divider, Field, Theme } from "theme.slint";
+import { Action, Caption, Divider, Field, FilterPill, Theme } from "theme.slint";
 
 export struct HistoryTopControls {
     scope: string, row-scope: string, leaf: string, period: string, period-compact: string, period-key: string, latest: string,
     can-previous: bool, can-next: bool, kind: string, total: string, local-audio: bool, play-failure: string, message: string,
 }
 export struct RecentDay { key: string, label: string }
-export struct RecentControls { days: [RecentDay], selected: string, period: string, count: string }
+export struct RecentControls { days: [RecentDay], selected: string, selected-index: int, period: string, count: string }
 export struct PeriodCell { key: string, label: string }
 export struct PeriodGrid { title: string, previous: bool, next: bool, cells: [PeriodCell] }
 
@@ -122,25 +122,24 @@ export component HistoryCalendar inherits VerticalLayout {
             x: 0px; y: (bar.height - self.height) / 2; height: root.compact ? 30px : 34px;
             spacing: bar.gap; alignment: start;
             property <int> shown: min(root.recent.days.length, root.width < 340px ? 2 : 3);
-            Chip {
-                compact: root.compact; text: "All"; selected: root.recent.selected == "";
-                keyboard-focus-changed(owns) => { if owns { root.focused(bar.y, bar.height); } }
-                clicked => { root.day(""); }
-            }
-            for i in shortcuts.shown: Chip {
-                property <RecentDay> date: root.recent.days[i];
-                compact: root.compact; text: self.date.label;
-                width: root.compact ? 79px : 106px;
-                selected: self.date.key == root.recent.selected; click-scope: self.date.key;
+            // Stable delegates retain focus when a new Recent snapshot arrives.
+            // An older selected day takes the last slot without reordering the calendar.
+            for i in 3: FilterPill {
+                visible: i < shortcuts.shown; enabled: self.visible;
+                property <RecentDay> date: !self.visible ? {} : root.recent.days[i == shortcuts.shown - 1
+                    ? max(i, root.recent.selected-index) : i];
+                text: self.date.label; label-font-size: root.compact ? 11px : 13px;
+                width: !self.visible ? 0px : root.compact ? 79px : 106px; height: shortcuts.height;
+                value: self.date.key; current: root.recent.selected; click-scope: self.date.key;
                 accessible-label: self.text + ", " + self.date.key;
                 keyboard-focus-changed(owns) => { if owns { root.focused(bar.y, bar.height); } }
-                clicked => { root.day(self.date.key); }
+                choose(key) => { root.day(key); }
             }
-            if root.recent.days.length > shortcuts.shown: Action {
+            Action {
+                visible: root.recent.days.length > shortcuts.shown; enabled: self.visible;
                 height: shortcuts.height; width: 36px; icon: "calendar"; quiet: true;
                 accessible-label: "Choose day"; accessible-expanded: dates.is-open;
-                selected: dates.is-open || (root.recent.selected != "" && root.recent.selected != root.recent.days[0].key
-                    && root.recent.selected != root.recent.days[1].key && (shortcuts.shown < 3 || root.recent.selected != root.recent.days[2].key));
+                selected: dates.is-open;
                 keyboard-focus-changed(owns) => { if owns { root.focused(bar.y, bar.height); } }
                 clicked => {
                     if dates.is-open { dates.close(); }
@@ -157,11 +156,15 @@ export component HistoryCalendar inherits VerticalLayout {
         x: max(0px, root.date-x - self.width); y: bar.y + bar.height;
         width: 184px; height: min(250px, root.window-height - bar.absolute-position.y - bar.height - 8px, 12px + 36px * root.recent.days.length);
         close-policy: close-on-click-outside;
+        function choose(key: string) {
+            root.day(key == root.recent.selected ? "" : key);
+            dates.close();
+        }
         Rectangle {
             background: Theme.panel; border-color: Theme.line; border-width: 1px; border-radius: Theme.container-radius;
             keys := FocusScope {
                 x: 6px; y: 6px; width: parent.width - 12px; height: parent.height - 12px;
-                property <int> cursor;
+                property <int> cursor: max(0, root.recent.selected-index);
                 init => { self.focus(); }
                 accessible-role: AccessibleRole.list; accessible-label: "Choose day";
                 accessible-item-count: root.recent.days.length; accessible-delegate-focus: keys.cursor;
@@ -174,7 +177,7 @@ export component HistoryCalendar inherits VerticalLayout {
                         return accept;
                     }
                     if event.text == Key.Return || event.text == Key.Space {
-                        if !event.repeat && last >= 0 { root.day(root.recent.days[keys.cursor].key); dates.close(); }
+                        if !event.repeat && keys.cursor >= 0 && keys.cursor <= last { dates.choose(root.recent.days[keys.cursor].key); }
                         return accept;
                     }
                     return reject;
@@ -188,12 +191,11 @@ export component HistoryCalendar inherits VerticalLayout {
                         text: date.key; selected: date.key == root.recent.selected; quiet: true;
                         keyboard-focusable: false; click-scope: date.key;
                         accessible-role: list-item; accessible-item-selectable: true; accessible-item-selected: self.selected;
-                        init => { if self.selected { keys.cursor = i; } }
                         changed highlighted => {
                             if self.highlighted { list.content-y = clamp(min(list.content-y, list.visible-height - self.y - self.height), -self.y, 0px); }
                         }
                         border-width: self.highlighted ? 2px : 0px; border-color: Theme.tertiary;
-                        clicked => { root.day(date.key); dates.close(); }
+                        clicked => { dates.choose(date.key); }
                     }
                 }
             }

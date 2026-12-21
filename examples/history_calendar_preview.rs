@@ -154,6 +154,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     recent[3].track_unavailable = true;
     recent[3].actions = Default::default();
     ui.set_history_recent_controls(RecentControls {
+        selected: Default::default(),
+        selected_index: -1,
         period: "Dec 1 – Dec 6, 2026".into(),
         count: "12 tracks".into(),
         days: ModelRc::new(VecModel::from(
@@ -166,12 +168,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .collect::<Vec<_>>(),
         )),
-        ..Default::default()
     });
-    let selected_day = Rc::new(RefCell::new(String::new()));
-    let selected = selected_day.clone();
-    ui.on_history_day(move |key| *selected.borrow_mut() = key.into());
-    ui.set_browse_rows(ModelRc::new(VecModel::from(recent)));
+    let recent = ModelRc::new(VecModel::from(recent));
+    ui.set_browse_rows(recent.clone());
+    let days = Rc::new(RefCell::new(Vec::new()));
+    let selected = days.clone();
+    let weak = ui.as_weak();
+    ui.on_history_day(move |key| {
+        let ui = weak.unwrap();
+        let mut controls = ui.get_history_recent_controls();
+        controls.selected = key.clone();
+        controls.selected_index = if key.is_empty() {
+            ui.set_browse_rows(recent.clone());
+            controls.period = "Dec 1 – Dec 6, 2026".into();
+            controls.count = "12 tracks".into();
+            -1
+        } else {
+            let index = controls
+                .days
+                .iter()
+                .position(|date| date.key == key)
+                .unwrap();
+            ui.set_browse_rows(ModelRc::new(VecModel::from(
+                recent.iter().skip(2 * index).take(2).collect::<Vec<_>>(),
+            )));
+            controls.period = format!("December {}, 2026", 6 - index).into();
+            controls.count = "2 tracks".into();
+            index as i32
+        };
+        ui.set_history_recent_controls(controls);
+        selected.borrow_mut().push(key.to_string());
+    });
     ui.set_history_top_rows(ModelRc::new(VecModel::from(rows())));
     let weak = ui.as_weak();
     ui.on_history_rank_selection(move |leaf| {
@@ -288,21 +315,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     waits.set(0);
                     assert_eq!(recent_play.borrow_mut().take(), Some(("play".into(), 0)));
-                    click(&ui, left + 80., filter_y);
-                    assert_eq!(*selected_day.borrow(), "2026-12-06");
-                    click(
-                        &ui,
-                        left + if compact {
-                            if content < 370. { 235. } else { 313. }
-                        } else {
-                            412.
-                        },
-                        filter_y,
-                    );
+                    let shown = if content - 2. * inset < 340. { 2. } else { 3. };
+                    let pitch = if compact { 84. } else { 114. };
+                    let calendar = left + shown * pitch + 18.;
+                    click(&ui, left + 38., filter_y);
+                    key(&ui, Key::Space.into());
+                    key(&ui, Key::Tab.into());
+                    key(&ui, Key::Return.into());
+                    assert_eq!(days.take(), ["2026-12-06", "", "2026-12-05"]);
+                    click(&ui, calendar, filter_y);
                     capture("days");
                     key(&ui, Key::End.into());
                     key(&ui, Key::Return.into());
-                    assert_eq!(*selected_day.borrow(), "2026-12-01");
+                    assert_eq!(days.take(), ["2026-12-01"]);
+                    capture("older-day");
+                    // Closing returns to the calendar. Backtab reaches the promoted day.
+                    key(&ui, Key::Backtab.into());
+                    key(&ui, Key::Space.into());
+                    assert_eq!(days.take(), [""]);
+                    // Reopening highlights the chosen day, including an older date.
+                    click(&ui, calendar, filter_y);
+                    key(&ui, Key::End.into());
+                    key(&ui, Key::Space.into());
+                    key(&ui, Key::Return.into());
+                    key(&ui, Key::Home.into());
+                    key(&ui, Key::Escape.into());
+                    assert_eq!(days.take(), ["2026-12-01"]);
+                    key(&ui, Key::Return.into());
+                    key(&ui, Key::Return.into());
+                    assert_eq!(days.take(), [""]);
+                    // The popup's pointer path must toggle too.
+                    for _ in 0..2 {
+                        click(&ui, calendar, filter_y);
+                        click(&ui, calendar - 40., toolbar + hero + bar + 132.);
+                    }
+                    assert_eq!(days.take(), ["2026-12-03", ""]);
                     click(&ui, 55., if narrow { 56. } else { 83. });
                     click(&ui, right, lower);
                 }
