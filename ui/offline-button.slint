@@ -25,7 +25,7 @@ export component OfflineButton inherits Action {
 
     // A pin can be removed before its first download commits. Refreshing an
     // existing save keeps the check rather than replacing it with progress.
-    icon: self.undo ? "" : self.saved ? "downloaded" : self.wanted ? "" : "↓";
+    icon: self.undo ? "" : self.saved ? "downloaded" : self.wanted ? "" : self.offline-action == "remove" ? "−" : "↓";
     if root.wanted && !root.saved: PlaylistListIndicator {
         width: root.width; height: root.height; status: root.offline-mark;
     }

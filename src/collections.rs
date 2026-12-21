@@ -313,6 +313,7 @@ pub(crate) async fn complete_pin(
     target: &PinTarget,
     progress: impl FnMut(usize, usize) + Send,
     live: impl Fn() -> Result<(), ApiError> + Send + Sync,
+    open: impl FnOnce() -> Result<OfflineStore, offline::Error> + Send + 'static,
 ) -> Result<PinSave, ApiError> {
     if access.offline {
         return Err(OFFLINE);
@@ -332,7 +333,7 @@ pub(crate) async fn complete_pin(
         error = network.changed() => Err(error),
         result = async {
             let state = fetch_manifest(access, target, &live).await?;
-            state.complete(access, progress, &live, OfflineStore::open_default).await
+            state.complete(access, progress, &live, open).await
         } => result,
     }
 }
@@ -340,14 +341,7 @@ pub(crate) async fn complete_pin(
 /// Call on a blocking worker. Check that required entries still exist under
 /// the audio directory's shared lock. Keep the guard through the pin store's
 /// commit and do not take an exclusive audio lock while holding it.
-pub(crate) fn lock_pin_members(
-    access: &Access,
-    save: &PinSave,
-) -> Result<Option<OwnedFd>, ApiError> {
-    lock_pin_members_with(access, save, OfflineStore::open_existing)
-}
-
-fn lock_pin_members_with(
+pub(crate) fn lock_pin_members_with(
     access: &Access,
     save: &PinSave,
     open: impl FnOnce() -> Result<Option<OfflineStore>, offline::Error>,
@@ -1606,6 +1600,7 @@ const AUDIO_BUSY: ApiError = error("The download store is busy. Try again shortl
 pub(crate) enum PinFailure {
     Transient,
     Backpressure,
+    Conflict,
     Source(&'static str),
     Stopped(Option<&'static str>),
 }
@@ -1622,7 +1617,9 @@ pub(crate) fn pin_failure(error: ApiError) -> PinFailure {
     }
     match error.status {
         404 | 410 => Source("A song or collection is no longer available."),
-        409 | 412 => Source("The collection or its audio changed."),
+        // A stale manifest cursor or audio version can change independently
+        // of any observed playlist summary. Restart the fenced read, not the GET.
+        409 | 412 => Conflict,
         429 => Backpressure,
         _ if error == UNRECORDED || error == EMPTY => Source(error.message),
         _ if error == audio_error(offline::Error::RecordingChanged) => Source(error.message),
@@ -1653,7 +1650,7 @@ fn audio_error(e: offline::Error) -> ApiError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::api::{Api, Origin};
     use serde_json::{Value, json};
@@ -1668,7 +1665,7 @@ mod tests {
             "artists": [{"id": "ar", "name": "Fixture artist"}], "libraryPath": "/not/retained"})
     }
 
-    fn wire_page(
+    pub(crate) fn wire_page(
         kind: &str,
         total: usize,
         range: std::ops::Range<usize>,
@@ -2078,6 +2075,7 @@ mod tests {
                     || {
                         if live() { Ok(()) } else { Err(CANCELLED) }
                     },
+                    || panic!("cancelled before disk admission"),
                 )
                 .await;
                 assert_eq!(pin.err(), Some(pin_error));
@@ -2224,7 +2222,12 @@ mod tests {
     }
 
     // Write the v1 audio record format directly for network-free digest tests.
-    fn install_audio(root: &std::path::Path, access: &Access, id: &str, audio: &[u8]) -> PathBuf {
+    pub(crate) fn install_audio(
+        root: &std::path::Path,
+        access: &Access,
+        id: &str,
+        audio: &[u8],
+    ) -> PathBuf {
         fn digest(bytes: &[u8]) -> String {
             ring::digest::digest(&SHA256, bytes)
                 .as_ref()

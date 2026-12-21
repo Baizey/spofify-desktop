@@ -1,6 +1,12 @@
 //! Identify transient transport failures before mapping to local, sanitized API errors.
 
-use std::{error::Error, fmt, io, time::Duration};
+use std::{
+    error::Error,
+    fmt, io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::time::Instant;
 
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -36,6 +42,31 @@ impl reqwest::dns::Resolve for SystemResolver {
 }
 
 pub(crate) const BUSY_WAIT_BUDGET: Duration = Duration::from_secs(5);
+
+/// Shared only by reads for one collection and scheduler owner. Store the
+/// interval rather than adding an untrusted header to a finite Instant.
+#[derive(Clone, Default)]
+pub(crate) struct Cooldown(Arc<Mutex<Option<(Instant, Duration)>>>);
+
+impl Cooldown {
+    pub(crate) fn extend(&self, now: Instant, delay: Duration) {
+        let mut current = self.0.lock().unwrap();
+        if current.is_none_or(|(since, wait)| {
+            delay > wait.saturating_sub(now.saturating_duration_since(since))
+        }) {
+            *current = Some((now, delay));
+        }
+    }
+
+    pub(crate) fn remaining(&self, now: Instant) -> Duration {
+        self.0
+            .lock()
+            .unwrap()
+            .map_or(Duration::ZERO, |(since, wait)| {
+                wait.saturating_sub(now.saturating_duration_since(since))
+            })
+    }
+}
 
 /// The backoff is a floor. A server hint can extend it, but never beyond the
 /// caller's remaining budget. An unusable hint must not trigger an early retry.

@@ -7,7 +7,7 @@ use std::{
     fmt,
     future::Future,
     net::IpAddr,
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -240,17 +240,14 @@ pub struct Session {
     pub username: String,
     pub role: String,
     secrets: Arc<SessionSecrets>,
-    retry_after: Option<Arc<OnceLock<Duration>>>,
+    retry_after: Option<crate::api_transport::Cooldown>,
 }
 
 impl Session {
-    /// Observe the first terminal backpressure response only on this transfer's
-    /// private clone. Nested manifest, bundle and audio reads share the slot,
-    /// but other operations on the same credentials cannot overwrite it.
-    pub(crate) fn observe_backpressure(&mut self) -> Arc<OnceLock<Duration>> {
-        let slot = Arc::new(OnceLock::new());
-        self.retry_after = Some(slot.clone());
-        slot
+    /// Nested manifest, bundle and audio reads share the scheduler's cooldown
+    /// only on this transfer's private clone, not on the account credentials.
+    pub(crate) fn observe_backpressure(&mut self, cooldown: crate::api_transport::Cooldown) {
+        self.retry_after = Some(cooldown);
     }
 
     /// Whether the network credential is past its deadline or has been revoked.
@@ -1570,6 +1567,16 @@ impl Api {
             {
                 return Ok(response);
             }
+            // Publish the floor *before* a cancellable GET sleep. A new mode
+            // or intent may drop this request, but cannot undo the response.
+            if matches!(status.as_u16(), 429 | 503)
+                && let Some(slot) = session.and_then(|s| s.retry_after.as_ref())
+                && let Some(delay) =
+                    crate::api_transport::retry_after(response.headers(), OffsetDateTime::now_utc())
+                && !delay.is_zero()
+            {
+                slot.extend(tokio::time::Instant::now(), delay);
+            }
             if (status.as_u16() == 429 || token_list && status.as_u16() == 503)
                 && let (Some(next), Some(fence)) = (next, fence.as_mut())
                 && let Some(delay) =
@@ -1594,14 +1601,6 @@ impl Api {
                     attempt += 1;
                     continue;
                 }
-            }
-            if matches!(status.as_u16(), 429 | 503)
-                && let Some(slot) = session.and_then(|s| s.retry_after.as_ref())
-                && let Some(delay) =
-                    crate::api_transport::retry_after(response.headers(), OffsetDateTime::now_utc())
-                && !delay.is_zero()
-            {
-                let _ = slot.set(delay);
             }
             return Err(Self::response_error(status.as_u16(), login));
         }
@@ -3219,11 +3218,14 @@ pub(crate) mod tests {
             json("{}"),
         ]);
         let api = wire.api();
-        let session = api.test_session();
+        let mut session = api.test_session();
+        let cooldown = crate::api_transport::Cooldown::default();
+        session.observe_backpressure(cooldown.clone());
         let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
             tokio::join!(api.offline_manifest(&session, "track"), async {
-                while wire.recorded().is_empty() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                // Wait for header admission, not merely for the server to see the request.
+                while cooldown.remaining(tokio::time::Instant::now()).is_zero() {
+                    tokio::task::yield_now().await;
                 }
                 session.set_offline(true);
                 session.set_offline(false);
@@ -3233,6 +3235,9 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(failure(result), OFFLINE);
         assert_eq!(wire.recorded().len(), 1);
+        let now = tokio::time::Instant::now();
+        assert!(cooldown.remaining(now) > Duration::from_secs(1));
+        assert!(cooldown.remaining(now + Duration::from_secs(2)).is_zero());
     }
 
     #[tokio::test]
@@ -3250,9 +3255,11 @@ pub(crate) mod tests {
         );
         assert_eq!(failure(api.account_upgrade(&session).await).status, 429);
         let mut transfer = session.clone();
-        let wait = transfer.observe_backpressure();
+        let wait = crate::api_transport::Cooldown::default();
+        transfer.observe_backpressure(wait.clone());
+        let before = tokio::time::Instant::now();
         let busy = failure(api.offline_manifest(&transfer, "track").await);
-        assert_eq!(wait.get(), Some(&Duration::from_secs(60)));
+        assert_eq!(wait.remaining(before), Duration::from_secs(60));
         assert!(session.retry_after.is_none());
         assert_eq!(busy.status, 429);
         assert_eq!(busy.message, "The server is temporarily busy.");
@@ -3323,14 +3330,15 @@ pub(crate) mod tests {
                 INVALID_RESPONSE
             );
         }
-        assert_eq!(
-            failure(
-                api.offline_audio(&session, id, &version, "audio/flac", 4)
-                    .await
-            )
-            .status,
-            409
+        let stale = failure(
+            api.offline_audio(&session, id, &version, "audio/flac", 4)
+                .await,
         );
+        assert_eq!(stale.status, 409);
+        assert!(matches!(
+            crate::collections::pin_failure(stale),
+            crate::collections::PinFailure::Conflict
+        ));
         assert_eq!(
             failure(
                 api.offline_audio(&session, id, "sha256:unbound", "audio/flac", 4)

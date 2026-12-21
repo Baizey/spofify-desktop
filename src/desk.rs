@@ -1325,10 +1325,10 @@ fn playlist_list_offline(status: Option<&playlist_pins::Status>) -> PlaylistList
     };
     // The rail shows what's available, not the state of a background refresh.
     let (mark, percent) = match status.phase {
-        _ if status.has_committed => (PlaylistOfflineMark::Saved, String::new()),
-        Phase::Saved => (PlaylistOfflineMark::Saved, String::new()),
+        _ if status.available() => (PlaylistOfflineMark::Saved, String::new()),
+        Phase::Saved if status.checking() => (PlaylistOfflineMark::Pending, String::new()),
         Phase::Pending => (PlaylistOfflineMark::Pending, String::new()),
-        Phase::Retry => (PlaylistOfflineMark::Interrupted, String::new()),
+        Phase::Retry | Phase::Saved => (PlaylistOfflineMark::Interrupted, String::new()),
         Phase::Downloading { verified, total } => (
             PlaylistOfflineMark::Downloading,
             if total == 0 {
@@ -1350,35 +1350,44 @@ fn playlist_detail_offline(
     page: &Page,
     pin: Option<&playlist_pins::Status>,
 ) -> PlaylistOfflineState {
-    // The committed pin or a loaded Saved snapshot represents usable local
-    // membership, not merely the intent to save. Keep removal authority separate.
-    let saved_snapshot = matches!(route, Route::SavedCollection(_))
-        && page.kind == "saved-collection"
-        && page.total.is_some();
-    // A durable Saved page can load before the worker's first projection.
-    let waiting = matches!(route, Route::SavedCollection(_))
-        && page.saved_pin.is_some()
-        && !saved_snapshot
-        && page.snapshot_undo.is_none()
-        && pin.is_none();
-    let indicator = if waiting {
+    // A Saved detail can load before the pin worker. Its total counts
+    // membership, including missing tracks; only playable rows prove presence.
+    let snapshot = matches!(route, Route::SavedCollection(_)) && page.kind == "saved-collection";
+    let playable = snapshot && page.rows.iter().any(|row| row.playable);
+    // External deletion emits no download event. A complete Saved detail
+    // can disprove a cached witness, but a pending or partial page cannot.
+    let missing = pin
+        .filter(|p| snapshot && page.total.is_some() && !page.more && !playable && p.available())
+        .map(playlist_pins::Status::without_local_audio);
+    let pin = missing.as_ref().or(pin);
+    let saved = page.snapshot_undo.is_none()
+        && PinState::of(pin) != PinState::Undo
+        && pin.map_or(playable, playlist_pins::Status::available);
+    let indicator = if pin.is_none() && snapshot && !saved && page.snapshot_undo.is_none() {
+        let (mark, description) = if page.total.is_some() {
+            (
+                PlaylistOfflineMark::Interrupted,
+                "No offline audio available",
+            )
+        } else {
+            (PlaylistOfflineMark::Pending, "Waiting to download")
+        };
         PlaylistListOffline {
-            mark: PlaylistOfflineMark::Pending,
-            description: "Waiting to download".into(),
+            mark,
+            description: description.into(),
             ..Default::default()
         }
     } else {
         playlist_list_offline(pin)
     };
     PlaylistOfflineState {
-        saved: page.snapshot_undo.is_none()
-            && PinState::of(pin) != PinState::Undo
-            && (saved_snapshot || pin.is_some_and(|status| status.has_committed)),
+        saved,
         feedback: pin.map_or_else(
             || indicator.description.clone(),
             |status| {
                 if matches!(route, Route::Album(_) | Route::Artist(_))
                     && status.phase != playlist_pins::Phase::Retry
+                    && indicator.mark != PlaylistOfflineMark::Interrupted
                 {
                     Default::default()
                 } else {
@@ -6314,9 +6323,9 @@ mod tests {
             let detail = playlist_detail_offline(&route, &browser.page, pins.page(&route));
             assert!(!detail.saved && detail.feedback.is_empty());
             assert_eq!(detail.indicator.percent, "75%");
-            let status = view.records.get_mut("key").unwrap();
-            status.phase = Phase::Saved;
-            status.has_committed = true;
+            let mut saved = Status::fixture(Phase::Saved, true, None);
+            saved.target = view.records["key"].target.clone();
+            view.records.insert("key".into(), saved);
             browser.pins_changed(view.clone());
             assert!(browser.route.is_search() && browser.message.is_empty());
             let detail = playlist_detail_offline(&route, &browser.page, view.records.get("key"));
@@ -6572,9 +6581,46 @@ mod tests {
         assert_eq!(pending.feedback, "Waiting to download");
         assert_eq!(pending.indicator.description, pending.feedback);
         assert_eq!(pages::playlist_detail_copy(&page).0, "Rule playlist");
+        let cached = playlist_pins::Status::fixture(playlist_pins::Phase::Saved, true, None);
+        assert!(playlist_detail_offline(&route, &page, Some(&cached)).saved);
         page.total = Some(3);
+        page.more = true;
+        assert!(playlist_detail_offline(&route, &page, Some(&cached)).saved);
+        page.more = false;
+        for pin in [None, Some(&cached)] {
+            let empty = playlist_detail_offline(&route, &page, pin);
+            assert!(!empty.saved);
+            assert_eq!(empty.indicator.mark, PlaylistOfflineMark::Interrupted);
+            assert_eq!(empty.feedback, "No offline audio available");
+            assert_eq!(empty.indicator.description, empty.feedback);
+        }
+        assert!(cached.available(), "only the detail projection changes");
+        page.rows = vec![
+            pages::Row {
+                playable: true,
+                ..Default::default()
+            };
+            2
+        ];
         page.subtitle = "Rule playlist · 2 of 3 songs".into();
         page.status = "1 song not available on this device.".into();
+        // A newly removed recording invalidates the old loaded rows even
+        // though the pin still owns the same committed membership.
+        let missing = cached.without_local_audio();
+        for source in [
+            &route,
+            &Route::Playlist("mix".into()),
+            &Route::Album("mix".into()),
+            &Route::Artist("mix".into()),
+        ] {
+            let state = playlist_detail_offline(source, &page, Some(&missing));
+            assert!(!state.saved && !state.feedback.is_empty());
+            assert_eq!(state.indicator.mark, PlaylistOfflineMark::Interrupted);
+            assert_eq!(
+                PinState::of(Some(&missing)).action(false),
+                Some("unpin-playlist")
+            );
+        }
         let saved = playlist_detail_offline(&route, &page, None);
         assert!(saved.saved);
         assert_eq!(saved.feedback, "");

@@ -20,8 +20,10 @@ use tokio::{
 
 use crate::{
     api::ApiError,
+    api_transport::Cooldown,
     collections::{self, Kind, PinFailure},
     desk::Access,
+    offline::{self, OfflineStore, VerifiedDownloads},
     personal_bridge::Link,
     playlist_pin_store::{CHANGED, Change, Record, Store, Target, fingerprint},
 };
@@ -60,9 +62,19 @@ pub(crate) struct Status {
     pub(crate) undo_token: Option<String>,
     pub(crate) has_committed: bool,
     pub(crate) phase: Phase,
+    local: Local,
     token: String,
     committed: Option<Fingerprint>,
     hint: Option<&'static str>,
+}
+
+// Retain one present track, not whole memberships. Losing this witness
+// triggers a scoped inventory check, not a transfer or a membership mutation.
+#[derive(Clone, PartialEq, Eq)]
+enum Local {
+    Checking,
+    Unavailable,
+    Present(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,11 +86,27 @@ pub(crate) enum Phase {
 }
 
 impl Status {
+    pub(crate) fn available(&self) -> bool {
+        self.has_committed && matches!(self.local, Local::Present(_))
+    }
+
+    pub(crate) fn checking(&self) -> bool {
+        self.local == Local::Checking
+    }
+
+    pub(crate) fn without_local_audio(&self) -> Self {
+        Self {
+            local: Local::Unavailable,
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn label(&self) -> String {
-        match (self.phase, self.has_committed) {
+        match (self.phase, self.available()) {
             (_, _) if self.undo_token.is_some() => "Removal pending".into(),
             (_, _) if !self.wanted => "Not saved on this device".into(),
-            (Phase::Saved, _) => "Saved on this device".into(),
+            (Phase::Saved, true) => "Saved on this device".into(),
+            (Phase::Saved, false) => self.detail_feedback(),
             (Phase::Pending, true) => "Saved · Refresh pending".into(),
             (Phase::Retry, true) => format!("Saved · {}", self.detail_feedback()),
             (Phase::Downloading { total: 0, .. }, true) => "Saved · Refreshing".into(),
@@ -94,12 +122,13 @@ impl Status {
         }
     }
 
-    /// Detail represents committed audio on the control itself. Keep only
-    /// actionable state information beside it.
+    /// The control shows available audio, not just a membership record.
     pub(crate) fn detail_feedback(&self) -> String {
-        match (self.phase, self.has_committed) {
+        match (self.phase, self.available()) {
             (_, _) if !self.wanted => String::new(),
-            (Phase::Saved, _) => String::new(),
+            (Phase::Saved, true) => String::new(),
+            (Phase::Saved, false) if self.checking() => "Checking downloads".into(),
+            (Phase::Saved, false) => "No offline audio available".into(),
             (Phase::Pending, true) => "Refresh pending".into(),
             (Phase::Pending, false) => "Waiting to download".into(),
             (Phase::Retry, committed) => {
@@ -134,6 +163,9 @@ impl Status {
             && self.wanted == other.wanted
             && self.undo_token == other.undo_token
             && self.committed == other.committed
+            // Resolving initial inventory updates the status in place. Only a
+            // change in known availability needs a fresh Saved page.
+            && (self.checking() || other.checking() || self.available() == other.available())
     }
 
     #[cfg(test)]
@@ -149,6 +181,11 @@ impl Status {
             undo_token: None,
             token: "fixture".into(),
             has_committed,
+            local: if has_committed {
+                Local::Present("fixture".into())
+            } else {
+                Local::Unavailable
+            },
             phase,
             committed: None,
             hint,
@@ -233,7 +270,7 @@ pub(crate) fn start(
     start_with(
         access,
         epoch,
-        Arc::new(Store::open_default),
+        Disk::new(Arc::new(Store::open_default)),
         Arc::new(transfer),
     )
 }
@@ -266,6 +303,7 @@ fn transfer(
                 report.send_replace((verified, total));
             },
             || live(),
+            OfflineStore::open_default,
         )
         .await
     })
@@ -274,7 +312,7 @@ fn transfer(
 fn start_with(
     access: AccessRx,
     epoch: Arc<AtomicU64>,
-    open: Open,
+    disk: Disk,
     transfer: Transfer,
 ) -> (Controller, watch::Receiver<View>) {
     let (requests, incoming) = mpsc::channel(8);
@@ -284,7 +322,7 @@ fn start_with(
         epoch.clone(),
         incoming,
         view,
-        Disk::new(open),
+        disk,
         transfer,
     ));
     (
@@ -405,6 +443,7 @@ struct Command {
 struct Disk {
     gate: Arc<Mutex<()>>,
     open: Open,
+    audio: Arc<dyn Fn() -> Result<Option<OfflineStore>, offline::Error> + Send + Sync>,
 }
 
 impl Disk {
@@ -412,7 +451,44 @@ impl Disk {
         Self {
             gate: Arc::default(),
             open,
+            audio: Arc::new(OfflineStore::open_existing),
         }
+    }
+
+    async fn local_audio(self, scope: Scope, access: AccessRx, job: Arc<Record>) -> Local {
+        let audio = self.audio.clone();
+        let Ok(grant) =
+            VerifiedDownloads::for_browsing(scope.access.api.clone(), scope.access.session.clone())
+        else {
+            return Local::Unavailable;
+        };
+        let tracks = self
+            .run(move |open| {
+                scope.check(&access)?;
+                let record = open(&scope.access)?.get(&scope.access, &job.key)?;
+                scope.check(&access)?;
+                record
+                    .filter(|r| r.token == job.token && r.wanted)
+                    .and_then(|r| r.committed)
+                    .map(|m| m.tracks)
+                    .ok_or(STALE)
+            })
+            .await;
+        let Ok(tracks) = tracks else {
+            return Local::Unavailable;
+        };
+        // Use the same cancellable, structural projection as Saved browsing.
+        // It rechecks descriptors, omits damaged files and never hashes audio.
+        let Ok(records) = grant
+            .verified_records_with(Some(tracks), move || audio())
+            .await
+        else {
+            return Local::Unavailable;
+        };
+        records
+            .keys()
+            .find(|id| collections::local_track(&records, id).is_some())
+            .map_or(Local::Unavailable, |id| Local::Present(id.clone()))
     }
 
     async fn run<T: Send + 'static>(
@@ -485,7 +561,6 @@ struct Source {
 #[derive(PartialEq, Eq)]
 enum Schedule {
     Active,
-    Cooldown { since: Instant, delay: Duration },
     AwaitSource,
     Stopped,
 }
@@ -496,6 +571,8 @@ struct Entry {
     backoff: Backoff,
     schedule: Schedule,
     bursts: u8,
+    conflicts: u8,
+    check_audio: bool,
     source: Option<Source>,
     // Only a pin first discovered by scanning may be removed by a request
     // submitted before the controller had a token for it.
@@ -505,42 +582,37 @@ struct Entry {
 
 impl Entry {
     fn scheduled(&self) -> bool {
-        self.status.wanted
-            && matches!(self.schedule, Schedule::Active | Schedule::Cooldown { .. })
-            && self.status.phase != Phase::Saved
+        self.status.wanted && self.schedule == Schedule::Active && self.status.phase != Phase::Saved
     }
 
-    fn deadline(&self, now: Instant) -> Option<Instant> {
-        if let Schedule::Cooldown { since, delay } = self.schedule {
-            // Avoid overflowing Instant on an untrusted, arbitrarily long header.
-            // Recheck the clock, not the server, for exceptional delays.
-            let remaining = delay.saturating_sub(now.saturating_duration_since(since));
-            Some(now + remaining.min(Duration::from_secs(86_400)))
-        } else {
-            self.backoff.due
-        }
-    }
-
-    fn failed(&mut self, now: Instant, error: ApiError, retry_after: Option<Duration>) {
+    fn failed(&mut self, now: Instant, error: ApiError, cooldown: &Cooldown) {
         self.status.phase = Phase::Retry;
-        self.status.hint = match collections::pin_failure(error) {
-            PinFailure::Transient
-                if retry_after.is_none() && self.backoff.failures < MAX_PIN_ATTEMPTS - 1 =>
+        let failure = collections::pin_failure(error);
+        if matches!(failure, PinFailure::Conflict) {
+            // Restart at page one with fresh audio descriptors. Intervening
+            // transport errors or reconnects must not reset this budget.
+            self.conflicts += 1;
+        }
+        let busy =
+            matches!(failure, PinFailure::Backpressure) || !cooldown.remaining(now).is_zero();
+        self.status.hint = match failure {
+            PinFailure::Conflict if self.conflicts >= MAX_PIN_ATTEMPTS => {
+                self.schedule = Schedule::AwaitSource;
+                Some("The collection or its audio changed.")
+            }
+            PinFailure::Transient | PinFailure::Conflict
+                if !busy && self.backoff.failures < MAX_PIN_ATTEMPTS - 1 =>
             {
                 self.backoff.fail(now);
                 Some("Will resume automatically")
             }
-            PinFailure::Transient | PinFailure::Backpressure => {
+            PinFailure::Transient | PinFailure::Conflict | PinFailure::Backpressure => {
                 // A burst is finite, but its exhaustion doesn't discard the subscription.
                 let delay = (FIRST_RECONCILE * (1 << self.bursts.min(4))).min(MAX_RECONCILE);
                 self.bursts = self.bursts.saturating_add(1);
                 self.backoff = Backoff::default();
-                if error.status == 429 || retry_after.is_some() {
-                    // The individual GET has already spent its busy budget.
-                    self.schedule = Schedule::Cooldown {
-                        since: now,
-                        delay: delay.max(retry_after.unwrap_or_default()),
-                    };
+                if busy {
+                    cooldown.extend(now, delay);
                     Some("Server busy · Will resume automatically")
                 } else {
                     self.backoff.due = Some(now + delay);
@@ -588,6 +660,7 @@ impl Entry {
                     self.status.hint = None;
                     self.backoff = Backoff::default();
                     self.bursts = 0;
+                    self.conflicts = 0;
                 } else {
                     self.resume_reconciliation();
                 }
@@ -600,6 +673,9 @@ impl Entry {
 #[derive(Default)]
 struct Rows {
     entries: BTreeMap<String, Entry>,
+    // Account-owned and keyed by collection, not an intent token. Removal,
+    // Undo, rescans and cancelled attempts cannot lift a server wait floor.
+    cooldowns: BTreeMap<String, Cooldown>,
     turns: u64,
 }
 
@@ -609,19 +685,32 @@ impl Rows {
         self.entries.get_mut(key).unwrap().turn = self.turns;
     }
 
-    fn ready(&self, now: Instant) -> Option<String> {
+    fn ready(&mut self, now: Instant) -> Option<String> {
+        // Called only between attempts, when no GET can still extend a slot.
+        self.cooldowns
+            .retain(|_, wait| !wait.remaining(now).is_zero());
         self.entries
             .iter()
-            .filter(|(_, e)| e.scheduled() && e.deadline(now).is_none_or(|due| due <= now))
+            .filter(|(key, e)| {
+                e.scheduled() && e.backoff.ready(now) && !self.cooldowns.contains_key(*key)
+            })
             .min_by_key(|(_, e)| e.turn)
             .map(|(key, _)| key.clone())
     }
 
     fn due(&self) -> Option<Instant> {
+        let now = Instant::now();
         self.entries
-            .values()
-            .filter(|e| e.scheduled())
-            .filter_map(|e| e.deadline(Instant::now()))
+            .iter()
+            .filter(|(_, e)| e.scheduled())
+            .filter_map(|(key, e)| {
+                // Recheck the clock, not the server, on exceptional delays.
+                let floor = self
+                    .cooldowns
+                    .get(key)
+                    .map(|wait| now + wait.remaining(now).min(Duration::from_secs(86_400)));
+                e.backoff.due.max(floor)
+            })
             .min()
     }
 
@@ -646,6 +735,17 @@ impl Rows {
         for entry in self.entries.values_mut() {
             if matches!(entry.status.phase, Phase::Downloading { .. }) {
                 entry.status.phase = Phase::Pending;
+            }
+        }
+    }
+
+    fn invalidate_audio(&mut self, changed: Option<&str>) {
+        for entry in self.entries.values_mut() {
+            if entry.status.wanted
+                && entry.status.has_committed
+                && !matches!((&entry.status.local, changed), (Local::Present(id), Some(track)) if id != track)
+            {
+                entry.check_audio = true;
             }
         }
     }
@@ -684,13 +784,18 @@ impl Rows {
     ) {
         let has_committed = committed.is_some();
         let key = intent.key.clone();
-        let status = Status {
+        let mut status = Status {
             target: intent.target.clone(),
             key: key.clone(),
             wanted: intent.wanted,
             undo_token: intent.undoable().then(|| intent.token.clone()),
             token: intent.token.clone(),
             has_committed,
+            local: if has_committed && intent.wanted {
+                Local::Checking
+            } else {
+                Local::Unavailable
+            },
             phase: if has_committed {
                 Phase::Saved
             } else {
@@ -700,25 +805,27 @@ impl Rows {
             hint: None,
         };
         if let Some(old) = self.entries.get_mut(&key)
-            && *old.intent == intent
             && old.status.committed == committed
         {
-            // Idempotent Set and local reloads do not restart the same job.
-            old.status = Status {
-                phase: old.status.phase,
-                hint: old.status.hint,
-                ..status
-            };
-            return;
+            if *old.intent == intent {
+                // Idempotent Set and local reloads do not restart the same job.
+                old.status.undo_token = status.undo_token;
+                return;
+            }
+            if old.status.wanted && intent.wanted {
+                status.local = old.status.local.clone();
+            }
         }
         self.entries.insert(
             key.clone(),
             Entry {
+                check_audio: has_committed && intent.wanted,
                 status,
                 intent: Arc::new(intent),
                 backoff: Backoff::default(),
                 schedule: Schedule::Active,
                 bursts: 0,
+                conflicts: 0,
                 source: revision.map(|revision| Source {
                     revision,
                     ready: true,
@@ -747,6 +854,7 @@ impl Rows {
                     view.records.insert(key.clone(), entry.status.clone());
                 } else if let Some(old) = view.records.get_mut(key)
                     && (old.phase != entry.status.phase
+                        || old.local != entry.status.local
                         || old.hint != entry.status.hint
                         || old.token != entry.status.token)
                 {
@@ -754,6 +862,7 @@ impl Rows {
                     // Saved page's content revision.
                     phase = true;
                     old.phase = entry.status.phase;
+                    old.local.clone_from(&entry.status.local);
                     old.hint = entry.status.hint;
                     old.token.clone_from(&entry.status.token);
                 }
@@ -770,11 +879,11 @@ enum AttemptResult {
     Saved {
         committed: Fingerprint,
         token: String,
+        local: Local,
     },
     Reload, // Intent or committed snapshot changed outside this attempt.
     Retry {
         error: ApiError,
-        retry_after: Option<Duration>,
         reload: bool,
     },
 }
@@ -801,8 +910,7 @@ impl Attempt {
         let work = job.clone();
         let token = cancelled.clone();
         let run = Box::pin(async move {
-            let mut online = scope.access.clone();
-            let retry_after = online.session.observe_backpressure();
+            let online = scope.access.clone();
             let live: Live = Arc::new(move || {
                 if token.load(Ordering::Acquire) {
                     return Err(STALE);
@@ -812,7 +920,6 @@ impl Attempt {
             if let Err(error) = live() {
                 return AttemptResult::Retry {
                     error,
-                    retry_after: None,
                     reload: false,
                 };
             }
@@ -822,31 +929,40 @@ impl Attempt {
                     Err(error) => {
                         return AttemptResult::Retry {
                             error,
-                            retry_after: retry_after.get().copied(),
                             reload: false,
                         };
                     }
                 };
+            let audio = disk.audio.clone();
             match disk
                 .run(move |open| {
                     live()?;
                     let store = open(&online)?;
                     let committed = fingerprint(&save.membership);
-                    let _audio_guard = collections::lock_pin_members(&online, &save)?;
+                    let _audio_guard =
+                        collections::lock_pin_members_with(&online, &save, || audio())?;
+                    let local = save
+                        .verified_ids
+                        .into_iter()
+                        .next()
+                        .map_or(Local::Unavailable, Local::Present);
                     live()?;
                     Ok(store
                         .publish(&online, &work, expected_committed, save.membership, || {
                             live()
                         })?
-                        .map(|token| (committed, token)))
+                        .map(|token| (committed, token, local)))
                 })
                 .await
             {
-                Ok(Some((committed, token))) => AttemptResult::Saved { committed, token },
+                Ok(Some((committed, token, local))) => AttemptResult::Saved {
+                    committed,
+                    token,
+                    local,
+                },
                 Ok(None) => AttemptResult::Reload,
                 Err(error) => AttemptResult::Retry {
                     error,
-                    retry_after: None,
                     reload: true,
                 },
             }
@@ -886,6 +1002,8 @@ enum StorageResult {
 enum Event {
     Access,
     Personal,
+    Download(Result<offline::DownloadChange, tokio::sync::broadcast::error::RecvError>),
+    Inventory(Local),
     Command(Option<Command>),
     Storage(StorageResult),
     Attempt(AttemptResult),
@@ -937,6 +1055,8 @@ async fn run(
     let mut owner = None;
     let mut rows = Rows::default();
     let mut attempt: Option<Attempt> = None;
+    let mut downloads = offline::download_changes();
+    let mut inventory: Option<(Arc<Record>, BoxFuture<'static, Local>)> = None;
     let mut storage: Option<BoxFuture<'static, StorageResult>> = None;
     let mut load = false;
     let mut load_backoff = Backoff::default();
@@ -968,8 +1088,10 @@ async fn run(
         };
         if !same_owner || !same_scope {
             attempt = None;
+            inventory = None;
             if same_owner {
                 rows.interrupt();
+                rows.invalidate_audio(None);
                 refresh_on_ready = next.as_ref().is_some_and(|s| !s.offline());
                 if refresh_on_ready && scope.as_ref().is_some_and(Scope::offline) {
                     for entry in rows.entries.values_mut() {
@@ -1021,14 +1143,18 @@ async fn run(
                     if let Some(key) = rows.ready(now) {
                         rows.requeue(&key);
                         let entry = rows.entries.get_mut(&key).unwrap();
-                        entry.schedule = Schedule::Active;
                         entry.status.phase = Phase::Downloading {
                             verified: 0,
                             total: 0,
                         };
                         entry.status.hint = None;
+                        let mut scoped = scope.clone();
+                        scoped
+                            .access
+                            .session
+                            .observe_backpressure(rows.cooldowns.entry(key).or_default().clone());
                         attempt = Some(Attempt::start(
-                            scope.clone(),
+                            scoped,
                             access.clone(),
                             disk.clone(),
                             transfer.clone(),
@@ -1078,6 +1204,30 @@ async fn run(
                         .min();
                 }
             }
+            // Dropping the projection cancels its bounded disk worker when
+            // removal or publication supersedes the captured membership.
+            if let Some((job, _)) = &inventory
+                && !rows
+                    .entries
+                    .get(&job.key)
+                    .is_some_and(|e| Arc::ptr_eq(&e.intent, job))
+            {
+                inventory = None;
+            }
+            if inventory.is_none()
+                && let Some(entry) = rows
+                    .entries
+                    .values_mut()
+                    .filter(|e| e.check_audio)
+                    .min_by_key(|e| e.status.local == Local::Unavailable)
+            {
+                entry.check_audio = false;
+                let job = entry.intent.clone();
+                let read = disk
+                    .clone()
+                    .local_audio(scope.clone(), access.clone(), job.clone());
+                inventory = Some((job, Box::pin(read)));
+            }
             rows.project(Some(scope.access.epoch), &view);
         } else {
             Rows::default().project(None, &view);
@@ -1090,6 +1240,8 @@ async fn run(
             _ = network_changed(scope.as_ref()) => Event::Access,
             cmd = commands.recv(), if storage.is_none() && receive => Event::Command(cmd),
             result = poll(storage.as_mut()) => Event::Storage(result),
+            local = poll(inventory.as_mut().map(|(_, run)| run)) => Event::Inventory(local),
+            change = downloads.recv(), if scope.is_some() => Event::Download(change),
             _ = personal_changed(&mut personal) => Event::Personal,
             _ = wait_until(sample) => Event::Sample,
             result = poll(attempt.as_mut().map(|work| &mut work.run)) => Event::Attempt(result),
@@ -1098,6 +1250,37 @@ async fn run(
         let now = Instant::now();
         match event {
             Event::Access | Event::Wake => {}
+            Event::Download(change) => {
+                let a = &scope.as_ref().unwrap().access;
+                match change {
+                    Ok(change)
+                        if offline::download_scope(&a.api, &a.session)
+                            .is_ok_and(|scope| scope == change.scope) =>
+                    {
+                        rows.invalidate_audio(Some(&change.track));
+                        // This read may return a different witness, including
+                        // the track that just changed. Recheck once it settles.
+                        if let Some((job, _)) = &inventory
+                            && let Some(entry) = rows.entries.get_mut(&job.key)
+                        {
+                            entry.check_audio = true;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        rows.invalidate_audio(None)
+                    }
+                    _ => (),
+                }
+            }
+            Event::Inventory(local) => {
+                let (job, _) = inventory.take().unwrap();
+                if scope.as_ref().is_some_and(|s| s.check(&access).is_ok())
+                    && let Some(entry) = rows.entries.get_mut(&job.key)
+                    && Arc::ptr_eq(&entry.intent, &job)
+                {
+                    entry.status.local = local;
+                }
+            }
             Event::Personal => {
                 let access = &scope.as_ref().unwrap().access;
                 access.personal.read(|status, replica| {
@@ -1298,27 +1481,32 @@ async fn run(
                         rx.mark_changed();
                     }
                     match result {
-                        AttemptResult::Saved { committed, token } => {
+                        AttemptResult::Saved {
+                            committed,
+                            token,
+                            local,
+                        } => {
                             entry.discovered = false;
                             entry.status.token.clone_from(&token);
                             Arc::make_mut(&mut entry.intent).token = token;
                             entry.status.committed = Some(committed);
                             entry.status.has_committed = true;
+                            entry.status.local = local;
+                            // A removal can race the gap between releasing the
+                            // publication lock and receiving this result.
+                            entry.check_audio = true;
                             entry.status.phase = Phase::Saved;
                             entry.backoff = Backoff::default();
                             entry.bursts = 0;
+                            entry.conflicts = 0;
                         }
                         AttemptResult::Reload => {
                             entry.status.phase = Phase::Pending;
                             entry.backoff.fail(now);
                             load = true;
                         }
-                        AttemptResult::Retry {
-                            error,
-                            retry_after,
-                            reload,
-                        } => {
-                            entry.failed(now, error, retry_after);
+                        AttemptResult::Retry { error, reload } => {
+                            entry.failed(now, error, &rows.cooldowns[&work.job.key]);
                             load |= reload;
                         }
                     }
@@ -1353,6 +1541,17 @@ mod tests {
     use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
     use tokio::time::timeout;
 
+    fn start_with(
+        access: AccessRx,
+        epoch: Arc<AtomicU64>,
+        open: Open,
+        transfer: Transfer,
+    ) -> (Controller, watch::Receiver<View>) {
+        let mut disk = Disk::new(open);
+        disk.audio = Arc::new(|| Ok(None));
+        super::start_with(access, epoch, disk, transfer)
+    }
+
     fn target(id: &str) -> Target {
         Target {
             id: id.into(),
@@ -1384,6 +1583,10 @@ mod tests {
             let mut rows = Rows::default();
             rows.put(pending_record("a").into());
             let entry = rows.entries.get_mut("a").unwrap();
+            let cooldown = rows.cooldowns.entry("a".into()).or_default();
+            if let Some(wait) = wait {
+                cooldown.extend(now, Duration::from_secs(wait));
+            }
             let source = Source {
                 revision: 1,
                 ready: true,
@@ -1396,7 +1599,7 @@ mod tests {
                     status,
                     ..UNAVAILABLE
                 },
-                wait.map(Duration::from_secs),
+                cooldown,
             );
             entry.observe(Source {
                 revision: 2,
@@ -1410,6 +1613,66 @@ mod tests {
             assert_eq!(rows.ready(due - Duration::from_millis(1)), None);
             assert_eq!(rows.entries["a"].status.phase, Phase::Retry);
             assert_eq!(rows.ready(due).as_deref(), Some("a"));
+        }
+    }
+
+    #[test]
+    fn interrupted_get_waits_only_for_its_remaining_floor_without_blocking_other_pins() {
+        let mut rows = Rows::default();
+        let now = Instant::now();
+        rows.put(pending_record("busy").into());
+        rows.put(pending_record("other").into());
+        let active = rows.entries.get_mut("busy").unwrap();
+        active.status.phase = Phase::Downloading {
+            verified: 0,
+            total: 0,
+        };
+        let wait = rows.cooldowns.entry("busy".into()).or_default();
+        wait.extend(now, Duration::from_secs(3));
+        wait.extend(now, Duration::from_secs(1));
+        rows.interrupt();
+        rows.replace(vec![
+            pending_record("busy").into(),
+            pending_record("other").into(),
+        ]);
+        assert_eq!(
+            rows.ready(now + Duration::from_secs(2)).as_deref(),
+            Some("other")
+        );
+        rows.entries.get_mut("other").unwrap().status.phase = Phase::Saved;
+        assert_eq!(rows.ready(now + Duration::from_millis(2999)), None);
+        assert_eq!(
+            rows.ready(now + Duration::from_secs(3)).as_deref(),
+            Some("busy")
+        );
+    }
+
+    #[test]
+    fn repeated_version_conflicts_have_a_finite_fresh_manifest_budget() {
+        for kind in [Kind::Album, Kind::Artist, Kind::Manual, Kind::Derived] {
+            let mut rows = Rows::default();
+            let mut record = pending_record("mix");
+            record.target.kind = kind;
+            rows.put(record.clone().into());
+            let mut now = Instant::now();
+            for (status, delay) in [(409, 2), (412, 4), (409, 0)] {
+                assert_eq!(rows.ready(now).as_deref(), Some("mix"));
+                rows.entries.get_mut("mix").unwrap().failed(
+                    now,
+                    ApiError {
+                        status,
+                        ..UNAVAILABLE
+                    },
+                    &Cooldown::default(),
+                );
+                rows.replace(vec![record.clone().into()]);
+                rows.refresh_saved();
+                assert_eq!(rows.ready(now), None);
+                now += Duration::from_secs(delay);
+            }
+            assert_eq!(rows.due(), None);
+            assert_eq!(rows.ready(now + MAX_RECONCILE), None);
+            assert!(rows.entries["mix"].status.wanted);
         }
     }
 
@@ -1428,7 +1691,7 @@ mod tests {
         rows.entries
             .get_mut("a")
             .unwrap()
-            .failed(now, temporary, None);
+            .failed(now, temporary, &Cooldown::default());
         assert_eq!(rows.ready(now).as_deref(), Some("b"));
         rows.entries.get_mut("b").unwrap().status.phase = Phase::Saved;
         let first = now + Duration::from_secs(2);
@@ -1442,7 +1705,7 @@ mod tests {
         rows.entries
             .get_mut("a")
             .unwrap()
-            .failed(first, temporary, None);
+            .failed(first, temporary, &Cooldown::default());
         let second = first + Duration::from_secs(4);
         assert_eq!(rows.due(), Some(second));
         assert_eq!(rows.ready(second).as_deref(), Some("a"));
@@ -1452,7 +1715,7 @@ mod tests {
                 rows.entries
                     .get_mut("a")
                     .unwrap()
-                    .failed(now, temporary, None);
+                    .failed(now, temporary, &Cooldown::default());
                 assert_eq!(rows.entries["a"].status.phase, Phase::Retry);
                 assert!(rows.entries["a"].status.wanted);
                 now += Duration::from_secs(delay);
@@ -1478,7 +1741,7 @@ mod tests {
         rows.entries
             .get_mut("a")
             .unwrap()
-            .failed(now, missing, None);
+            .failed(now, missing, &Cooldown::default());
         assert_eq!(rows.ready(now), None);
         assert_eq!(rows.due(), None);
         rows.interrupt();
@@ -1516,7 +1779,7 @@ mod tests {
                     status,
                     ..UNAVAILABLE
                 },
-                None,
+                &Cooldown::default(),
             );
             entry.observe(Source {
                 revision: 5,
@@ -1548,6 +1811,7 @@ mod tests {
             "Download interrupted · The library is temporarily unavailable."
         );
         status.has_committed = true;
+        status.local = Local::Present("track".into());
         status.phase = Phase::Saved;
         assert_eq!(status.detail_feedback(), "");
         assert_eq!(status.label(), "Saved on this device");
@@ -1580,6 +1844,7 @@ mod tests {
         };
         record.committed = Some(membership("one", "first"));
         rows.put(record.clone().into());
+        rows.entries.get_mut("a").unwrap().status.local = Local::Present("one".into());
         rows.project(Some(3), &tx);
         let revision = view.borrow().revision;
         assert!(rows.ready(Instant::now()).is_none());
@@ -1603,7 +1868,7 @@ mod tests {
                 status: 503,
                 ..UNAVAILABLE
             },
-            None,
+            &Cooldown::default(),
         );
         rows.project(Some(3), &tx);
         assert_eq!(
@@ -1644,6 +1909,189 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn audio_conflict_restarts_the_catalog_transfer_without_a_source_event() {
+        let root = Fixture::new();
+        use crate::api::tests::{Wire, json};
+        let _slot = offline::DOWNLOAD_TEST.lock().await;
+        let mut album = collections::tests::wire_page("album", 1, 0..1, None);
+        let first = json(&album.to_string());
+        album["collection"]["name"] = "Fresh manifest".into();
+        let hash = "0".repeat(64);
+        let bundle = serde_json::json!({"media": {
+            "version": 1, "trackId": "repeat", "mediaVersion": format!("sha256:{hash}"),
+            "sha256": hash, "byteLength": 4, "format": "wav", "contentType": "audio/wav"
+        }, "content": {}});
+        let wire = Wire::new(vec![
+            first,
+            json(&bundle.to_string()),
+            b"HTTP/1.1 409 Changed\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            json(&album.to_string()),
+        ]);
+        let api = Arc::new(wire.api());
+        let online = Access {
+            epoch: 7,
+            session: api.test_session(),
+            api,
+            offline: false,
+            personal: Default::default(),
+        };
+        let (_access, rx) = watch::channel(Some(online.clone()));
+        let path = root.0.clone();
+        let open: Open = Arc::new(move |access| Store::open(&path, access));
+        let store = open(&online).unwrap();
+        let pin = Target {
+            kind: Kind::Album,
+            ..target("fixture")
+        };
+        let key = collections::pin_key(&online, pin.kind, &pin.id).unwrap();
+        let path = root.0.join("audio");
+        let audio = OfflineStore::open(&path).unwrap();
+        let mut disk = Disk::new(open);
+        let reader = audio.clone();
+        disk.audio = Arc::new(move || Ok(Some(reader.clone())));
+        let transfer: Transfer = Arc::new(move |a, target, _, live| {
+            let audio = audio.clone();
+            Box::pin(async move {
+                collections::complete_pin(&a, &target, |_, _| {}, || live(), move || Ok(audio))
+                    .await
+            })
+        });
+        let (controller, mut view) =
+            super::start_with(rx, Arc::new(online.epoch.into()), disk, transfer);
+        controller.set(&online, pin, true).await.unwrap();
+        timeout(
+            Duration::from_secs(3),
+            view.wait_for(|v| v.records[&key].phase == Phase::Retry),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(wire.request_count(), 3);
+        // A concurrent save supplied a usable replacement. The retry must
+        // fetch the album afresh and verify what is now on disk.
+        collections::tests::install_audio(&path, &online, "repeat", b"new recording");
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        timeout(
+            Duration::from_secs(3),
+            view.wait_for(|v| v.records[&key].phase == Phase::Saved && v.records[&key].available()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            store
+                .get(&online, &key)
+                .unwrap()
+                .unwrap()
+                .committed
+                .unwrap()
+                .title,
+            "Fresh manifest"
+        );
+        assert_eq!(
+            wire.request_count(),
+            4,
+            "never replay the stale versioned audio GET"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_inventory_not_membership_controls_availability_through_removal_and_undo() {
+        let root = Fixture::new();
+        let api =
+            Arc::new(Api::new(Origin::parse("https://pin-inventory.invalid").unwrap()).unwrap());
+        let a = Access {
+            epoch: 7,
+            session: api.test_session(),
+            api,
+            offline: true,
+            personal: Default::default(),
+        };
+        a.session.set_offline(true);
+        let path = root.0.clone();
+        let mut disk = Disk::new(Arc::new(move |access| Store::open(&path, access)));
+        let store = (disk.open)(&a).unwrap();
+        let audio = OfflineStore::open(&root.0.join("audio")).unwrap();
+        let reader = audio.clone();
+        disk.audio = Arc::new(move || Ok(Some(reader.clone())));
+        let seed = || collections::tests::install_audio(&root.0.join("audio"), &a, "one", b"music");
+        seed();
+        collections::tests::install_audio(&root.0.join("audio"), &a, "two", b"music");
+        let pin = store.set(&a, target("original"), true, || Ok(())).unwrap();
+        let snapshot = Membership {
+            title: "Original".into(),
+            tracks: vec!["one".into(), "two".into()],
+            provenance: Some(Provenance {
+                revision: 1,
+                occurrence_ids: vec!["first".into(), "second".into()],
+            }),
+        };
+        store
+            .publish(&a, &pin, None, snapshot.clone(), || Ok(()))
+            .unwrap()
+            .unwrap();
+        let (_access, rx) = watch::channel(Some(a.clone()));
+        let (controller, mut view) = super::start_with(
+            rx,
+            Arc::new(a.epoch.into()),
+            disk,
+            Arc::new(|_, _, _, _| panic!("local checks must never transfer")),
+        );
+        let available = |v: &View| v.records.get(&pin.key).is_some_and(Status::available);
+        let missing = |v: &View| {
+            v.records
+                .get(&pin.key)
+                .is_some_and(|s| s.wanted && s.has_committed && !s.checking() && !s.available())
+        };
+        timeout(Duration::from_secs(5), async {
+            view.wait_for(available).await.unwrap();
+            let original = store.get(&a, &pin.key).unwrap().unwrap();
+            let Local::Present(first) = view.borrow().records[&pin.key].local.clone() else {
+                unreachable!()
+            };
+            let last = if first == "one" { "two" } else { "one" };
+            assert!(audio.remove(&a.api, &a.session, &first).unwrap());
+            view.wait_for(
+                |v| matches!(&v.records[&pin.key].local, Local::Present(id) if id == last),
+            )
+            .await
+            .unwrap();
+            assert!(available(&view.borrow()));
+            assert!(audio.remove(&a.api, &a.session, last).unwrap());
+            view.wait_for(missing).await.unwrap();
+            assert_eq!(
+                view.borrow().records[&pin.key].label(),
+                "No offline audio available"
+            );
+            assert_eq!(store.get(&a, &pin.key).unwrap().unwrap(), original);
+            controller.set(&a, pin.target.clone(), false).await.unwrap();
+            let token = view.borrow().records[&pin.key].undo_token.clone().unwrap();
+            controller
+                .undo(&a, pin.target.clone(), token)
+                .await
+                .unwrap();
+            view.wait_for(missing).await.unwrap();
+            // An independent download appeared while the pin was removed.
+            controller.set(&a, pin.target.clone(), false).await.unwrap();
+            let token = view.borrow().records[&pin.key].undo_token.clone().unwrap();
+            seed();
+            controller
+                .undo(&a, pin.target.clone(), token)
+                .await
+                .unwrap();
+            view.wait_for(available).await.unwrap();
+            assert_eq!(
+                store.get(&a, &pin.key).unwrap().unwrap().committed,
+                Some(snapshot)
+            );
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1706,6 +2154,27 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(wire.request_count(), 1);
+        // Both local changes rotate the intent token but not the server floor.
+        controller.set(&online, target("mix"), false).await.unwrap();
+        let token = view
+            .borrow()
+            .records
+            .values()
+            .next()
+            .unwrap()
+            .undo_token
+            .clone()
+            .unwrap();
+        controller
+            .undo(&online, target("mix"), token)
+            .await
+            .unwrap();
+        assert!(
+            view.borrow_and_update()
+                .records
+                .values()
+                .all(|s| s.wanted && s.phase == Phase::Pending)
+        );
         tokio::time::pause();
         ready(2, 2);
         tokio::time::advance(Duration::from_secs(3599)).await;
