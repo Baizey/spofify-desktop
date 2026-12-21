@@ -84,6 +84,7 @@ impl Browser {
             epoch: access.epoch,
             generation: self.generation,
             intent: Intent::Page("play".into(), String::new()),
+            playlist_position: None,
             catalog_position: None,
             title_origin: None,
         });
@@ -110,6 +111,7 @@ async fn sidebar_play_waits_for_the_clicked_revision_and_plays_the_collection_on
                 revision: token.clone(),
                 op: op.into(),
             },
+            playlist_position: None,
             catalog_position: None,
             title_origin: None,
         };

@@ -41,6 +41,7 @@ export struct BrowseRow {
 
 export struct DockWaveform { track-id: string, binding: string, unavailable: bool, min-seconds: float, max-seconds: float, samples: [float] }
 export struct PlaylistSourceRestore { y: float, before: int, after: int, control: string, occurrence: string, serial: int }
+export struct PlaylistPosition { key: string, y: float, row: int, occurrence: string, control: string, finding: bool, query: string }
 export struct PlaylistActions {
     play: bool, queue: bool, offline-action: string, rename: bool, rules: bool, remove-action: string,
 }
@@ -283,6 +284,8 @@ export component AppWindow inherits Window {
     in-out property <string> playlist-focus-control;
     in-out property <string> playlist-focus-occurrence;
     in property <PlaylistSourceRestore> playlist-source-restore;
+    // Synchronous handoff to the browser, which keeps one position per Back entry.
+    in-out property <PlaylistPosition> playlist-position;
     in-out property <int> catalog-anchor-row: -1;
     in-out property <float> catalog-anchor-y;
     in-out property <int> catalog-focused-row: -1;
@@ -461,6 +464,7 @@ export component AppWindow inherits Window {
     changed signed-in => {
         if !root.signed-in {
             PlaylistArt.images = [];
+            root.playlist-position = {};
             root.compact-queue-open = false;
             root.wide-queue-open = true;
             root.settings-account = false;
@@ -539,20 +543,14 @@ export component AppWindow inherits Window {
         // Leaving Account retires the one-time result. Never gate sign-out or access teardown.
         property <bool> creating-token: root.tokens-allowed && ApiTokens.page == TokenPage.create && ApiTokens.busy;
         property <string> account-scope: root.account-label;
-        // Two account-local return slots, owned by the signed-in shell.
         property <string> search-return-key;
         property <length> search-return-y;
-        property <string> playlist-return-key;
-        property <length> playlist-return-y;
-        property <int> playlist-return-row: -1;
-        property <string> playlist-return-occurrence;
-        property <string> playlist-return-control;
-        property <bool> return-finding;
-        property <string> return-query;
         property <bool> returning;
         property <string> restoring-key;
         property <length> restoring-y;
         property <int> restoring-row: -1;
+        property <string> restoring-occurrence;
+        property <string> restoring-control;
         property <int> playlist-order-start;
         property <bool> lyrics-entry;
         property <int> lyrics-focus-serial;
@@ -610,8 +608,7 @@ export component AppWindow inherits Window {
         init => { self.focus(); }
         changed account-scope => {
             self.search-return-key = "";
-            self.playlist-return-key = "";
-            self.return-query = ""; self.return-finding = false;
+            root.playlist-position = {};
             root.find-query = ""; root.finding = false;
             self.restoring-key = "";
             self.returning = false;
@@ -622,13 +619,11 @@ export component AppWindow inherits Window {
                 self.search-return-key = catalog-scroll.scroll-key;
                 self.search-return-y = catalog-scroll.content-y;
             } else if root.playlist-detail {
-                self.playlist-return-key = catalog-scroll.scroll-key;
-                self.playlist-return-y = catalog-scroll.content-y;
-                self.playlist-return-row = row;
-                self.playlist-return-occurrence = row >= 0 && row < root.browse-rows.length ? root.browse-rows[row].occurrence-key : "";
-                self.playlist-return-control = control;
-                self.return-finding = root.finding;
-                self.return-query = root.find-query;
+                root.playlist-position = {
+                    key: catalog-scroll.scroll-key, y: catalog-scroll.content-y / 1px, row: row,
+                    occurrence: row >= 0 && row < root.browse-rows.length ? root.browse-rows[row].occurrence-key : "",
+                    control: control, finding: root.finding, query: root.find-query,
+                };
             }
         }
         function browse(op: string, index: int) {
@@ -674,9 +669,9 @@ export component AppWindow inherits Window {
                 let row = self.restoring-row;
                 let display = root.display-index(row);
                 if root.playlist-detail && display >= catalog-list.mount-range.start && display < catalog-list.mount-range.end
-                    && root.browse-rows[row].occurrence-key == self.playlist-return-occurrence
-                    && self.playlist-return-control != "album:" + root.browse-rows[row].album-id {
-                    catalog-list.focus-row(display, false, self.playlist-return-control, self.playlist-return-occurrence, false);
+                    && root.browse-rows[row].occurrence-key == self.restoring-occurrence
+                    && self.restoring-control != "album:" + root.browse-rows[row].album-id {
+                    catalog-list.focus-row(display, false, self.restoring-control, self.restoring-occurrence, false);
                 }
                 self.restoring-key = "";
             }
@@ -726,21 +721,23 @@ export component AppWindow inherits Window {
             root.finding = false;
             root.find-query = "";
             catalog-scroll.set-scroll(0px);
-            if self.returning {
-                self.returning = false;
-                if root.is-search && catalog-scroll.scroll-key == self.search-return-key {
-                    self.restoring-key = self.search-return-key;
-                    self.restoring-y = self.search-return-y;
-                } else if root.playlist-detail && catalog-scroll.scroll-key == self.playlist-return-key {
-                    root.finding = self.return-finding;
-                    root.find-query = self.return-query;
-                    self.restoring-key = self.playlist-return-key;
-                    self.restoring-y = self.playlist-return-y;
-                    self.restoring-row = self.playlist-return-row;
-                    self.playlist-return-key = "";
-                }
-                self.apply-return-scroll();
+            if self.returning && root.is-search && catalog-scroll.scroll-key == self.search-return-key {
+                self.restoring-key = self.search-return-key;
+                self.restoring-y = self.search-return-y;
+            } else if root.playlist-detail && catalog-scroll.scroll-key == root.playlist-position.key {
+                // A Saved loading shell can precede the matching playlist on Back.
+                let position = root.playlist-position;
+                root.finding = position.finding;
+                root.find-query = position.query;
+                self.restoring-key = position.key;
+                self.restoring-y = position.y * 1px;
+                self.restoring-row = position.row;
+                self.restoring-occurrence = position.occurrence;
+                self.restoring-control = position.control;
+                root.playlist-position = {};
             }
+            self.returning = false;
+            self.apply-return-scroll();
         }
         changed destination => {
             // Closing a popup returns focus to its trigger; do so before focusing the new page.

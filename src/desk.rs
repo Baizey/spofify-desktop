@@ -16,8 +16,8 @@ mod recent;
 
 use crate::{
     AppWindow, BrowseRow, HistoryTopControls, PlaylistActions, PlaylistListOffline,
-    PlaylistOfflineMark, PlaylistOfflineState, PlaylistSourceRestore, ReorderRow, SearchAddChoice,
-    SearchAddRow, SearchAddSelection, actions,
+    PlaylistOfflineMark, PlaylistOfflineState, PlaylistPosition, PlaylistSourceRestore, ReorderRow,
+    SearchAddChoice, SearchAddRow, SearchAddSelection, actions,
     api::{Api, ApiError, Session, catalog::CatalogKind, library::PlaylistKind},
     credits::{artist_subtitle, catalog_credits, credit_model},
     engine::Command,
@@ -132,6 +132,7 @@ struct Input {
     generation: u64,
     intent: Intent,
     catalog_position: Option<CatalogPosition>,
+    playlist_position: Option<PlaylistPosition>,
     title_origin: Option<TitleOrigin>,
 }
 
@@ -423,6 +424,11 @@ impl Desk {
                 epoch: self.stamp.epoch.load(Ordering::SeqCst),
                 generation: self.stamp.shown.load(Ordering::SeqCst),
                 catalog_position: position,
+                playlist_position: {
+                    let position = ui.get_playlist_position();
+                    (!position.key.is_empty() && position.key == ui.get_page_key())
+                        .then_some(position)
+                },
                 title_origin,
                 intent,
             })
@@ -661,11 +667,20 @@ struct Delivery {
 // signed-in access, not to the page read that was current at admission.
 struct TrackSave {
     source: u64,
+    contended_at: Option<u64>,
     mode: u64,
     task: JoinHandle<Result<(), ApiError>>,
 }
 
 impl TrackSave {
+    fn feedback(&self, visit: u64) -> Option<(&'static str, bool)> {
+        if self.contended_at == Some(visit) {
+            Some(("A track is already being saved.", true))
+        } else {
+            (self.source == visit).then_some(("Saving audio on this device…", false))
+        }
+    }
+
     async fn wait(save: &mut Option<Self>) -> Result<(), ApiError> {
         match save {
             Some(save) => (&mut save.task)
@@ -756,12 +771,16 @@ struct Browser {
     catalog_visits: HashMap<u64, CatalogVisit>,
     catalog_position: Option<CatalogPosition>,
     catalog_restore: Option<CatalogPosition>,
+    playlist_visits: HashMap<u64, PlaylistPosition>,
+    playlist_position: Option<PlaylistPosition>,
     title_visits: HashMap<u64, TitleOrigin>,
     title_restore: Option<TitleOrigin>,
     add_songs_visits: HashSet<u64>,
     add_songs_restore: bool,
     add_songs_open: bool,
     continuation: CatalogContinuation,
+    // A visit survives new read serials and row models, but not leaving and coming Back.
+    visit_id: u64,
     generation: u64,
     serial: u64,
     busy: bool,
@@ -1479,12 +1498,15 @@ impl Browser {
             catalog_visits: HashMap::new(),
             catalog_position: None,
             catalog_restore: None,
+            playlist_visits: HashMap::new(),
+            playlist_position: None,
             title_visits: HashMap::new(),
             title_restore: None,
             add_songs_visits: HashSet::new(),
             add_songs_restore: false,
             add_songs_open: false,
             continuation: CatalogContinuation::default(),
+            visit_id: 0,
             generation: 0,
             serial: 0,
             busy: false,
@@ -1779,6 +1801,25 @@ impl Browser {
         }
     }
 
+    fn page_feedback(&self, page: &Page) -> (String, bool) {
+        let error = self.error || (self.message.is_empty() && page.playlist_evaluation_failed);
+        if self.saving_from_rail() && !self.error {
+            ("Preparing offline save…".into(), error)
+        } else if !self.writing
+            && !self.error
+            && let Some((text, contention)) = self
+                .track_save
+                .as_ref()
+                .and_then(|save| save.feedback(self.visit_id))
+        {
+            (text.into(), error || contention)
+        } else if self.message.is_empty() {
+            (page.status.clone(), error)
+        } else {
+            (self.message.clone(), error)
+        }
+    }
+
     fn render_rows(&mut self, models: bool, append_from: Option<usize>) {
         if models {
             self.generation += 1;
@@ -1851,21 +1892,7 @@ impl Browser {
         } else {
             p.title.clone()
         };
-        let message = if self.saving_from_rail() && !self.error {
-            "Preparing offline save…".into()
-        } else if !self.writing
-            && !self.error
-            && self
-                .track_save
-                .as_ref()
-                .is_some_and(|s| s.source == self.serial)
-        {
-            "Saving audio on this device…".into()
-        } else if self.message.is_empty() {
-            p.status.clone()
-        } else {
-            self.message.clone()
-        };
+        let (message, error) = self.page_feedback(&p);
         let playlist_offline_state = playlist_detail_offline(&route, &p, pin.page(&route));
         let (playlist_metadata, playlist_description) =
             if matches!(route, Route::Playlist(_) | Route::SavedCollection(_)) {
@@ -1873,11 +1900,8 @@ impl Browser {
             } else {
                 Default::default()
             };
-        let (busy, error, back) = (
-            self.busy && !self.silent_read,
-            self.error || (self.message.is_empty() && p.playlist_evaluation_failed),
-            self.trail.can_back(),
-        );
+        let busy = self.busy && !self.silent_read;
+        let back = self.trail.can_back();
         let (account, offline) = self
             .access
             .as_ref()
@@ -2286,6 +2310,7 @@ impl Browser {
         self.cache = Replica::default();
         self.catalog_visits.clear();
         self.catalog_restore = None;
+        self.playlist_visits.clear();
         self.title_visits.clear();
         self.add_songs_visits.clear();
         self.add_songs_restore = false;
@@ -2314,6 +2339,7 @@ impl Browser {
                 ui.set_history_top_controls(Default::default());
             }
             ui.set_query("".into());
+            ui.set_playlist_position(Default::default());
             clear_form(&ui);
         });
         if self.access.is_some() {
@@ -2336,7 +2362,9 @@ impl Browser {
         let a = self.access.as_ref().unwrap();
         let offline = a.offline;
         if old.offline != offline || !old.session.same_grant(&a.session) {
-            self.track_save = None;
+            if self.track_save.take().is_some() && old.offline == offline {
+                self.render(false);
+            }
             self.discard_deferred_search();
         }
         if old.offline != offline {
@@ -2894,6 +2922,7 @@ impl Browser {
         self.saved_origin = origin;
         self.row_editor = None;
         if changed {
+            self.visit_id = self.visit_id.wrapping_add(1);
             // A new query or filter changes the source, not the selected destination.
             self.abort_search_bulk();
         }
@@ -2917,6 +2946,12 @@ impl Browser {
             if add_songs {
                 self.add_songs_visits.insert(entry);
             }
+            if matches!(self.route, Route::Playlist(_) | Route::SavedCollection(_))
+                && let Some(position) = self.playlist_position.take()
+                && position.key == page_key(&self.route, Some(&self.page_keys))
+            {
+                self.playlist_visits.insert(entry, position);
+            }
             if self.route.catalog_continuity()
                 && !self.page.rows.is_empty()
                 && let Some(position) = self.catalog_position.take()
@@ -2931,17 +2966,13 @@ impl Browser {
                 );
             }
         }
-        let returning =
-            back || (follow && previous_top.is_some_and(|id| !self.trail.contains_id(id)));
-        let returned = if returning {
-            previous_top.and_then(|id| self.catalog_visits.remove(&id))
-        } else {
-            None
-        };
-        if returning {
-            self.title_restore = previous_top.and_then(|id| self.title_visits.remove(&id));
-            self.add_songs_restore =
-                previous_top.is_some_and(|id| self.add_songs_visits.remove(&id));
+        let return_entry =
+            previous_top.filter(|id| back || (follow && !self.trail.contains_id(*id)));
+        let returned = return_entry.and_then(|id| self.catalog_visits.remove(&id));
+        let playlist_return = return_entry.and_then(|id| self.playlist_visits.remove(&id));
+        if let Some(id) = return_entry {
+            self.title_restore = self.title_visits.remove(&id);
+            self.add_songs_restore = self.add_songs_visits.remove(&id);
         } else if changed && !online_pin_redirect {
             // Resolving a Saved pin is part of the same navigation. A Back
             // restore belongs to the canonical rows, not the Saved shell.
@@ -2952,6 +2983,8 @@ impl Browser {
         self.add_songs_visits
             .retain(|id| self.trail.contains_id(*id));
         self.catalog_visits
+            .retain(|id, _| self.trail.contains_id(*id));
+        self.playlist_visits
             .retain(|id, _| self.trail.contains_id(*id));
         self.title_visits
             .retain(|id, _| self.trail.contains_id(*id));
@@ -2977,7 +3010,14 @@ impl Browser {
         self.error = false;
         if changed {
             self.edit_basis = None;
-            self.scoped_ui(|ui| clear_form(&ui));
+            // Install the return before the loading shell changes the scroll key.
+            // A Saved redirect still belongs to that visit, not a new departure.
+            self.scoped_ui(move |ui| {
+                if !online_pin_redirect {
+                    ui.set_playlist_position(playlist_return.unwrap_or_default());
+                }
+                clear_form(&ui);
+            });
         }
         if let Some(a) = self.access.clone().filter(Access::usable) {
             let wanted = match &next {
@@ -3391,8 +3431,11 @@ impl Browser {
         } else {
             None
         };
+        // A deferred Search may outlive a model refresh. Match its opaque page key at departure.
+        self.playlist_position = i.playlist_position.take();
         self.handle_input(i);
         self.catalog_position = None;
+        self.playlist_position = None;
     }
 
     fn handle_input(&mut self, i: Input) {
@@ -3847,9 +3890,8 @@ impl Browser {
     }
 
     fn save_track(&mut self, access: Access, row: pages::Row) {
-        if self.track_save.is_some() {
-            self.message = "A track is already being saved.".into();
-            self.error = true;
+        if let Some(save) = &mut self.track_save {
+            save.contended_at = Some(self.visit_id);
             self.render(false);
             return;
         }
@@ -3857,7 +3899,8 @@ impl Browser {
         let mode = *network.borrow();
         let epoch = self.epoch.clone();
         self.track_save = Some(TrackSave {
-            source: self.serial,
+            source: self.visit_id,
+            contended_at: None,
             mode,
             task: tokio::spawn(async move {
                 if epoch.load(Ordering::SeqCst) != access.epoch || *network.borrow() != mode {
@@ -3881,7 +3924,7 @@ impl Browser {
                 && !a.local()
                 && *a.session.network_changes().borrow() == save.mode
         }) {
-            if save.source == self.serial {
+            if save.feedback(self.visit_id).is_some() {
                 self.render(false);
             }
             return;
@@ -3894,10 +3937,13 @@ impl Browser {
         }
         if result.is_ok() && saved_route(&self.route) {
             self.reload_saved();
-        } else if save.source == self.serial {
-            self.error = result.is_err();
-            self.message =
-                result.map_or_else(|e| readable(&e), |()| "Saved on this device.".into());
+        } else if save.feedback(self.visit_id).is_some() {
+            // A second attempt on another page only owns the temporary busy notice.
+            if save.source == self.visit_id {
+                self.error = result.is_err();
+                self.message =
+                    result.map_or_else(|e| readable(&e), |()| "Saved on this device.".into());
+            }
             self.render(false);
         }
     }
@@ -4827,6 +4873,7 @@ mod tests {
                 generation,
                 intent: Intent::Page(op.into(), value.into()),
                 title_origin: None,
+                playlist_position: None,
                 catalog_position: None,
             };
             let valid = click(id);
@@ -5007,6 +5054,7 @@ mod tests {
             generation: browser.generation,
             intent: Intent::Page("album".into(), "album".into()),
             title_origin: None,
+            playlist_position: None,
             catalog_position: Some(CatalogPosition {
                 y: -70.,
                 anchor: -1,
@@ -5307,6 +5355,7 @@ mod tests {
             epoch: 7,
             generation,
             intent,
+            playlist_position: None,
             catalog_position: None,
             title_origin: None,
         };
@@ -5953,6 +6002,7 @@ mod tests {
             epoch,
             generation,
             intent: Intent::Row(op.into(), 1),
+            playlist_position: None,
             catalog_position: None,
             title_origin: None,
         };
@@ -6231,6 +6281,7 @@ mod tests {
                     epoch: 7,
                     generation: browser.generation,
                     intent,
+                    playlist_position: None,
                     catalog_position: None,
                     title_origin: None,
                 })
@@ -6302,6 +6353,7 @@ mod tests {
                 epoch: 7,
                 generation: browser.generation,
                 intent,
+                playlist_position: None,
                 catalog_position: None,
                 title_origin: None,
             })
@@ -6342,6 +6394,7 @@ mod tests {
             epoch: 7,
             generation: 0,
             intent: Intent::RailCreate("new-manual".into(), draft.to_string()),
+            playlist_position: None,
             catalog_position: None,
             title_origin: None,
         });
@@ -6796,6 +6849,7 @@ pub(crate) mod playback_fixture {
                     || Intent::Page(op.into(), String::new()),
                     |index| Intent::Row(op.into(), index),
                 ),
+                playlist_position: None,
                 catalog_position: None,
                 title_origin: None,
             });

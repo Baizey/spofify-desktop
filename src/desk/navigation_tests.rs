@@ -15,6 +15,7 @@ fn send(b: &mut Browser, intent: Intent) {
         generation: b.generation,
         intent,
         catalog_position: None,
+        playlist_position: None,
         title_origin: None,
     });
 }
@@ -58,6 +59,86 @@ async fn track_save_outlives_page_reads_without_taking_over_search() {
 }
 
 #[tokio::test]
+async fn track_save_feedback_survives_catalog_demand_and_model_replacement() {
+    for route in [Route::Search("song".into()), Route::Album("source".into())] {
+        let (_hub, mut desk) = sidebar_fixture(route.clone());
+        let b = &mut desk.browser;
+        b.page = Arc::new(Page {
+            kind: route.kind().into(),
+            rows: vec![Default::default()],
+            more: true,
+            ..Default::default()
+        });
+        send(b, Intent::Row("save".into(), 0));
+        let serial = b.serial;
+        b.demand_catalog(CatalogDemand {
+            epoch: 7,
+            generation: b.generation,
+            key: b.catalog_request_key(),
+        });
+        assert!(b.continuation.loading && b.serial != serial);
+        let progress = ("Saving audio on this device…".into(), false);
+        assert_eq!(b.page_feedback(&b.page), progress);
+        // A cursor rebuild also replaces the row generation without leaving the visit.
+        let generation = b.generation;
+        b.result(Delivery {
+            serial: b.serial,
+            result: Update::CatalogAppend(0, Some(Ok(CatalogProgress::Rebuilt(Page::default())))),
+        });
+        assert_ne!(b.generation, generation);
+        assert_eq!(b.page_feedback(&b.page), progress);
+        let result = TrackSave::wait(&mut b.track_save).await;
+        b.track_saved(result);
+        assert!(b.error);
+        assert_eq!(b.message, "This item is not a saved track.");
+    }
+}
+
+#[tokio::test]
+async fn second_save_notice_retires_on_success_or_failure_without_owning_page_errors() {
+    for (result, message) in [
+        (Ok(()), "Saved on this device."),
+        (Err(unavailable("Save failed.")), "Save failed."),
+    ] {
+        let (_hub, mut desk) = sidebar_fixture(Route::Album("source".into()));
+        let b = &mut desk.browser;
+        let access = b.access.clone().unwrap();
+        b.save_track(access.clone(), Default::default());
+        let first = b.track_save.as_ref().unwrap().task.id();
+        b.save_track(access, Default::default());
+        let save = b.track_save.as_ref().unwrap();
+        assert_eq!(save.task.id(), first);
+        assert_eq!(
+            b.page_feedback(&b.page),
+            ("A track is already being saved.".into(), true)
+        );
+        assert!(!b.error && b.message.is_empty());
+        let error = result.is_err();
+        b.track_saved(result);
+        assert!(b.track_save.is_none());
+        assert_eq!(b.page_feedback(&b.page), (message.into(), error));
+    }
+}
+
+#[tokio::test]
+async fn revisiting_the_source_does_not_revive_a_save_or_inherit_its_result() {
+    let album = Route::Album("source".into());
+    let (_hub, mut desk) = sidebar_fixture(album.clone());
+    let b = &mut desk.browser;
+    let access = b.access.clone().unwrap();
+    b.cache.put(album.clone(), Arc::default());
+    b.save_track(access.clone(), Default::default());
+    b.visit(Navigation::Follow(Route::Search(Default::default())));
+    b.visit(Navigation::Back);
+    assert_eq!(b.route, album);
+    assert_eq!(b.page_feedback(&b.page), (String::new(), false));
+    b.save_track(access, Default::default());
+    assert!(b.page_feedback(&b.page).1);
+    b.track_saved(Err(unavailable("Earlier visit")));
+    assert_eq!(b.page_feedback(&b.page), (String::new(), false));
+}
+
+#[tokio::test]
 async fn track_save_reports_failure_at_source_and_is_cancelled_with_access() {
     let (_hub, mut desk) = sidebar_fixture(Route::Album("source".into()));
     let b = &mut desk.browser;
@@ -66,7 +147,8 @@ async fn track_save_reports_failure_at_source_and_is_cancelled_with_access() {
     b.track_saved(result);
     assert!(b.error && !b.message.is_empty());
     b.track_save = Some(TrackSave {
-        source: b.serial,
+        source: b.visit_id,
+        contended_at: None,
         mode: 0,
         task: tokio::spawn(std::future::pending()),
     });
@@ -85,7 +167,8 @@ async fn completing_a_save_cannot_finish_a_newer_write_or_steal_back() {
     let search = Route::Search("song".into());
     b.trail.visit(&search, &playlist);
     b.track_save = Some(TrackSave {
-        source: b.serial,
+        source: b.visit_id,
+        contended_at: None,
         mode: 0,
         task: tokio::spawn(async { Ok(()) }),
     });
@@ -164,6 +247,67 @@ async fn deferred_edits_preserve_kind_and_never_cross_mode_or_account() {
         }
         b.cancel();
     }
+}
+
+#[tokio::test]
+async fn nested_picker_and_search_keep_each_playlist_position_until_its_own_back() {
+    let a = Route::Playlist("a".into());
+    let b = Route::Playlist("mix".into());
+    let (_hub, mut desk) = sidebar_fixture(a.clone());
+    let browser = &mut desk.browser;
+    let position = |route, query: &str, y| PlaylistPosition {
+        key: page_key(route, Some(&browser.page_keys)).into(),
+        finding: true,
+        query: query.into(),
+        y,
+        row: -1,
+        ..Default::default()
+    };
+    let first = position(&a, "moon", -1800.);
+    let second = position(&b, "sun", -950.);
+    browser.playlist_position = Some(first.clone());
+    browser.visit(Navigation::AddSongs);
+    let origin = browser.trail.top_id().unwrap();
+    let search = Route::Search("song".into());
+    browser.cache.put(
+        search.clone(),
+        Arc::new(Page {
+            kind: "search".into(),
+            rows: vec![pages::Row {
+                id: "track".into(),
+                kind: "track".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+    );
+    send(browser, Intent::Search("song".into()));
+    send(browser, Intent::Row("add".into(), 0));
+    assert_eq!(browser.route, Route::Picker("track".into()));
+    // The confirmed add lands on B without inserting the picker into the trail.
+    browser.trail.landed(&b);
+    browser.visit(Navigation::Untracked(b.clone()));
+    browser.input(Input {
+        epoch: 7,
+        generation: browser.generation,
+        intent: Intent::Search("song".into()),
+        playlist_position: Some(second.clone()),
+        catalog_position: None,
+        title_origin: None,
+    });
+    let nested = browser.trail.top_id().unwrap();
+    assert_eq!(browser.playlist_visits[&nested], second);
+    browser.visit(Navigation::Back);
+    assert_eq!(browser.route, b);
+    assert!(!browser.playlist_visits.contains_key(&nested));
+    browser.visit(Navigation::Back);
+    assert_eq!(browser.route, search);
+    assert_eq!(browser.trail.top_id(), Some(origin));
+    assert_eq!(browser.playlist_visits[&origin], first);
+    assert!(browser.add_songs_visits.contains(&origin));
+    browser.visit(Navigation::Back);
+    assert_eq!(browser.route, a);
+    assert!(!browser.trail.can_back() && browser.playlist_visits.is_empty());
 }
 
 // Synthetic Slint events, no system display, account, storage, or clipboard.
@@ -378,6 +522,11 @@ fn back_from_global_search_restores_the_current_filter_and_position_not_the_prio
             screen.click(500., 32.);
             screen.key("n");
         }
+        let captured = ui.get_playlist_position();
+        assert_eq!(captured.key, "mix");
+        assert!(captured.finding && captured.query == query);
+        assert_eq!(captured.y, y);
+        ui.set_playlist_position(Default::default());
         ui.set_page_kind("search".into());
         ui.set_page_key("search".into());
         ui.set_browse_rows(Default::default());
@@ -385,6 +534,14 @@ fn back_from_global_search_restores_the_current_filter_and_position_not_the_prio
         screen.settle();
         screen.key("ight");
         screen.click(270., 32.); // Back
+        ui.set_playlist_position(captured);
+        if first == 1 {
+            // A Saved entry may resolve to the online playlist after an intermediate shell.
+            ui.set_page_kind("saved-collection".into());
+            ui.set_page_key("saved".into());
+            screen.settle();
+            assert!(!ui.get_playlist_filtered());
+        }
         ui.set_page_kind("playlist".into());
         ui.set_page_key("mix".into());
         ui.set_query(Default::default());
