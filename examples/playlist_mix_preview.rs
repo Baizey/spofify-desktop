@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-slint::include_modules!();
+use spofify_ui::*;
 #[path = "../src/playlist_view.rs"]
 mod playlist_view;
 

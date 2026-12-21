@@ -82,7 +82,7 @@ mod socket;
 #[path = "../src/storage.rs"]
 mod storage;
 
-slint::include_modules!();
+use spofify_ui::*;
 #[path = "../src/spotlight.rs"]
 mod spotlight;
 use api::preferences;

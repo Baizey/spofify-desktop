@@ -2,7 +2,7 @@
 //! Run only in a private display using scripts/acceptance/settings.py.
 #[path = "../src/build_version.rs"]
 mod build_version;
-slint::include_modules!();
+use spofify_ui::*;
 
 const COLLECTION: &str = "Synthetic Mix";
 

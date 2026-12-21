@@ -30,7 +30,7 @@ use std::{
     time::Duration,
 };
 
-slint::include_modules!();
+use spofify_ui::*;
 #[path = "../src/spotlight.rs"]
 mod spotlight;
 

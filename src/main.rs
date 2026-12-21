@@ -48,9 +48,9 @@ mod storage;
 mod tokens;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod update;
-slint::include_modules!();
 use engine::{AuthCommand, Command, DeviceCommand};
 use slint::{ComponentHandle, Model};
+use spofify_ui::*;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},

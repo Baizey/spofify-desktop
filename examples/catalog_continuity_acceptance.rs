@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-slint::include_modules!();
+use spofify_ui::*;
 #[path = "../src/spotlight.rs"]
 mod spotlight;
 

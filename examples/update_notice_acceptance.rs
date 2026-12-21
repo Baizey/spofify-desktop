@@ -21,7 +21,7 @@ use std::{
     time::Duration,
 };
 
-slint::include_modules!();
+use spofify_ui::*;
 
 const NOTICE: &str = "Update ready. Restart Spofify to use it.";
 const HEIGHT: f32 = 700.0;

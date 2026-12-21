@@ -11,7 +11,7 @@ use std::{
 #[path = "../src/queue_view.rs"]
 mod queue_view;
 
-slint::include_modules!();
+use spofify_ui::*;
 
 fn picker_fixture(ui: &AppWindow) -> Option<(Rc<File>, Timer)> {
     let journal_path = PathBuf::from(std::env::var_os("SPOFIFY_PICKER_FIXTURE_JOURNAL")?);
