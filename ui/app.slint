@@ -525,6 +525,8 @@ export component AppWindow inherits Window {
         // Switching Settings tabs must not move keyboard focus back to the shell.
         property <string> destination: root.is-settings ? "settings" : root.page-kind;
         property <bool> editing: root.editor-open;
+        // Leaving Account retires the one-time result. Never gate sign-out or access teardown.
+        property <bool> creating-token: root.tokens-allowed && ApiTokens.page == TokenPage.create && ApiTokens.busy;
         property <string> account-scope: root.account-label;
         // Two account-local return slots, owned by the signed-in shell.
         property <string> search-return-key;
@@ -637,19 +639,16 @@ export component AppWindow inherits Window {
                 else { history-pane.focus(); }
             }
         }
-        function open-add-songs() {
-            self.leave-orders();
-            self.returning = false;
-            self.restoring-key = "";
-            self.remember-scroll(-1, "");
-            root.page-action("add-songs", "");
-        }
-        function edited-search() {
+        function enter-search(add-songs: bool) {
+            if self.creating-token { return; }
             self.leave-orders();
             root.compact-queue-open = false;
             self.returning = false;
             self.restoring-key = "";
-            root.search-edited();
+            // Capture the outgoing playlist, never subsequent edits on Search.
+            if root.playlist-detail { self.remember-scroll(-1, ""); }
+            if add-songs { root.page-action("add-songs", ""); }
+            else { root.search-edited(); }
         }
         function apply-return-scroll() {
             if catalog-scroll.restore-catalog {
@@ -726,6 +725,7 @@ export component AppWindow inherits Window {
                     self.restoring-key = self.playlist-return-key;
                     self.restoring-y = self.playlist-return-y;
                     self.restoring-row = self.playlist-return-row;
+                    self.playlist-return-key = "";
                 }
                 self.apply-return-scroll();
             }
@@ -772,6 +772,7 @@ export component AppWindow inherits Window {
                 self.hide-queue(true);
                 return;
             }
+            if self.creating-token { return; }
             if root.account-tab && (target == "back" || target == "settings") {
                 if ApiTokens.active && ApiTokens.page != TokenPage.list { ApiTokens.back(); }
                 else { root.settings-account = false; }
@@ -800,7 +801,7 @@ export component AppWindow inherits Window {
             root.title-source-key = "";
         }
         function entity(kind: string, id: string, row: int) {
-            if !root.editor-open && id != "" {
+            if !root.editor-open && !self.creating-token && id != "" {
                 self.leave-orders();
                 self.remember-scroll(row, kind + ":" + id);
                 if root.compact-queue-open { root.compact-queue-open = false; self.focus(); }
@@ -809,7 +810,7 @@ export component AppWindow inherits Window {
         }
         capture-key-pressed(event) => {
             if root.editor-open { return reject; }
-            if event.modifiers.control && (event.text == "f" || event.text == "l" || event.text == "F" || event.text == "L") {
+            if search.enabled && event.modifiers.control && (event.text == "f" || event.text == "l" || event.text == "F" || event.text == "L") {
                 root.compact-queue-open = false;
                 search.select-all(); return accept;
             }
@@ -841,7 +842,7 @@ export component AppWindow inherits Window {
                 visible: !root.rule-editing;
                 x: 0px; y: 0px; width: root.rail-width; height: parent.height;
                 kind: root.page-kind; account: root.account-label; compact: root.compact;
-                locked: root.editor-open || root.form-busy;
+                locked: root.editor-open || root.form-busy || shell.creating-token;
                 playlists: root.rail-playlists; week: root.rail-week; playlist-count: root.rail-count;
                 rail-account: root.rail-account; playlist-order: root.rail-order;
                 layout-editable: root.rail-editable && !root.local-mode;
@@ -853,7 +854,7 @@ export component AppWindow inherits Window {
                 can-create: root.rail-can-create && !root.local-mode;
                 window-height: root.height;
                 playlist-action(id, revision, op) => {
-                    if root.editor-open || root.form-busy { return; }
+                    if self.locked { return; }
                     if root.compact-queue-open { shell.hide-queue(false); }
                     if op == "new-manual" || op == "new-rules" {
                         root.edit-form(op);
@@ -895,7 +896,7 @@ export component AppWindow inherits Window {
                         secondary-ink: self.enabled ? Theme.text : Theme.subtle.with-alpha(0.72);
                         pointer-focus-visible: false;
                         accessible-label: "Back";
-                        enabled: (root.can-back || root.account-tab) && !root.editor-open && !root.compact-queue-open;
+                        enabled: (root.can-back || root.account-tab) && !root.editor-open && !root.compact-queue-open && !shell.creating-token;
                         // Route Back moves focus before navigation; this only handles history disappearing independently.
                         changed enabled => {
                             if !self.enabled && self.has-focus && !root.editor-open && !root.compact-queue-open { search.take-focus(); }
@@ -908,13 +909,13 @@ export component AppWindow inherits Window {
                             - (root.show-search-add ? toolbar.picker-width + 8px : 0px);
                         width: self.available-width;
                         height: back-button.height;
-                        text <=> root.query; prefix: "⌕"; clearable: true; enabled: !root.editor-open;
+                        text <=> root.query; prefix: "⌕"; clearable: true; enabled: !root.editor-open && !shell.creating-token;
                         field-label: "Search tracks, albums or artists";
                         placeholder-text: self.width < 360px
                             ? "Search music" : "Search tracks, albums or artists";
-                        cleared => { shell.edited-search(); }
-                        edited => { shell.edited-search(); }
-                        accepted => { shell.edited-search(); }
+                        cleared => { shell.enter-search(false); }
+                        edited => { shell.enter-search(false); }
+                        accepted => { shell.enter-search(false); }
                     }
                     if root.show-search-add: SearchAddPicker {
                         width: toolbar.picker-width; x: parent.width - main.inset - self.width; y: search.y;
@@ -1118,7 +1119,7 @@ export component AppWindow inherits Window {
                                     form-return: root.form-return; form-resume: root.form-focus-serial;
                                     command(op) => {
                                         if op == "order" { main.begin-playlist-order(); }
-                                        else if op == "add-songs" { shell.open-add-songs(); }
+                                        else if op == "add-songs" { shell.enter-search(true); }
                                         else { root.page-action(op, ""); }
                                     }
                                 }
@@ -1259,7 +1260,7 @@ export component AppWindow inherits Window {
                                 alignment: center;
                                 Action {
                                     text: "Search for this artist"; icon: "⌕";
-                                    clicked => { root.query = root.catalog-title; shell.edited-search(); search.take-focus(); }
+                                    clicked => { root.query = root.catalog-title; shell.enter-search(false); search.take-focus(); }
                                 }
                             }
                             if root.page-kind == "artist" && root.artist-play-status != "": VerticalLayout {
