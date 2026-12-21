@@ -494,7 +494,7 @@ class Review(View):
               f"{tag}: single Search result missing its featured artwork slot")
         self.event(search=tag, input_name=search.get("accessibleLabel"), query=ROW_TITLE)
         return self.sample(tag + "-search", "Top result", {ROW_TITLE: line},
-                           ("All", "Tracks", "Albums", "Artists")), search.get("accessibleLabel")
+                           ("Tracks", "Albums", "Artists")), search.get("accessibleLabel")
 
     def search(self, tag):
         self.nav("History")

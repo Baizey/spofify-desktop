@@ -36,9 +36,9 @@ Click the weekly graph to open recent plays, or click **History** to switch betw
 
 Click a sidebar playlist to open it. Double-click to play it. Use **+** to create a manual playlist, rules playlist or folder. Right-click a name or press **Shift+F10** for actions.
 
-Use **Saved**, **Rules** or the magnifier to filter playlists. Sort by **Name**, **Recently played** or **Custom order**. This computer remembers the sort and expanded folders for each account. Folders and custom order sync across devices. Offline you can still browse, filter and sort.
+Use **Saved**, **Rules** or the magnifier to filter playlists. As in Search, select the active filter again to clear it. Sort by **Name**, **Recently played** or **Custom order**. This computer remembers the sort and expanded folders for each account. Folders and custom order sync across devices. Offline you can still browse, filter and sort.
 
-While connected, choose **All** and **Custom order** and clear the filter to rearrange. Drag a row between others, onto a folder, or onto **Playlists** to return to the top level. With the keyboard, press **Space**, choose a position with **↑** or **↓**, then press **Enter** to place or **Esc** to cancel. **+ → Undo sidebar change** reverses the last confirmed edit. Dissolving a folder keeps its contents.
+While connected, choose **Custom order** and clear all filters to rearrange. Drag a row between others, onto a folder, or onto **Playlists** to return to the top level. With the keyboard, press **Space**, choose a position with **↑** or **↓**, then press **Enter** to place or **Esc** to cancel. **+ → Undo sidebar change** reverses the last confirmed edit. Dissolving a folder keeps its contents.
 
 While connected, choose **Save offline** on tracks, albums, artists, or playlists. Downloads continue while you browse. For albums, artists and playlists, the save button shows progress, then a check when saved. Open **Settings → Saved offline** to see saved music and pending downloads. Removing a collection leaves it playable for 10 minutes. Choose **Undo** to keep it, even offline. Streaming alone doesn't save a track.
 

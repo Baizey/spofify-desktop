@@ -7,6 +7,7 @@ pub(crate) fn install(ui: &AppWindow) {
     // replaces only when the snapshot changes.
     ui.on_queue_sections(sections);
     ui.on_queue_return_played(return_played);
+    ui.on_without_queue(|actions| model(actions.iter().filter(|op| op != "queue").collect()));
 }
 
 fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {

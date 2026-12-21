@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod action_controls_tests;
 mod actions;
 mod api;
 mod api_transport;

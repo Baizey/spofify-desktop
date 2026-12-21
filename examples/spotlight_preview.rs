@@ -243,6 +243,7 @@ fn show(ui: &AppWindow, art: &[Image; 9], page: &str, filter: &str, offline: boo
     ui.set_manual_offline(offline);
     ui.set_browse_local_audio(offline);
     ui.set_local_playback(offline);
+    ui.set_saved_queue_enabled(offline);
     ui.set_account_actions_available(!offline);
     ui.set_search_add_blocked(if offline { "Offline" } else { "" }.into());
     ui.set_query(if search { ARTIST } else { "" }.into());
@@ -527,12 +528,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     assert_eq!(ui.get_spotlight_sources().row_count(), RELEASES.len());
                     assert_eq!(ui.get_search_add_selection().id, "mix");
                     capture("albums-filter");
-                    pointer(&ui, 362., 95., true);
+                    pointer(&ui, 300., 95., true);
                 }
                 15 => {
                     assert_eq!(ui.get_search_kind(), "artist");
                     assert_eq!(ui.get_spotlight_sources().row_count(), 1);
                     capture("artists-filter");
+                    pointer(&ui, 300., 95., true);
+                    assert!(ui.get_search_kind().is_empty());
+                    assert_eq!(ui.get_browse_rows().row_count(), results(false).len());
+                    assert_eq!(ui.get_search_add_selection().id, "mix");
                     show(&ui, &art, "artist", "", false);
                 }
                 16 => pointer(&ui, 158., 798., false),

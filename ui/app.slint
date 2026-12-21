@@ -106,7 +106,6 @@ component BrowseLine inherits MediaLine {
     can-open: entry.can-open;
     open-label: page-kind == "picker" ? "Add to " + entry.title : "Open " + entry.title;
     selectable: entry.kind == "track";
-    actions: page-kind == "picker" ? [] : entry.actions;
 }
 
 export component AppWindow inherits Window {
@@ -353,7 +352,8 @@ export component AppWindow inherits Window {
     in property <bool> reconnecting;
     in property <bool> connection-unavailable;
     in property <bool> account-actions-available: true;
-    in property <bool> saved-queue-enabled: true;
+    in property <bool> saved-queue-enabled;
+    pure callback without-queue([string]) -> [string];
     in property <bool> local-playback;
     in property <bool> saved-playback;
     in property <string> music-storage;
@@ -425,6 +425,15 @@ export component AppWindow inherits Window {
     property <bool> is-settings: page-kind == "appearance" || page-kind == "settings" || page-kind == "account" || settings-saved;
     property <bool> is-now: page-kind == "now";
     property <bool> saved-view: settings-saved || page-kind == "saved-collection";
+    // Ranked History has its own source. Readiness can change without replacing either row model.
+    private property <bool> local-queue-source: root.history-show-top ? root.history-top-controls.local-audio
+        : root.saved-view || root.browse-local-audio;
+    // A retained online page cannot enqueue while its local projection is loading.
+    private property <bool> browse-queue-enabled: root.local-queue-source ? root.saved-queue-enabled : !root.local-mode;
+    pure function row-menu(actions: [string]) -> [string] {
+        if root.page-kind == "picker" { return []; }
+        return root.browse-queue-enabled ? actions : root.without-queue(actions);
+    }
     out property <bool> local-mode: manual-offline || reconnecting || connection-unavailable;
     in property <bool> rest-available;
     in-out property <bool> settings-account;
@@ -491,6 +500,7 @@ export component AppWindow inherits Window {
         root.page-action(root.form-mode, root.form-mode == "rules" || root.form-mode == "new-rules" ? root.form-value : root.form-mode == "delete" ? "" : root.form-name);
     }
     function catalog-action(action: string) {
+        if action == "queue" && !root.browse-queue-enabled { return; }
         if action == "new-manual" || action == "new-rules" { root.edit-form(action); }
         else { root.page-action(action, ""); }
     }
@@ -621,6 +631,7 @@ export component AppWindow inherits Window {
             }
         }
         function browse(op: string, index: int) {
+            if op == "queue" && !root.browse-queue-enabled { return; }
             if op == "open" || op == "add" || op == "open-album" || op == "open-artist" {
                 self.remember-scroll(index, op == "open" ? "" : "menu");
             }
@@ -1076,6 +1087,7 @@ export component AppWindow inherits Window {
                                     kind: root.page-kind; title: root.catalog-title; subtitle: root.page-subtitle;
                                     scope: root.page-key + "|" + root.browse-model-key;
                                     artwork: root.page-artwork; credits: root.page-credits; actions: root.page-actions;
+                                    queue-enabled: root.browse-queue-enabled;
                                     offline-action: root.playlist-actions.offline-action;
                                     saved: root.playlist-offline-state.saved; offline-feedback: root.playlist-offline-state.feedback;
                                     offline-mark: root.playlist-offline-state.indicator;
@@ -1097,7 +1109,7 @@ export component AppWindow inherits Window {
                                         : PlaylistArt.panorama(root.is-playlist ? root.active-playlist : root.saved-playlist-id);
                                     play: self.visible && root.playlist-actions.play;
                                     queue: self.visible && root.playlist-actions.queue;
-                                    queue-enabled: !root.saved-view || root.saved-queue-enabled;
+                                    queue-enabled: root.browse-queue-enabled;
                                     add-songs: self.visible && root.playlist-add-songs;
                                     management: self.visible ? root.playlist-management(root.playlist-actions, main.can-edit-order) : [];
                                     searchable: self.visible && root.browse-rows.length > 0;
@@ -1120,7 +1132,7 @@ export component AppWindow inherits Window {
                                     command(op) => {
                                         if op == "order" { main.begin-playlist-order(); }
                                         else if op == "add-songs" { shell.enter-search(true); }
-                                        else { root.page-action(op, ""); }
+                                        else { root.catalog-action(op); }
                                     }
                                 }
                             }
@@ -1156,8 +1168,7 @@ export component AppWindow inherits Window {
                                         compact: main.width < 435px;
                                         window-height: root.height;
                                         menu-key: root.history-top-controls.row-scope + "|" + row.occurrence-key;
-                                        property <bool> queue-available: !root.history-top-controls.local-audio || root.saved-queue-enabled;
-                                        actions: !self.queue-available && self.entry.playable ? ["play"] : self.entry.actions;
+                                        actions: root.row-menu(self.entry.actions);
                                         row-viewport-y: rank.visible-y;
                                         play-viewport-height: history-pane.visible && catalog-scroll.visible ? catalog-scroll.visible-height : 0px;
                                         property <bool> row-in-view: self.play-viewport-height > 0px && self.row-viewport-y + self.height > 0px
@@ -1171,7 +1182,7 @@ export component AppWindow inherits Window {
                                         play-focus-evicted => { history-pane.focus(); }
                                         focused => { catalog-scroll.reveal(rank.row-y, self.height); }
                                         action(op) => {
-                                            if (op != "queue" || self.queue-available) && (op == "open" || self.row-in-view) {
+                                            if (op != "queue" || root.browse-queue-enabled) && (op == "open" || self.row-in-view) {
                                                 root.history-command(root.history-top-controls.row-scope, op, "", row.occurrence-key);
                                             }
                                         }
@@ -1218,7 +1229,7 @@ export component AppWindow inherits Window {
                                 for action in root.page-actions: Action {
                                     text: Copy.action-label(action); icon: Copy.action-mark(action); primary: action == "play" || action == "new-manual";
                                     enabled: ((action != "new-manual" && action != "new-rules") || root.account-actions-available)
-                                        && (action != "queue" || !root.saved-view || root.saved-queue-enabled);
+                                        && (action != "queue" || root.browse-queue-enabled);
                                     property <int> resume: root.form-focus-serial;
                                     changed resume => { if root.form-return == action { self.take-focus(); } }
                                     keyboard-focus-changed(focused) => {
@@ -1378,6 +1389,7 @@ export component AppWindow inherits Window {
                                     row := BrowseLine {
                                         x: 0px; y: 0px; width: parent.width; height: Copy.numbered-row-height;
                                         entry: root.browse-rows[self.index]; index: root.source-index(i);
+                                        actions: root.row-menu(self.entry.actions);
                                         show-offline-status: root.show-offline-status;
                                         page-kind: root.page-kind; is-playlist: root.is-playlist;
                                         paint-left: main.inset; paint-right: main.inset;
@@ -1459,6 +1471,7 @@ export component AppWindow inherits Window {
                                             if self.near-viewport: BrowseLine {
                                                 width: parent.width; height: parent.height;
                                                 entry: shelf-row.entry; index: i;
+                                                actions: root.row-menu(self.entry.actions);
                                                 show-offline-status: root.show-offline-status;
                                                 numbered-row: shelf.numbered; trailing-detail: root.is-history;
                                                 page-kind: root.page-kind; is-playlist: false;
@@ -1545,6 +1558,7 @@ export component AppWindow inherits Window {
                                     if slot.near-viewport || slot.near-focus || slot.restoring: BrowseLine {
                                         x: 0px; y: 0px; width: parent.width; height: parent.height;
                                         entry: root.browse-rows[slot.i]; index: slot.i; page-kind: root.page-kind;
+                                        actions: root.row-menu(self.entry.actions);
                                         featured: slot.cell.featured; tile: slot.cell.tile;
                                         sequence: slot.cell.number; numbered-row: slot.cell.number > 0;
                                         catalog-result: true; catalog-track: self.numbered-row; album-track: root.page-kind == "album";
@@ -1668,7 +1682,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         Divider { }
-                        if root.page-error && root.page-status != "": Notice { text: root.page-status; }
+                        if root.page-error && root.page-status != "": Notice { text: root.page-status; error: root.page-error; }
                         playlist-order := ReorderList {
                             rows: root.playlist-order-rows;
                             initial-index: shell.playlist-order-start;

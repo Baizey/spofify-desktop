@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { Action, Caption, Cover, Divider, Field, Theme } from "theme.slint";
+import { Action, Caption, Cover, Divider, Field, FilterPill, Theme } from "theme.slint";
 import { Glyph } from "icon.slint";
 import { OverflowMenu } from "overflow-menu.slint";
 import { RailDialog } from "rail-dialog.slint";
@@ -504,14 +504,13 @@ export component PlaylistRail inherits Rectangle {
         HorizontalLayout {
             width: parent.width; height: parent.height; spacing: root.dense ? 3px : 5px;
             visible: !root.active-move;
-            for choice in ["All", "Saved", "Rules"]: Action {
-                property <string> kind: choice == "All" ? "" : choice;
-                text: choice; label-font-size: root.dense ? 10px : 12px;
-                width: (root.dense ? 40px : 51px) - (choice == "All" ? 11px : 0px); height: facets.height;
-                quiet: self.selected; selected: self.kind == root.facet;
-                enabled: root.ready && root.expanded && !root.active-move;
-                accessible-checkable: true; accessible-checked: self.selected;
-                clicked => { root.facet = self.kind; root.filter(); }
+            for choice in ["Saved", "Rules"]: FilterPill {
+                value: choice; current: root.facet;
+                text: choice; label-font-size: root.dense ? 11px : 12px;
+                icon: root.dense ? "" : choice == "Saved" ? "downloaded" : "rules";
+                width: root.dense ? 54px : 73px; height: facets.height;
+                enabled: root.ready && root.expanded && !root.active-move; click-scope: root.account;
+                choose(kind) => { root.facet = kind; root.filter(); }
             }
             Rectangle { horizontal-stretch: 1; }
             OverflowMenu {

@@ -871,7 +871,7 @@ def typed_catalog(window, width, *, capture=False, via_shortcut=False, check_com
     window.click("Back")
     if check_compact_targets:
         window.search_filter("Albums")
-        window.click("All")
+        window.click("Albums")
     search_results(window)
 
     restored_tools = toolbar_layout(window, can_go_back=True, with_picker=True)

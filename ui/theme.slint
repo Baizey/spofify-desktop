@@ -212,6 +212,21 @@ export component Action inherits Rectangle {
     }
 }
 
+// Optional, single-choice filters. An empty value restores the unfiltered list.
+export component FilterPill inherits Action {
+    in property <string> value;
+    in property <string> current;
+    callback choose(string);
+    round: true; pointer-focus-visible: false;
+    selected: self.current == self.value; primary: self.selected;
+    accessible-checkable: true; accessible-checked: self.selected;
+    secondary-ink: Theme.muted;
+    glyph-size: self.icon == "" ? 0px : 15px;
+    background: self.primary ? (self.has-hover ? Theme.primary.brighter(0.1) : Theme.primary)
+        : self.has-hover || self.focus-visible ? Theme.raised : transparent;
+    clicked => { root.choose(root.selected ? "" : root.value); }
+}
+
 export component CheckChoice inherits Rectangle {
     in property <string> text;
     in property <bool> enabled: true;

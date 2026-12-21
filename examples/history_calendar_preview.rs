@@ -8,6 +8,8 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
 use spofify_ui::*;
 #[path = "../src/history_picker.rs"]
 mod history_picker;
+#[path = "../src/queue_view.rs"]
+mod queue_view;
 
 fn click(ui: &AppWindow, x: f32, y: f32) {
     let position = LogicalPosition::new(x, y);
@@ -127,6 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let ui = AppWindow::new()?;
     history_picker::install(&ui);
+    queue_view::install(&ui);
     ui.set_inspection_width(width as f32);
     ui.set_inspection_height(height as f32);
     ui.set_signed_in(true);
