@@ -1,7 +1,7 @@
 import { Glyph } from "icon.slint";
 import { Theme } from "theme.slint";
 
-export enum PlaylistOfflineMark { None, Saved, Pending, Downloading, Undo }
+export enum PlaylistOfflineMark { None, Saved, Pending, Downloading, Interrupted, Undo }
 export struct PlaylistListOffline { mark: PlaylistOfflineMark, percent: string, description: string }
 
 // The playlist button owns the accessible status description.
@@ -12,8 +12,9 @@ export component PlaylistListIndicator inherits Rectangle {
         width: 18px; height: self.width;
         x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
         name: root.status.mark == PlaylistOfflineMark.Undo ? "undo" : root.status.mark == PlaylistOfflineMark.Saved ? "downloaded"
+            : root.status.mark == PlaylistOfflineMark.Interrupted ? "interrupted"
             : root.status.mark == PlaylistOfflineMark.Pending ? "pending" : "↓";
-        ink: root.status.mark == PlaylistOfflineMark.Pending ? Theme.muted : Theme.primary;
+        ink: root.status.mark == PlaylistOfflineMark.Interrupted ? Theme.error : Theme.primary;
     }
     if root.status.percent != "": Text {
         width: parent.width; height: parent.height;

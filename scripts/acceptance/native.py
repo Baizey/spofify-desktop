@@ -141,18 +141,19 @@ class Window:
                 return button
         return wait(f"current section {label}", current)
 
-    def search_filter(self, selected="All"):
+    def search_filter(self, selected=None):
         def current():
             header = element_type(self.elements(), "SpotlightHeader")
             if not header:
                 return None
             children = self.subtree(header)
-            filters = {label: named(self, children, label) for label in ("All", "Tracks", "Albums", "Artists")}
-            if all(button and button.get("accessibleCheckable") and contains(header, button)
-                   and button.get("accessibleChecked", False) == (label == selected)
-                   for label, button in filters.items()):
-                return filters[selected]
-        return wait(f"Search filters with {selected} selected", current)
+            filters = {label: named(self, children, label) for label in ("Tracks", "Albums", "Artists")}
+            if not named(self, children, "All") and all(
+                    button and button.get("accessibleCheckable") and contains(header, button)
+                    and button.get("accessibleChecked", False) == (label == selected)
+                    for label, button in filters.items()):
+                return header if selected is None else filters[selected]
+        return wait(f"Search filters with {selected or 'nothing'} selected", current)
 
     def reveal_credit(self, line, label, role="Button", *, reverse=False):
         # Spotlight credits pan horizontally. Do not click a clipped link or

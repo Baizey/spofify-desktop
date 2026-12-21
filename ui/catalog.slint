@@ -1,6 +1,7 @@
 import { Action, AlbumLink, Caption, Cover, Divider, Eyebrow, Theme, TrackTitle } from "theme.slint";
 import { ArtistCredit, CreditLine, WrappingCredits } from "credits.slint";
 import { ActionCopy, OverflowMenu } from "overflow-menu.slint";
+import { PlaylistListOffline } from "playlist-list-offline.slint";
 import { Glyph } from "icon.slint";
 
 export global TrackPlayback {
@@ -280,6 +281,7 @@ export component MediaLine inherits Rectangle {
     property <bool> marked: root.current-track && root.show-playback-marker;
     property <bool> playing-track: root.marked && TrackPlayback.playing;
     in property <[string]> actions;
+    in property <PlaylistListOffline> offline-mark;
     in property <bool> quick-add-visible;
     // Empty hides the control; only ready can activate it.
     in property <string> quick-add-state;
@@ -766,6 +768,7 @@ export component MediaLine inherits Rectangle {
         }
         if root.actions.length > 0: OverflowMenu {
             x: parent.width - 37px - root.menu-inset; y: root.menu-top;
+            offline-mark: root.offline-mark;
             actions: root.actions; label: "Show actions for " + root.title; open-label: "Hide actions for " + root.title;
             item-context: root.title; context-key: root.menu-key; window-height: root.window-height;
             scroll-window-width: root.menu-scroll-window-width;

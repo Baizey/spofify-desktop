@@ -93,10 +93,10 @@ def detail_actions(window, expected, *, menu=(), optional=()):
         if label in expected:
             check(button.get("accessibleEnabled", True), f"detail action {label} is disabled")
         if label in ("Save offline", "Remove offline save"):
-            # A pending pin can be removed before its first download is committed.
+            # Selection follows intent. Availability and progress are announced separately.
             checked = button.get("accessibleChecked", False)
-            check(button.get("accessibleCheckable") and (not checked or label == "Remove offline save")
-                  and checked == (button.get("accessibleDescription") == "Saved on this device"),
+            check(button.get("accessibleCheckable") and checked == (label == "Remove offline save")
+                  and checked == bool(button.get("accessibleDescription")),
                   f"wrong accessible offline state for direct action {label}")
     assert_disjoint(list(zip(labels, buttons)))
     if "Play" in expected:
@@ -436,7 +436,8 @@ def real_playlist_offline_actions(window, ready, *, offline_mode):
     window.click(f"Open {album_label}")
     window.title(album)
     wait("album committed", lambda: any(window.matches(e, "Remove offline save") and
-         e.get("accessibleChecked") for e in window.elements()), timeout=60)
+         e.get("accessibleChecked") and e.get("accessibleDescription") == "Saved on this device"
+         for e in window.elements()), timeout=60)
     undo_removal(window, album)
     work_offline()
     window.reveal_saved_button(f"Open {album_label}")
@@ -871,7 +872,7 @@ def typed_catalog(window, width, *, capture=False, via_shortcut=False, check_com
     window.click("Back")
     if check_compact_targets:
         window.search_filter("Albums")
-        window.click("All")
+        window.click("Albums")
     search_results(window)
 
     restored_tools = toolbar_layout(window, can_go_back=True, with_picker=True)

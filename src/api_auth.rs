@@ -160,6 +160,7 @@ impl LocalGrant {
             account_id: self.credential.account_id.clone(),
             username: self.username.clone(),
             role: self.role.clone(),
+            retry_after: None,
             secrets: Arc::new(SessionSecrets {
                 owner: api.identity.clone(),
                 account_id: self.credential.account_id.clone(),
@@ -365,6 +366,7 @@ impl Api {
             account_id: summary.account_id.clone(),
             username: summary.username,
             role: summary.role,
+            retry_after: None,
             secrets: Arc::new(SessionSecrets {
                 owner: self.identity.clone(),
                 account_id: summary.account_id,

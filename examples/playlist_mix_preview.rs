@@ -295,7 +295,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     release(folder);
     assert!(edits.take().is_empty());
     ui.set_rail_order("Custom order".into());
-    let saved = point(82., 274.);
+    let saved = point(50., 274.);
     press(saved);
     release(saved);
     assert_eq!(edits.take(), [("filter".into(), "Saved".into(), "".into())]);
@@ -303,9 +303,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     hover(folder);
     release(folder);
     assert!(edits.take().is_empty());
-    let all = point(33., 274.);
-    press(all);
-    release(all);
+    press(saved);
+    release(saved);
+    assert_eq!(edits.take(), [("filter".into(), "".into(), "".into())]);
+    // The same focused control can select and clear. Tab switches facets, not sort.
+    key(Key::Space);
+    assert_eq!(edits.take(), [("filter".into(), "Saved".into(), "".into())]);
+    key(Key::Tab);
+    key(Key::Return);
+    assert_eq!(edits.take(), [("filter".into(), "Rules".into(), "".into())]);
+    key(Key::Return);
     assert_eq!(edits.take(), [("filter".into(), "".into(), "".into())]);
     let search = point(161., 235.);
     press(search);

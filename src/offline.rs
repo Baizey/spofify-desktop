@@ -567,7 +567,7 @@ impl VerifiedDownloads {
             .await
     }
 
-    async fn verified_records_with(
+    pub(crate) async fn verified_records_with(
         &self,
         ids: Option<Vec<String>>,
         open: impl FnOnce() -> Result<Option<OfflineStore>, Error> + Send + 'static,

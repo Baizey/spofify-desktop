@@ -1,6 +1,12 @@
 //! Identify transient transport failures before mapping to local, sanitized API errors.
 
-use std::{error::Error, fmt, io, time::Duration};
+use std::{
+    error::Error,
+    fmt, io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::time::Instant;
 
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -37,6 +43,31 @@ impl reqwest::dns::Resolve for SystemResolver {
 
 pub(crate) const BUSY_WAIT_BUDGET: Duration = Duration::from_secs(5);
 
+/// Shared only by reads for one collection and scheduler owner. Store the
+/// interval rather than adding an untrusted header to a finite Instant.
+#[derive(Clone, Default)]
+pub(crate) struct Cooldown(Arc<Mutex<Option<(Instant, Duration)>>>);
+
+impl Cooldown {
+    pub(crate) fn extend(&self, now: Instant, delay: Duration) {
+        let mut current = self.0.lock().unwrap();
+        if current.is_none_or(|(since, wait)| {
+            delay > wait.saturating_sub(now.saturating_duration_since(since))
+        }) {
+            *current = Some((now, delay));
+        }
+    }
+
+    pub(crate) fn remaining(&self, now: Instant) -> Duration {
+        self.0
+            .lock()
+            .unwrap()
+            .map_or(Duration::ZERO, |(since, wait)| {
+                wait.saturating_sub(now.saturating_duration_since(since))
+            })
+    }
+}
+
 /// The backoff is a floor. A server hint can extend it, but never beyond the
 /// caller's remaining budget. An unusable hint must not trigger an early retry.
 pub(crate) fn busy_retry_delay(
@@ -63,8 +94,17 @@ fn busy_delay(
     jitter_ms: u8,
 ) -> Option<Duration> {
     let backoff = Duration::from_millis(*[300, 750, 1500].get(attempt)?);
+    let hint = retry_after(headers, now)?;
+    let delay = backoff
+        .max(hint)
+        .checked_add(Duration::from_millis(jitter_ms.into()))?;
+    (delay <= remaining).then_some(delay)
+}
+
+/// Parse the server floor independently of any one request's wait budget.
+pub(crate) fn retry_after(headers: &HeaderMap, now: OffsetDateTime) -> Option<Duration> {
     let mut hints = headers.get_all(RETRY_AFTER).iter();
-    let hint = if let Some(value) = hints.next() {
+    Some(if let Some(value) = hints.next() {
         if hints.next().is_some() {
             return None;
         }
@@ -78,11 +118,7 @@ fn busy_delay(
         }
     } else {
         Duration::ZERO
-    };
-    let delay = backoff
-        .max(hint)
-        .checked_add(Duration::from_millis(jitter_ms.into()))?;
-    (delay <= remaining).then_some(delay)
+    })
 }
 
 pub(crate) fn is_transient_status(status: u16) -> bool {
@@ -163,6 +199,10 @@ mod tests {
             delay(&headers, 0, BUSY_WAIT_BUDGET),
             Some(Duration::from_millis(2024))
         );
+        assert_eq!(retry_after(&headers, now), Some(Duration::from_secs(2)));
+        headers.insert(RETRY_AFTER, "3600".parse().unwrap());
+        assert_eq!(retry_after(&headers, now), Some(Duration::from_secs(3600)));
+        assert_eq!(delay(&headers, 0, BUSY_WAIT_BUDGET), None);
         for hint in ["60", "not-a-date", "1, 2", "18446744073709551616"] {
             headers.insert(RETRY_AFTER, hint.parse().unwrap());
             assert_eq!(delay(&headers, 0, BUSY_WAIT_BUDGET), None);

@@ -16,7 +16,7 @@ export component PlaylistDetailHeader inherits Rectangle {
     in property <length> window-height;
     in property <bool> play;
     in property <bool> queue;
-    in property <bool> queue-enabled: true;
+    in property <bool> queue-enabled;
     in property <bool> add-songs;
     in property <[string]> management;
     in property <string> offline-action;
@@ -140,7 +140,7 @@ export component PlaylistDetailHeader inherits Rectangle {
             }
             if root.queue: Action {
                 enabled: root.active && root.queue-enabled;
-                text: root.narrow ? "" : "Add to queue"; icon: "queue-add"; quiet: true;
+                text: root.narrow ? "" : "Add to queue"; icon: "queue-add"; round: true;
                 accessible-label: "Add to queue"; width: root.narrow ? row.side : 144px; height: row.size;
                 click-scope: root.click-scope; clicked => { root.command("queue"); }
             }
@@ -165,7 +165,7 @@ export component PlaylistDetailHeader inherits Rectangle {
             }
             add := Action {
                 visible: root.add-songs; enabled: self.visible && root.active;
-                text: root.tight ? "" : "Add songs"; icon: "+"; accessible-label: "Add songs";
+                text: root.tight ? "" : "Add songs"; icon: "+"; round: true; accessible-label: "Add songs";
                 width: !self.visible ? 0px : root.tight ? row.side : 119px; height: row.size;
                 click-scope: root.click-scope; clicked => { root.command("add-songs"); }
             }

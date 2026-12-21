@@ -121,8 +121,18 @@ pub(super) struct Controls {
 }
 
 impl Controls {
+    // Only the shortcuts and calendar cursor use the index. Commands and scroll
+    // identity always use the date key, even as the available days change.
+    fn selected_index(&self) -> i32 {
+        self.days
+            .iter()
+            .position(|day| day.key == self.selected)
+            .map_or(-1, |index| index as i32)
+    }
+
     pub(super) fn publish(self, ui: &AppWindow) {
         let current = ui.get_history_recent_controls();
+        let selected_index = self.selected_index();
         let days = if current.days.iter().eq(self.days.iter().cloned()) {
             current.days
         } else {
@@ -131,6 +141,7 @@ impl Controls {
         ui.set_history_recent_controls(RecentControls {
             days,
             selected: self.selected.into(),
+            selected_index,
             period: self.period.into(),
             count: self.count.into(),
         });
@@ -161,6 +172,7 @@ mod tests {
         assert_eq!(all.period, "Dec 31, 2025 – Mar 3, 2026");
         assert_eq!(all.count, "4 tracks");
         assert_eq!(all.selected, "");
+        assert_eq!(all.selected_index(), -1);
         assert_eq!(all.days.len(), 3);
         assert_eq!(all.days[0].key, "2026-03-03");
         assert_eq!(all.days[0].label, "Today");
@@ -181,6 +193,7 @@ mod tests {
         assert_eq!(next.days[0].label, "Yesterday");
         assert_eq!(next.days[1].label, "Mar 2");
         assert_eq!(next.selected, "2026-03-02");
+        assert_eq!(next.selected_index(), 1);
         assert_eq!(next.period, "March 2, 2026");
         assert_eq!(next.count, "1 track");
         page.rows.pop();
@@ -207,5 +220,13 @@ mod tests {
         assert_eq!(controls.period, "Jan 1 – Apr 11, 2026");
         assert!(!recent.select("2026-01-01"));
         assert!(recent.select("2026-01-02"));
+        recent.refresh(Some(&page));
+        let active = recent.controls(start, 1);
+        assert_eq!(active.selected_index(), 99);
+        assert_eq!(active.days[99].key, "2026-01-02");
+        assert!(recent.select(""));
+        recent.refresh(Some(&page));
+        assert!(recent.filtered.is_none());
+        assert_eq!(recent.controls(start, page.rows.len()).selected_index(), -1);
     }
 }

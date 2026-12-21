@@ -313,6 +313,7 @@ pub(crate) async fn complete_pin(
     target: &PinTarget,
     progress: impl FnMut(usize, usize) + Send,
     live: impl Fn() -> Result<(), ApiError> + Send + Sync,
+    open: impl FnOnce() -> Result<OfflineStore, offline::Error> + Send + 'static,
 ) -> Result<PinSave, ApiError> {
     if access.offline {
         return Err(OFFLINE);
@@ -332,7 +333,7 @@ pub(crate) async fn complete_pin(
         error = network.changed() => Err(error),
         result = async {
             let state = fetch_manifest(access, target, &live).await?;
-            state.complete(access, progress, &live, OfflineStore::open_default).await
+            state.complete(access, progress, &live, open).await
         } => result,
     }
 }
@@ -340,14 +341,7 @@ pub(crate) async fn complete_pin(
 /// Call on a blocking worker. Check that required entries still exist under
 /// the audio directory's shared lock. Keep the guard through the pin store's
 /// commit and do not take an exclusive audio lock while holding it.
-pub(crate) fn lock_pin_members(
-    access: &Access,
-    save: &PinSave,
-) -> Result<Option<OwnedFd>, ApiError> {
-    lock_pin_members_with(access, save, OfflineStore::open_existing)
-}
-
-fn lock_pin_members_with(
+pub(crate) fn lock_pin_members_with(
     access: &Access,
     save: &PinSave,
     open: impl FnOnce() -> Result<Option<OfflineStore>, offline::Error>,
@@ -1603,8 +1597,37 @@ fn song_count(count: usize) -> String {
 }
 const AUDIO_BUSY: ApiError = error("The download store is busy. Try again shortly.");
 
-pub(crate) fn can_retry_pin(error: ApiError) -> bool {
-    error == AUDIO_BUSY || error.can_retry_offline_read()
+pub(crate) enum PinFailure {
+    Transient,
+    Backpressure,
+    Conflict,
+    Source(&'static str),
+    Stopped(Option<&'static str>),
+}
+
+/// A new playlist revision can fix missing or changed content, not a local
+/// storage failure, denial, or an exhausted request-level Retry-After budget.
+pub(crate) fn pin_failure(error: ApiError) -> PinFailure {
+    use PinFailure::*;
+    if error.expired {
+        return Stopped(None);
+    }
+    if error == AUDIO_BUSY || error.can_retry_offline_read() {
+        return Transient;
+    }
+    match error.status {
+        404 | 410 => Source("A song or collection is no longer available."),
+        // A stale manifest cursor or audio version can change independently
+        // of any observed playlist summary. Restart the fenced read, not the GET.
+        409 | 412 => Conflict,
+        429 => Backpressure,
+        _ if error == UNRECORDED || error == EMPTY => Source(error.message),
+        _ if error == audio_error(offline::Error::RecordingChanged) => Source(error.message),
+        _ if error == NO_SPACE || error == audio_error(offline::Error::Full) => {
+            Stopped(Some("Not enough space on this device."))
+        }
+        _ => Stopped(None),
+    }
 }
 
 fn audio_error(e: offline::Error) -> ApiError {
@@ -1627,7 +1650,7 @@ fn audio_error(e: offline::Error) -> ApiError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::api::{Api, Origin};
     use serde_json::{Value, json};
@@ -1642,7 +1665,7 @@ mod tests {
             "artists": [{"id": "ar", "name": "Fixture artist"}], "libraryPath": "/not/retained"})
     }
 
-    fn wire_page(
+    pub(crate) fn wire_page(
         kind: &str,
         total: usize,
         range: std::ops::Range<usize>,
@@ -1998,6 +2021,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pin_retries_only_typed_transients_not_cancellation_or_local_failures() {
+        use offline::Error::*;
+        assert!(matches!(
+            pin_failure(audio_error(Busy)),
+            PinFailure::Transient
+        ));
+        for failure in [
+            Cancelled,
+            Offline,
+            Storage,
+            Full,
+            InvalidMedia,
+            Damaged,
+            UnsupportedAudio,
+        ] {
+            let error = audio_error(failure);
+            assert_eq!(error.status, 0);
+            assert!(matches!(pin_failure(error), PinFailure::Stopped(_)));
+        }
+        assert!(matches!(pin_failure(UNRECORDED), PinFailure::Source(_)));
+    }
+
     fn pin_target(kind: Kind) -> PinTarget {
         PinTarget {
             id: "fixture".into(),
@@ -2029,6 +2075,7 @@ mod tests {
                     || {
                         if live() { Ok(()) } else { Err(CANCELLED) }
                     },
+                    || panic!("cancelled before disk admission"),
                 )
                 .await;
                 assert_eq!(pin.err(), Some(pin_error));
@@ -2175,7 +2222,12 @@ mod tests {
     }
 
     // Write the v1 audio record format directly for network-free digest tests.
-    fn install_audio(root: &std::path::Path, access: &Access, id: &str, audio: &[u8]) -> PathBuf {
+    pub(crate) fn install_audio(
+        root: &std::path::Path,
+        access: &Access,
+        id: &str,
+        audio: &[u8],
+    ) -> PathBuf {
         fn digest(bytes: &[u8]) -> String {
             ring::digest::digest(&SHA256, bytes)
                 .as_ref()

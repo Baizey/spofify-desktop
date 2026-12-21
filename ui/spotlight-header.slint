@@ -1,4 +1,4 @@
-import { Action, Caption, Divider, Eyebrow, Theme } from "theme.slint";
+import { Action, Caption, Divider, Eyebrow, FilterPill, Theme } from "theme.slint";
 import { ArtistCredit, CreditLine, CreditTarget } from "credits.slint";
 import { Copy, SpotlightCover } from "catalog.slint";
 import { OfflineButton } from "offline-button.slint";
@@ -11,6 +11,7 @@ export component SpotlightHeader inherits Rectangle {
     in property <image> artwork;
     in property <[ArtistCredit]> credits;
     in property <[string]> actions;
+    in property <bool> queue-enabled;
     in property <string> offline-action;
     in property <bool> saved;
     in property <string> offline-feedback;
@@ -52,23 +53,17 @@ export component SpotlightHeader inherits Rectangle {
             width: root.inner; height: self.text-only || root.short ? 30px : 34px;
             spacing: self.tiny ? 4px : self.text-only ? 6px : 9px;
             for choice in [
-                { key: "", label: "All", wide: 56px, medium: 46px, narrow: 32px },
                 { key: "track", label: "Tracks", wide: 102px, medium: 68px, narrow: 52px },
                 { key: "album", label: Copy.title("albums"), wide: 102px, medium: 68px, narrow: 52px },
                 { key: "artist", label: Copy.title("artists"), wide: 110px, medium: 76px, narrow: 58px },
-            ]: Action {
+            ]: FilterPill {
                 width: filters.tiny ? choice.narrow : filters.text-only ? choice.medium : choice.wide;
-                height: filters.height; round: true;
+                height: filters.height; value: choice.key; current: root.search-kind;
                 text: choice.label; label-font-size: filters.tiny ? 11px : filters.text-only ? 12px : 13px;
-                icon: filters.text-only || choice.key == "" ? "" : Copy.mark(choice.key);
-                glyph-size: self.icon == "" ? 0px : 15px;
-                enabled: root.active; click-scope: root.scope; pointer-focus-visible: false;
-                selected: root.search-kind == choice.key; primary: self.selected;
-                accessible-checkable: true; secondary-ink: Theme.muted;
-                background: self.primary ? (self.has-hover ? Theme.primary.brighter(0.1) : Theme.primary)
-                    : self.has-hover || self.focus-visible ? Theme.raised : Theme.bg;
+                icon: filters.text-only ? "" : Copy.mark(choice.key);
+                enabled: root.active; click-scope: root.scope;
                 keyboard-focus-changed(owns) => { if owns { root.focused(filters.y, filters.height); } }
-                clicked => { if !self.selected { root.filter(choice.key); } }
+                choose(kind) => { root.filter(kind); }
             }
             Caption {
                 min-width: 0px; horizontal-stretch: 1;
@@ -153,7 +148,7 @@ export component SpotlightHeader inherits Rectangle {
             width: root.stacked ? root.inner : words.width; height: root.button-height;
             alignment: start; spacing: root.compact ? 6px : 8px;
             for op in root.actions: Action {
-                enabled: root.active; click-scope: root.scope + "|" + op;
+                enabled: root.active && (op != "queue" || root.queue-enabled); click-scope: root.scope + "|" + op;
                 width: op == "play" ? (root.compact ? 78px : 94px) : (root.compact ? 132px : 154px);
                 height: buttons.height; round: true;
                 primary: op == "play"; pointer-focus-visible: false;
