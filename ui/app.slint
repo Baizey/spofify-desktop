@@ -265,6 +265,7 @@ export component AppWindow inherits Window {
     in property <int> artist-play-rows;
     in property <string> artist-play-status;
     in property <string> page-status;
+    in property <bool> track-save-feedback;
     in property <bool> page-busy;
     in property <bool> page-error;
     in property <string> catalog-request-key;
@@ -1238,7 +1239,7 @@ export component AppWindow inherits Window {
                                     clicked => { root.catalog-action(action); }
                                 }
                             }
-                            if !root.history-show-top && !root.playlist-detail && root.page-status != "": Notice { text: root.page-status; error: root.page-error; }
+                            if !root.history-show-top && !root.playlist-detail && !root.track-save-feedback && root.page-status != "": Notice { text: root.page-status; error: root.page-error; }
                             if !root.history-show-top && !root.playlist-detail && root.page-busy && root.page-status == "" && root.browse-rows.length == 0:
                                 Caption { text: "Loading…"; accessible-live-region: polite; }
                             if root.is-history && !root.history-show-top && root.browse-rows.length == 0 && !root.page-busy && !root.page-error: VerticalLayout {
@@ -1638,20 +1639,35 @@ export component AppWindow inherits Window {
                     }
                     catalog-status-lane := Rectangle {
                         property <bool> top-play-failed: root.history-show-top && root.history-ranking-ready && root.history-top-controls.play-failure != "";
-                        width: min(460px, parent.width - 2 * main.inset);
+                        property <bool> show-save: root.track-save-feedback && root.page-status != "" && !root.playlist-detail && !root.history-show-top;
+                        property <bool> show-add: root.is-search && root.search-add-status != "";
+                        property <length> available: parent.width - 2 * main.inset;
+                        property <bool> paired: self.show-save && self.show-add && self.available >= 808px;
+                        property <length> slot-width: self.paired ? (self.width - 8px) / 2 : self.width;
+                        width: min(self.paired ? 928px : 460px, self.available);
                         x: parent.width - main.inset - self.width;
                         y: parent.height - self.height;
-                        // Reserve the footer before adds start; updates and completion
-                        // never resize the viewport or cover the last row's actions.
-                        height: self.top-play-failed ? 46px : root.is-search && (root.search-add-selection.id != "" || root.search-add-status != "")
-                            ? (self.width < 400px ? 68px : 56px) : 0px;
+                        // Share the reserved add lane when idle. Keep a live bulk Cancel
+                        // reachable beside the save, or below it in narrow layouts.
+                        property <length> add-height: root.is-search && (root.search-add-selection.id != "" || self.show-add)
+                            ? (self.slot-width < 400px ? 68px : 56px) : 0px;
+                        property <length> save-height: self.show-save ? save-notice.min-height + 16px : 0px;
+                        height: self.top-play-failed ? 46px : self.show-add && !self.paired
+                            ? self.add-height + self.save-height : max(self.add-height, self.save-height);
+                        save-notice := Notice {
+                            visible: parent.show-save;
+                            x: 0px; y: parent.paired ? 0px : 8px; width: parent.slot-width;
+                            height: parent.paired ? parent.height - 8px : self.min-height;
+                            center-message: true; text: self.visible ? root.page-status : ""; error: root.page-error;
+                        }
                         if self.top-play-failed: Notice {
                             x: 0px; y: 0px; width: parent.width; height: 38px;
                             text: root.history-top-controls.play-failure; error: true;
                         }
                         SearchAddProgress {
-                            x: 0px; y: 0px; width: parent.width; height: max(0px, parent.height - 8px);
-                            visible: root.is-search && root.search-add-status != "" && !root.compact-queue-open;
+                            x: parent.width - self.width; y: parent.paired ? 0px : parent.height - parent.add-height;
+                            width: parent.slot-width; height: max(0px, parent.height - self.y - 8px);
+                            visible: parent.show-add && !root.compact-queue-open;
                             status: root.search-add-status; error: root.search-add-status-error;
                             active: root.search-add-bulk-active; scope: root.search-add-scope;
                             cancel-scope: root.search-add-bulk-scope;

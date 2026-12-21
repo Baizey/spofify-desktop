@@ -53,6 +53,7 @@ async fn track_save_outlives_page_reads_without_taking_over_search() {
     assert_eq!(b.serial, search);
     assert_eq!(b.route, Route::Search("night".into()));
     assert!(b.task.is_some() && b.busy && !b.error && b.message.is_empty());
+    assert!(b.track_feedback().is_none());
     assert!(!b.cache.get(&Route::Offline).unwrap().1);
     b.visit(Navigation::Back);
     assert_eq!(b.route, Route::Appearance);
@@ -89,8 +90,59 @@ async fn track_save_feedback_survives_catalog_demand_and_model_replacement() {
         assert_eq!(b.page_feedback(&b.page), progress);
         let result = TrackSave::wait(&mut b.track_save).await;
         b.track_saved(result);
-        assert!(b.error);
-        assert_eq!(b.message, "This item is not a saved track.");
+        assert_eq!(
+            b.page_feedback(&b.page),
+            ("This item is not a saved track.".into(), true)
+        );
+    }
+}
+
+#[tokio::test]
+async fn cached_catalog_revalidation_keeps_the_save_result_until_the_visit_or_grant_ends() {
+    for (route, outcome, expected) in [
+        (
+            Route::Search("song".into()),
+            Ok(()),
+            ("Saved on this device.".into(), false),
+        ),
+        (
+            Route::Album("source".into()),
+            Err(unavailable("Save failed.")),
+            ("Save failed.".into(), true),
+        ),
+    ] {
+        let (_hub, mut desk) = sidebar_fixture(route.clone());
+        let b = &mut desk.browser;
+        b.page = Arc::new(Page {
+            kind: route.kind().into(),
+            rows: vec![Default::default()],
+            ..Default::default()
+        });
+        b.busy = true;
+        b.silent_read = true;
+        b.task = Some(tokio::spawn(std::future::pending()));
+        let serial = b.serial;
+        send(b, Intent::Row("save".into(), 0));
+        b.track_saved(outcome);
+        assert_eq!(b.page_feedback(&b.page), expected);
+        assert!(b.task.is_some() && b.silent_read && b.busy);
+        let mut fresh = (*b.page).clone();
+        fresh.title = "Refreshed".into();
+        b.result(Delivery {
+            serial,
+            result: Update::Read(Ok(fresh), false),
+        });
+        assert_eq!(b.page.title, "Refreshed");
+        assert_eq!(b.page_feedback(&b.page), expected);
+        assert!(!b.busy && !b.error && b.task.is_none());
+        if route.is_search() {
+            b.visit(Navigation::Follow(Route::Appearance));
+        } else {
+            let mut renewed = b.access.clone().unwrap();
+            renewed.session = renewed.api.test_session();
+            b.access_changed(Some(renewed));
+        }
+        assert!(b.track_feedback().is_none());
     }
 }
 
@@ -145,7 +197,8 @@ async fn track_save_reports_failure_at_source_and_is_cancelled_with_access() {
     b.save_track(b.access.clone().unwrap(), Default::default());
     let result = TrackSave::wait(&mut b.track_save).await;
     b.track_saved(result);
-    assert!(b.error && !b.message.is_empty());
+    let (message, error) = b.page_feedback(&b.page);
+    assert!(error && !message.is_empty());
     b.track_save = Some(TrackSave {
         source: b.visit_id,
         contended_at: None,
@@ -155,7 +208,7 @@ async fn track_save_reports_failure_at_source_and_is_cancelled_with_access() {
     let handle = b.track_save.as_ref().unwrap().task.abort_handle();
     b.access_changed(None);
     tokio::task::yield_now().await;
-    assert!(handle.is_finished() && b.track_save.is_none());
+    assert!(handle.is_finished() && b.track_save.is_none() && b.track_outcome.is_none());
     assert!(!b.error && b.message.is_empty());
 }
 
@@ -177,7 +230,7 @@ async fn completing_a_save_cannot_finish_a_newer_write_or_steal_back() {
     b.writing = true;
     let result = TrackSave::wait(&mut b.track_save).await;
     b.track_saved(result);
-    assert!(b.writing && b.message.is_empty());
+    assert!(b.writing && b.message.is_empty() && b.track_outcome.is_none());
     assert_eq!(b.trail.pop(), Some(playlist));
     assert_eq!(b.trail.pop(), Some(search));
     b.cancel();
@@ -296,14 +349,14 @@ async fn nested_picker_and_search_keep_each_playlist_position_until_its_own_back
         title_origin: None,
     });
     let nested = browser.trail.top_id().unwrap();
-    assert_eq!(browser.playlist_visits[&nested], second);
+    assert_eq!(browser.playlist_visits[&nested].position, second);
     browser.visit(Navigation::Back);
     assert_eq!(browser.route, b);
     assert!(!browser.playlist_visits.contains_key(&nested));
     browser.visit(Navigation::Back);
     assert_eq!(browser.route, search);
     assert_eq!(browser.trail.top_id(), Some(origin));
-    assert_eq!(browser.playlist_visits[&origin], first);
+    assert_eq!(browser.playlist_visits[&origin].position, first);
     assert!(browser.add_songs_visits.contains(&origin));
     browser.visit(Navigation::Back);
     assert_eq!(browser.route, a);
@@ -480,9 +533,95 @@ fn only_in_flight_token_creation_holds_account_navigation() {
 }
 
 #[test]
-fn back_from_global_search_restores_the_current_filter_and_position_not_the_prior_visit() {
+fn deep_catalog_save_notices_render_above_the_dock_without_moving_rows() {
     let (screen, ui) = Headless::open();
-    let rows = ModelRc::new(VecModel::from(
+    crate::spotlight::install(&ui);
+    let cancelled = Rc::new(Cell::new(false));
+    let rec = cancelled.clone();
+    ui.on_cancel_search_bulk(move || rec.set(true));
+    ui.set_browse_rows(ModelRc::new(VecModel::from(
+        (0..150)
+            .map(|i| BrowseRow {
+                kind: "track".into(),
+                title: format!("Song {i}").into(),
+                track_id: i.to_string().into(),
+                playable: true,
+                actions: strings(vec!["save"]),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>(),
+    )));
+    for (kind, width, dock) in [
+        ("album", 1280, 100),
+        ("search", 1120, 100),
+        ("search", 740, 149),
+    ] {
+        let search = kind == "search";
+        let add_status = if search { "Adding 5 of 20" } else { "" };
+        screen.0.set_size(PhysicalSize::new(width, 780));
+        ui.set_page_key(format!("{kind}-{width}").into());
+        ui.set_page_kind(kind.into());
+        ui.set_query(if search { "song" } else { "" }.into());
+        ui.set_track_save_feedback(false);
+        ui.set_page_status(Default::default());
+        ui.set_search_add_status(add_status.into());
+        ui.set_search_add_bulk_active(search);
+        screen.settle();
+        screen.0.dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(480., 420.),
+            delta_x: 0.,
+            delta_y: -3100.,
+        });
+        screen.settle();
+        let y = ui.get_catalog_scroll_y();
+        assert!(y < -2000.);
+        ui.set_track_save_feedback(true);
+        let capture = |message: &str, error| {
+            ui.set_page_status(message.into());
+            ui.set_page_error(error);
+            screen.settle();
+            assert_eq!(ui.get_catalog_scroll_y(), y);
+            ui.window().take_snapshot().unwrap()
+        };
+        for (before, after, error) in [
+            (
+                "Saving audio on this device…",
+                "Saved on this device.",
+                false,
+            ),
+            (
+                "A track is already being saved.",
+                "The download was interrupted.",
+                true,
+            ),
+        ] {
+            let before = capture(before, error);
+            let after = capture(after, error);
+            // Ignore the independently blinking caret in the Search toolbar.
+            let changed = before
+                .as_slice()
+                .chunks_exact(width as usize)
+                .zip(after.as_slice().chunks_exact(width as usize))
+                .enumerate()
+                .skip(65)
+                .filter_map(|(y, (a, b))| (a != b).then_some(y))
+                .collect::<Vec<_>>();
+            assert!(changed.len() >= 5, "{kind} {width}: status offscreen");
+            assert!(
+                changed
+                    .iter()
+                    .all(|row| (780 - dock - 120..780 - dock).contains(row))
+            );
+        }
+        if search {
+            screen.click(width as f32 - 70., (780 - dock - 32) as f32);
+            assert!(cancelled.replace(false), "bulk Cancel at {width}px");
+        }
+    }
+}
+
+fn filterable_rows() -> ModelRc<BrowseRow> {
+    ModelRc::new(VecModel::from(
         (0..200)
             .map(|i| BrowseRow {
                 kind: "track".into(),
@@ -491,7 +630,66 @@ fn back_from_global_search_restores_the_current_filter_and_position_not_the_prio
                 ..Default::default()
             })
             .collect::<Vec<_>>(),
-    ));
+    ))
+}
+
+#[tokio::test]
+async fn saved_playlist_back_uses_only_its_exact_local_alias_after_losing_connectivity() {
+    let playlist = Route::Playlist("mix".into());
+    let (_hub, mut desk) = sidebar_fixture(playlist.clone());
+    let b = &mut desk.browser;
+    let access = b.access.clone().unwrap();
+    let saved = Route::SavedCollection(crate::collections::playlist_key(&access, "mix").unwrap());
+    let other = Route::SavedCollection(crate::collections::playlist_key(&access, "other").unwrap());
+    b.saved_origin = Some(saved.clone());
+    let departure = PlaylistPosition {
+        key: page_key(&playlist, Some(&b.page_keys)).into(),
+        finding: true,
+        query: "moon".into(),
+        y: -1800.,
+        row: -1,
+        ..Default::default()
+    };
+    b.playlist_position = Some(departure.clone());
+    b.visit(Navigation::Follow(Route::Search(Default::default())));
+    let entry = b.trail.top_id().unwrap();
+    let visit = &b.playlist_visits[&entry];
+    assert_eq!(
+        visit.clone().restore(&saved, false, &b.page_keys),
+        departure
+    );
+    assert_eq!(visit.clone().restore(&other, true, &b.page_keys), departure);
+    access.session.set_offline(true);
+    b.access_changed(Some(Access {
+        offline: true,
+        ..access
+    }));
+    let visit = b.playlist_visits[&entry].clone();
+    b.visit(Navigation::Back);
+    assert_eq!(b.route, saved);
+    let local = visit.restore(&b.route, b.access.as_ref().unwrap().local(), &b.page_keys);
+    let key = page_key(&b.route, Some(&b.page_keys));
+    assert_eq!(local.key, key);
+    b.cancel();
+    let (screen, ui) = Headless::open();
+    ui.set_page_key("search".into());
+    screen.settle();
+    ui.set_playlist_position(local);
+    ui.set_page_kind("saved-collection".into());
+    ui.set_page_key(key.into());
+    ui.set_page_busy(true);
+    screen.settle();
+    ui.set_browse_rows(filterable_rows());
+    ui.set_page_busy(false);
+    screen.settle();
+    assert_eq!(ui.get_playlist_matches().row_data(0), Some(0));
+    assert_eq!(ui.get_catalog_scroll_y(), departure.y);
+}
+
+#[test]
+fn back_from_global_search_restores_the_current_filter_and_position_not_the_prior_visit() {
+    let (screen, ui) = Headless::open();
+    let rows = filterable_rows();
     ui.set_page_kind("playlist-manual".into());
     ui.set_page_key("mix".into());
     ui.set_page_title("Mix".into());

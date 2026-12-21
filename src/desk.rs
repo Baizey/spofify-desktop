@@ -357,6 +357,25 @@ impl QuickProjection {
     }
 }
 
+#[derive(Clone)]
+struct PlaylistVisit {
+    position: PlaylistPosition,
+    // Only the Saved entry that actually opened this online playlist is an alias.
+    saved_origin: Option<Route>,
+}
+
+impl PlaylistVisit {
+    fn restore(mut self, next: &Route, local: bool, keys: &RandomState) -> PlaylistPosition {
+        if local
+            && matches!(next, Route::SavedCollection(_))
+            && self.saved_origin.as_ref() == Some(next)
+        {
+            self.position.key = page_key(next, Some(keys)).into();
+        }
+        self.position
+    }
+}
+
 struct CatalogVisit {
     page: Option<Arc<Page>>,
     position: CatalogPosition,
@@ -771,7 +790,7 @@ struct Browser {
     catalog_visits: HashMap<u64, CatalogVisit>,
     catalog_position: Option<CatalogPosition>,
     catalog_restore: Option<CatalogPosition>,
-    playlist_visits: HashMap<u64, PlaylistPosition>,
+    playlist_visits: HashMap<u64, PlaylistVisit>,
     playlist_position: Option<PlaylistPosition>,
     title_visits: HashMap<u64, TitleOrigin>,
     title_restore: Option<TitleOrigin>,
@@ -800,6 +819,8 @@ struct Browser {
     layout_version: u64,
     writing: bool,
     track_save: Option<TrackSave>,
+    // A successful background read replaces the page, not the result of a user write.
+    track_outcome: Option<(String, bool)>,
     deferred_search: Option<(Input, watch::Receiver<u64>)>,
     message: String,
     error: bool,
@@ -1535,6 +1556,7 @@ impl Browser {
             layout_version: 0,
             writing: false,
             track_save: None,
+            track_outcome: None,
             deferred_search: None,
             message: String::new(),
             error: false,
@@ -1546,6 +1568,7 @@ impl Browser {
 
     fn cancel(&mut self) {
         self.rail_play = None;
+        self.track_outcome = None;
         if let Some(task) = self.task.take() {
             task.abort();
         }
@@ -1810,18 +1833,23 @@ impl Browser {
         }
     }
 
+    fn track_feedback(&self) -> Option<(&str, bool)> {
+        if self.writing || self.saving_from_rail() || self.error {
+            return None;
+        }
+        if let Some(save) = &self.track_save {
+            return save.feedback(self.visit_id);
+        }
+        let (text, failed) = self.track_outcome.as_ref()?;
+        self.message.is_empty().then_some((text, *failed))
+    }
+
     fn page_feedback(&self, page: &Page) -> (String, bool) {
         let error = self.error || (self.message.is_empty() && page.playlist_evaluation_failed);
         if self.saving_from_rail() && !self.error {
             ("Preparing offline save…".into(), error)
-        } else if !self.writing
-            && !self.error
-            && let Some((text, contention)) = self
-                .track_save
-                .as_ref()
-                .and_then(|save| save.feedback(self.visit_id))
-        {
-            (text.into(), error || contention)
+        } else if let Some((text, failed)) = self.track_feedback() {
+            (text.into(), error || failed)
         } else if self.message.is_empty() {
             (page.status.clone(), error)
         } else {
@@ -1902,6 +1930,7 @@ impl Browser {
             p.title.clone()
         };
         let (message, error) = self.page_feedback(&p);
+        let track_save_feedback = self.track_feedback().is_some();
         let playlist_offline_state = playlist_detail_offline(&route, &p, pin.page(&route));
         let (playlist_metadata, playlist_description) =
             if matches!(route, Route::Playlist(_) | Route::SavedCollection(_)) {
@@ -2039,6 +2068,7 @@ impl Browser {
             ui.set_artist_play_rows(p.artist_play_rows as i32);
             ui.set_artist_play_status(p.artist_play_status.as_str().into());
             ui.set_page_status(message.into());
+            ui.set_track_save_feedback(track_save_feedback);
             ui.set_page_busy(busy);
             ui.set_page_error(error);
             ui.set_account_actions_available(!offline && personal_actions);
@@ -2371,7 +2401,8 @@ impl Browser {
         let a = self.access.as_ref().unwrap();
         let offline = a.offline;
         if old.offline != offline || !old.session.same_grant(&a.session) {
-            if self.track_save.take().is_some() && old.offline == offline {
+            let had_outcome = self.track_outcome.take().is_some();
+            if (self.track_save.take().is_some() || had_outcome) && old.offline == offline {
                 self.render(false);
             }
             self.discard_deferred_search();
@@ -2520,6 +2551,7 @@ impl Browser {
     }
 
     fn personal_sent(&mut self, before: Status, effect: Effect) {
+        self.track_outcome = None;
         self.pending = Some(Pending {
             effect,
             before,
@@ -2928,7 +2960,7 @@ impl Browser {
             next = self.route.clone();
         }
         let changed = next != self.route || origin != self.saved_origin;
-        self.saved_origin = origin;
+        let saved_origin = std::mem::replace(&mut self.saved_origin, origin);
         self.row_editor = None;
         if changed {
             self.visit_id = self.visit_id.wrapping_add(1);
@@ -2959,7 +2991,13 @@ impl Browser {
                 && let Some(position) = self.playlist_position.take()
                 && position.key == page_key(&self.route, Some(&self.page_keys))
             {
-                self.playlist_visits.insert(entry, position);
+                self.playlist_visits.insert(
+                    entry,
+                    PlaylistVisit {
+                        position,
+                        saved_origin,
+                    },
+                );
             }
             if self.route.catalog_continuity()
                 && !self.page.rows.is_empty()
@@ -2978,7 +3016,15 @@ impl Browser {
         let return_entry =
             previous_top.filter(|id| back || (follow && !self.trail.contains_id(*id)));
         let returned = return_entry.and_then(|id| self.catalog_visits.remove(&id));
-        let playlist_return = return_entry.and_then(|id| self.playlist_visits.remove(&id));
+        let playlist_return = return_entry
+            .and_then(|id| self.playlist_visits.remove(&id))
+            .map(|visit| {
+                visit.restore(
+                    &next,
+                    self.access.as_ref().is_some_and(Access::local),
+                    &self.page_keys,
+                )
+            });
         if let Some(id) = return_entry {
             self.title_restore = self.title_visits.remove(&id);
             self.add_songs_restore = self.add_songs_visits.remove(&id);
@@ -3907,6 +3953,7 @@ impl Browser {
         let network = access.session.network_changes();
         let mode = *network.borrow();
         let epoch = self.epoch.clone();
+        self.track_outcome = None;
         self.track_save = Some(TrackSave {
             source: self.visit_id,
             contended_at: None,
@@ -3949,9 +3996,11 @@ impl Browser {
         } else if save.feedback(self.visit_id).is_some() {
             // A second attempt on another page only owns the temporary busy notice.
             if save.source == self.visit_id {
-                self.error = result.is_err();
-                self.message =
-                    result.map_or_else(|e| readable(&e), |()| "Saved on this device.".into());
+                self.message.clear();
+                self.track_outcome = Some(match result {
+                    Ok(()) => ("Saved on this device.".into(), false),
+                    Err(e) => (readable(&e), true),
+                });
             }
             self.render(false);
         }
