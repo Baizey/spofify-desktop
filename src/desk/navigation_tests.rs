@@ -219,6 +219,59 @@ impl Headless {
 }
 
 #[test]
+fn offline_button_removes_wanted_pins_even_before_completion_and_undo_is_distinct() {
+    use playlist_pins::{Phase, Status};
+    let (screen, ui) = Headless::open();
+    let summary = super::tests::editable_playlist();
+    let detail = pages::personal_playlist(&summary, None, &[]);
+    let route = Route::Playlist(summary.id.clone());
+    ui.set_rest_available(true);
+    ui.set_page_kind("playlist-manual".into());
+    ui.set_page_key(summary.id.as_str().into());
+    ui.set_active_playlist(summary.id.as_str().into());
+    ui.set_page_title("Mix".into());
+    ui.set_playlist_metadata("12 songs".into());
+    let action = Rc::new(Cell::new(SharedString::default()));
+    let received = action.clone();
+    ui.on_page_action(move |op, _| received.set(op));
+    let activate = |pin: Option<&Status>, expected: &str| {
+        ui.set_playlist_actions(playlist_detail_actions(
+            &route,
+            &detail,
+            PinState::of(pin),
+            true,
+        ));
+        ui.set_playlist_offline_state(playlist_detail_offline(&route, &detail, pin));
+        screen.settle();
+        screen.click(520., 272.);
+        assert_eq!(action.take(), expected);
+    };
+    activate(None, "pin-playlist");
+    for phase in [
+        Phase::Pending,
+        Phase::Downloading {
+            verified: 9,
+            total: 12,
+        },
+        Phase::Retry,
+        Phase::Saved,
+    ] {
+        for committed in [false, true] {
+            if phase == Phase::Saved && !committed {
+                continue;
+            }
+            let pin = Status::fixture(phase, committed, None);
+            activate(Some(&pin), "unpin-playlist");
+            assert_eq!(ui.get_playlist_offline_state().saved, committed);
+        }
+    }
+    let mut removed = Status::fixture(Phase::Saved, true, None);
+    removed.wanted = false;
+    removed.undo_token = Some("removed".into());
+    activate(Some(&removed), "undo-pin");
+}
+
+#[test]
 fn only_in_flight_token_creation_holds_account_navigation() {
     let (screen, ui) = Headless::open();
     ui.set_rest_available(true);

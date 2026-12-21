@@ -1603,8 +1603,34 @@ fn song_count(count: usize) -> String {
 }
 const AUDIO_BUSY: ApiError = error("The download store is busy. Try again shortly.");
 
-pub(crate) fn can_retry_pin(error: ApiError) -> bool {
-    error == AUDIO_BUSY || error.can_retry_offline_read()
+pub(crate) enum PinFailure {
+    Transient,
+    Backpressure,
+    Source(&'static str),
+    Stopped(Option<&'static str>),
+}
+
+/// A new playlist revision can fix missing or changed content, not a local
+/// storage failure, denial, or an exhausted request-level Retry-After budget.
+pub(crate) fn pin_failure(error: ApiError) -> PinFailure {
+    use PinFailure::*;
+    if error.expired {
+        return Stopped(None);
+    }
+    if error == AUDIO_BUSY || error.can_retry_offline_read() {
+        return Transient;
+    }
+    match error.status {
+        404 | 410 => Source("A song or collection is no longer available."),
+        409 | 412 => Source("The collection or its audio changed."),
+        429 => Backpressure,
+        _ if error == UNRECORDED || error == EMPTY => Source(error.message),
+        _ if error == audio_error(offline::Error::RecordingChanged) => Source(error.message),
+        _ if error == NO_SPACE || error == audio_error(offline::Error::Full) => {
+            Stopped(Some("Not enough space on this device."))
+        }
+        _ => Stopped(None),
+    }
 }
 
 fn audio_error(e: offline::Error) -> ApiError {
@@ -1996,6 +2022,29 @@ mod tests {
             assert!(keys.insert(pin_key(&access, kind, id).unwrap()));
             assert_eq!(pin_key(&access, kind, ".."), Err(UNSUPPORTED));
         }
+    }
+
+    #[test]
+    fn pin_retries_only_typed_transients_not_cancellation_or_local_failures() {
+        use offline::Error::*;
+        assert!(matches!(
+            pin_failure(audio_error(Busy)),
+            PinFailure::Transient
+        ));
+        for failure in [
+            Cancelled,
+            Offline,
+            Storage,
+            Full,
+            InvalidMedia,
+            Damaged,
+            UnsupportedAudio,
+        ] {
+            let error = audio_error(failure);
+            assert_eq!(error.status, 0);
+            assert!(matches!(pin_failure(error), PinFailure::Stopped(_)));
+        }
+        assert!(matches!(pin_failure(UNRECORDED), PinFailure::Source(_)));
     }
 
     fn pin_target(kind: Kind) -> PinTarget {

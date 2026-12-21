@@ -20,7 +20,7 @@ use tokio::{
 
 use crate::{
     api::ApiError,
-    collections::{self, Kind},
+    collections::{self, Kind, PinFailure},
     desk::Access,
     personal_bridge::Link,
     playlist_pin_store::{CHANGED, Change, Record, Store, Target, fingerprint},
@@ -28,6 +28,8 @@ use crate::{
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_PIN_ATTEMPTS: u8 = 3;
+const FIRST_RECONCILE: Duration = Duration::from_secs(60);
+const MAX_RECONCILE: Duration = Duration::from_secs(15 * 60);
 const STALE: ApiError = error("The account or connection changed.");
 const OFFLINE: ApiError = error("Saving offline requires a connection.");
 const DETAIL_CHANGED: ApiError = error("This playlist is still updating.");
@@ -78,13 +80,13 @@ impl Status {
             (_, _) if !self.wanted => "Not saved on this device".into(),
             (Phase::Saved, _) => "Saved on this device".into(),
             (Phase::Pending, true) => "Saved · Refresh pending".into(),
-            (Phase::Retry, true) => format!("Saved · {}", self.hint.unwrap_or("Refresh pending")),
+            (Phase::Retry, true) => format!("Saved · {}", self.detail_feedback()),
             (Phase::Downloading { total: 0, .. }, true) => "Saved · Refreshing".into(),
             (Phase::Downloading { verified, total }, true) => {
                 format!("Saved · Refreshing {verified} of {total}")
             }
             (Phase::Pending, false) => "Waiting to download".into(),
-            (Phase::Retry, false) => self.hint.unwrap_or("Waiting to retry").into(),
+            (Phase::Retry, false) => self.detail_feedback(),
             (Phase::Downloading { total: 0, .. }, false) => "Downloading".into(),
             (Phase::Downloading { verified, total }, false) => {
                 format!("Downloading · {verified} of {total}")
@@ -100,14 +102,17 @@ impl Status {
             (Phase::Saved, _) => String::new(),
             (Phase::Pending, true) => "Refresh pending".into(),
             (Phase::Pending, false) => "Waiting to download".into(),
-            (Phase::Retry, committed) => self
-                .hint
-                .unwrap_or(if committed {
-                    "Refresh pending"
+            (Phase::Retry, committed) => {
+                let state = if committed {
+                    "Refresh interrupted"
                 } else {
-                    "Waiting to retry"
-                })
-                .into(),
+                    "Download interrupted"
+                };
+                match self.hint {
+                    Some(reason) => format!("{state} · {reason}"),
+                    None => state.into(),
+                }
+            }
             (Phase::Downloading { verified, total }, committed) => {
                 let verb = if committed {
                     "Refreshing"
@@ -149,20 +154,6 @@ impl Status {
             hint,
         }
     }
-}
-
-fn retry_feedback(error: ApiError, retrying: bool) -> (Phase, Option<&'static str>) {
-    let hint = if retrying {
-        Some(error.message)
-    } else {
-        Some(match error.status {
-            404 => "A song or collection is no longer available.",
-            409 => "The collection or its audio changed.",
-            429 => "The server is busy.",
-            _ => "Download interrupted",
-        })
-    };
-    (Phase::Retry, hint)
 }
 
 #[derive(Clone)]
@@ -466,20 +457,46 @@ type Fingerprint = [u8; 32];
 struct Stored {
     intent: Record,
     committed: Option<Fingerprint>,
+    revision: Option<u64>,
 }
 
 impl From<Record> for Stored {
     fn from(mut intent: Record) -> Self {
-        let committed = intent.committed.take().as_ref().map(fingerprint);
-        Self { intent, committed }
+        let snapshot = intent.committed.take();
+        let revision = snapshot
+            .as_ref()
+            .and_then(|m| m.provenance.as_ref())
+            .map(|p| p.revision);
+        Self {
+            intent,
+            committed: snapshot.as_ref().map(fingerprint),
+            revision,
+        }
     }
+}
+
+#[derive(Clone, Copy)]
+struct Source {
+    revision: u64,
+    ready: bool,
+    available: Option<u64>,
+}
+
+#[derive(PartialEq, Eq)]
+enum Schedule {
+    Active,
+    Cooldown { since: Instant, delay: Duration },
+    AwaitSource,
+    Stopped,
 }
 
 struct Entry {
     status: Status,
     intent: Arc<Record>,
     backoff: Backoff,
-    stopped: bool,
+    schedule: Schedule,
+    bursts: u8,
+    source: Option<Source>,
     // Only a pin first discovered by scanning may be removed by a request
     // submitted before the controller had a token for it.
     discovered: bool,
@@ -488,18 +505,95 @@ struct Entry {
 
 impl Entry {
     fn scheduled(&self) -> bool {
-        self.status.wanted && !self.stopped && self.status.phase != Phase::Saved
+        self.status.wanted
+            && matches!(self.schedule, Schedule::Active | Schedule::Cooldown { .. })
+            && self.status.phase != Phase::Saved
     }
 
-    fn failed(&mut self, now: Instant, error: ApiError) {
-        let retrying =
-            collections::can_retry_pin(error) && self.backoff.failures < MAX_PIN_ATTEMPTS - 1;
-        if retrying {
-            self.backoff.fail(now);
+    fn deadline(&self, now: Instant) -> Option<Instant> {
+        if let Schedule::Cooldown { since, delay } = self.schedule {
+            // Avoid overflowing Instant on an untrusted, arbitrarily long header.
+            // Recheck the clock, not the server, for exceptional delays.
+            let remaining = delay.saturating_sub(now.saturating_duration_since(since));
+            Some(now + remaining.min(Duration::from_secs(86_400)))
         } else {
-            self.stopped = true;
+            self.backoff.due
         }
-        (self.status.phase, self.status.hint) = retry_feedback(error, retrying);
+    }
+
+    fn failed(&mut self, now: Instant, error: ApiError, retry_after: Option<Duration>) {
+        self.status.phase = Phase::Retry;
+        self.status.hint = match collections::pin_failure(error) {
+            PinFailure::Transient
+                if retry_after.is_none() && self.backoff.failures < MAX_PIN_ATTEMPTS - 1 =>
+            {
+                self.backoff.fail(now);
+                Some("Will resume automatically")
+            }
+            PinFailure::Transient | PinFailure::Backpressure => {
+                // A burst is finite, but its exhaustion doesn't discard the subscription.
+                let delay = (FIRST_RECONCILE * (1 << self.bursts.min(4))).min(MAX_RECONCILE);
+                self.bursts = self.bursts.saturating_add(1);
+                self.backoff = Backoff::default();
+                if error.status == 429 || retry_after.is_some() {
+                    // The individual GET has already spent its busy budget.
+                    self.schedule = Schedule::Cooldown {
+                        since: now,
+                        delay: delay.max(retry_after.unwrap_or_default()),
+                    };
+                    Some("Server busy · Will resume automatically")
+                } else {
+                    self.backoff.due = Some(now + delay);
+                    Some("Will resume automatically")
+                }
+            }
+            PinFailure::Source(reason) => {
+                self.schedule = Schedule::AwaitSource;
+                Some(reason)
+            }
+            PinFailure::Stopped(reason) => {
+                self.schedule = Schedule::Stopped;
+                reason
+            }
+        };
+    }
+
+    fn resume_reconciliation(&mut self) {
+        // A real offline → online transition may wake an idle subscription,
+        // never reset an in-progress burst or a request-level cooldown.
+        if self.scheduled() && self.bursts > 0 && self.backoff.failures == 0 {
+            self.backoff.due = None;
+        }
+    }
+
+    fn observe(&mut self, source: Source) {
+        if !self.status.wanted || self.schedule == Schedule::Stopped {
+            return;
+        }
+        // Leave the attempt's basis intact. Recheck after it settles so an
+        // edit arriving during a transfer cannot be swallowed by publication.
+        if let Some(old) = self.source {
+            if matches!(self.status.phase, Phase::Downloading { .. })
+                || source.revision < old.revision
+            {
+                return;
+            }
+            let changed = source.revision > old.revision
+                || !old.ready
+                || old.available.is_some() && source.available != old.available;
+            if source.ready && changed {
+                if self.schedule == Schedule::AwaitSource || self.status.phase == Phase::Saved {
+                    self.schedule = Schedule::Active;
+                    self.status.phase = Phase::Pending;
+                    self.status.hint = None;
+                    self.backoff = Backoff::default();
+                    self.bursts = 0;
+                } else {
+                    self.resume_reconciliation();
+                }
+            }
+        }
+        self.source = Some(source);
     }
 }
 
@@ -518,7 +612,7 @@ impl Rows {
     fn ready(&self, now: Instant) -> Option<String> {
         self.entries
             .iter()
-            .filter(|(_, e)| e.scheduled() && e.backoff.ready(now))
+            .filter(|(_, e)| e.scheduled() && e.deadline(now).is_none_or(|due| due <= now))
             .min_by_key(|(_, e)| e.turn)
             .map(|(key, _)| key.clone())
     }
@@ -527,7 +621,7 @@ impl Rows {
         self.entries
             .values()
             .filter(|e| e.scheduled())
-            .filter_map(|e| e.backoff.due)
+            .filter_map(|e| e.deadline(Instant::now()))
             .min()
     }
 
@@ -538,7 +632,7 @@ impl Rows {
         let elapsed = UNIX_EPOCH.elapsed().ok()?;
         self.entries
             .values()
-            .filter(|entry| !entry.stopped)
+            .filter(|entry| entry.schedule != Schedule::Stopped)
             .filter_map(|entry| {
                 let until = entry.intent.undo_until?;
                 let due = now + Duration::from_millis(until).saturating_sub(elapsed);
@@ -579,7 +673,15 @@ impl Rows {
         self.update(record, false);
     }
 
-    fn update(&mut self, Stored { intent, committed }: Stored, discovered: bool) {
+    fn update(
+        &mut self,
+        Stored {
+            intent,
+            committed,
+            revision,
+        }: Stored,
+        discovered: bool,
+    ) {
         let has_committed = committed.is_some();
         let key = intent.key.clone();
         let status = Status {
@@ -615,7 +717,13 @@ impl Rows {
                 status,
                 intent: Arc::new(intent),
                 backoff: Backoff::default(),
-                stopped: false,
+                schedule: Schedule::Active,
+                bursts: 0,
+                source: revision.map(|revision| Source {
+                    revision,
+                    ready: true,
+                    available: None,
+                }),
                 discovered,
                 turn: 0,
             },
@@ -666,6 +774,7 @@ enum AttemptResult {
     Reload, // Intent or committed snapshot changed outside this attempt.
     Retry {
         error: ApiError,
+        retry_after: Option<Duration>,
         reload: bool,
     },
 }
@@ -692,7 +801,8 @@ impl Attempt {
         let work = job.clone();
         let token = cancelled.clone();
         let run = Box::pin(async move {
-            let online = scope.access.clone();
+            let mut online = scope.access.clone();
+            let retry_after = online.session.observe_backpressure();
             let live: Live = Arc::new(move || {
                 if token.load(Ordering::Acquire) {
                     return Err(STALE);
@@ -702,6 +812,7 @@ impl Attempt {
             if let Err(error) = live() {
                 return AttemptResult::Retry {
                     error,
+                    retry_after: None,
                     reload: false,
                 };
             }
@@ -711,6 +822,7 @@ impl Attempt {
                     Err(error) => {
                         return AttemptResult::Retry {
                             error,
+                            retry_after: retry_after.get().copied(),
                             reload: false,
                         };
                     }
@@ -734,6 +846,7 @@ impl Attempt {
                 Ok(None) => AttemptResult::Reload,
                 Err(error) => AttemptResult::Retry {
                     error,
+                    retry_after: None,
                     reload: true,
                 },
             }
@@ -772,7 +885,7 @@ enum StorageResult {
 
 enum Event {
     Access,
-    Reconnect(u64),
+    Personal,
     Command(Option<Command>),
     Storage(StorageResult),
     Attempt(AttemptResult),
@@ -803,24 +916,13 @@ async fn network_changed(scope: Option<&Scope>) {
     }
 }
 
-async fn reconnected(scope: Option<&Scope>, last: Option<u64>) -> u64 {
-    let Some(scope) = scope.filter(|scope| !scope.offline()) else {
-        return pending().await;
-    };
-    let personal = &scope.access.personal;
-    let mut changes = personal.changes();
-    loop {
-        let generation = personal.read(|status, _| {
-            (status.epoch == scope.access.epoch && status.link == Link::Ready)
-                .then_some(status.generation)
-        });
-        if let Some(generation) = generation.filter(|generation| Some(*generation) != last) {
-            return generation;
-        }
-        if changes.changed().await.is_err() {
-            return pending().await;
-        }
+async fn personal_changed(changes: &mut Option<watch::Receiver<u64>>) {
+    if let Some(changes) = changes
+        && changes.changed().await.is_ok()
+    {
+        return;
     }
+    pending().await
 }
 
 async fn run(
@@ -839,6 +941,7 @@ async fn run(
     let mut load = false;
     let mut load_backoff = Backoff::default();
     let mut connection = None;
+    let mut personal = None;
     let mut refresh_on_ready = false;
     let mut receive = true;
 
@@ -868,6 +971,11 @@ async fn run(
             if same_owner {
                 rows.interrupt();
                 refresh_on_ready = next.as_ref().is_some_and(|s| !s.offline());
+                if refresh_on_ready && scope.as_ref().is_some_and(Scope::offline) {
+                    for entry in rows.entries.values_mut() {
+                        entry.resume_reconciliation();
+                    }
+                }
             } else {
                 rows = Rows::default();
                 refresh_on_ready = false;
@@ -877,6 +985,11 @@ async fn run(
             load = scope.is_some();
             load_backoff = Backoff::default();
             connection = None;
+            personal = scope.as_ref().filter(|s| !s.offline()).map(|s| {
+                let mut changes = s.access.personal.changes();
+                changes.mark_changed();
+                changes
+            });
         }
         let now = Instant::now();
         let mut wake = None;
@@ -908,6 +1021,7 @@ async fn run(
                     if let Some(key) = rows.ready(now) {
                         rows.requeue(&key);
                         let entry = rows.entries.get_mut(&key).unwrap();
+                        entry.schedule = Schedule::Active;
                         entry.status.phase = Phase::Downloading {
                             verified: 0,
                             total: 0,
@@ -976,7 +1090,7 @@ async fn run(
             _ = network_changed(scope.as_ref()) => Event::Access,
             cmd = commands.recv(), if storage.is_none() && receive => Event::Command(cmd),
             result = poll(storage.as_mut()) => Event::Storage(result),
-            generation = reconnected(scope.as_ref(), connection) => Event::Reconnect(generation),
+            _ = personal_changed(&mut personal) => Event::Personal,
             _ = wait_until(sample) => Event::Sample,
             result = poll(attempt.as_mut().map(|work| &mut work.run)) => Event::Attempt(result),
             _ = wait_until(wake) => Event::Wake,
@@ -984,16 +1098,34 @@ async fn run(
         let now = Instant::now();
         match event {
             Event::Access | Event::Wake => {}
-            Event::Reconnect(generation) => {
-                // Refresh successful saved pins on reconnect. An unrelated
-                // socket reconnect cannot reset an HTTP retry budget or bypass
-                // a server cooldown, including for pins with retained membership.
-                let refresh = std::mem::take(&mut refresh_on_ready) || connection.is_some();
-                connection = Some(generation);
-                if refresh {
-                    rows.refresh_saved();
-                }
-                load_backoff = Backoff::default();
+            Event::Personal => {
+                let access = &scope.as_ref().unwrap().access;
+                access.personal.read(|status, replica| {
+                    if status.epoch != access.epoch || status.link != Link::Ready {
+                        return;
+                    }
+                    if connection != Some(status.generation) {
+                        // Socket churn alone must not restart a failed HTTP request.
+                        if std::mem::take(&mut refresh_on_ready) || connection.is_some() {
+                            rows.refresh_saved();
+                        }
+                        connection = Some(status.generation);
+                        load_backoff = Backoff::default();
+                    }
+                    for entry in rows.entries.values_mut() {
+                        let target = &entry.intent.target;
+                        if let Some(kind) = target.kind.playlist()
+                            && let Some(p) =
+                                replica.live_summary(&target.id).filter(|p| p.kind == kind)
+                        {
+                            entry.observe(Source {
+                                revision: p.revision,
+                                ready: p.evaluation_ready(),
+                                available: p.available_count,
+                            });
+                        }
+                    }
+                });
             }
             Event::Command(None) => receive = false,
             Event::Command(Some(Command {
@@ -1073,6 +1205,9 @@ async fn run(
                     match result {
                         Ok(records) => {
                             rows.replace(records);
+                            if let Some(rx) = &mut personal {
+                                rx.mark_changed();
+                            }
                             load = false;
                             load_backoff = Backoff::default();
                         }
@@ -1104,7 +1239,9 @@ async fn run(
                                 entry.status.phase = Phase::Pending;
                             }
                             entry.backoff.fail(now);
-                            entry.stopped = entry.backoff.failures >= MAX_PIN_ATTEMPTS;
+                            if entry.backoff.failures >= MAX_PIN_ATTEMPTS {
+                                entry.schedule = Schedule::Stopped;
+                            }
                         }
                     }
                 }
@@ -1141,6 +1278,9 @@ async fn run(
                         });
                         if !superseded {
                             rows.put(stored);
+                            if let Some(rx) = &mut personal {
+                                rx.mark_changed();
+                            }
                             rows.project(Some(captured.access.epoch), &view);
                         }
                     }
@@ -1154,6 +1294,9 @@ async fn run(
                     && let Some(entry) = rows.entries.get_mut(&work.job.key)
                     && Arc::ptr_eq(&entry.intent, &work.job)
                 {
+                    if let Some(rx) = &mut personal {
+                        rx.mark_changed();
+                    }
                     match result {
                         AttemptResult::Saved { committed, token } => {
                             entry.discovered = false;
@@ -1163,14 +1306,19 @@ async fn run(
                             entry.status.has_committed = true;
                             entry.status.phase = Phase::Saved;
                             entry.backoff = Backoff::default();
+                            entry.bursts = 0;
                         }
                         AttemptResult::Reload => {
                             entry.status.phase = Phase::Pending;
                             entry.backoff.fail(now);
                             load = true;
                         }
-                        AttemptResult::Retry { error, reload } => {
-                            entry.failed(now, error);
+                        AttemptResult::Retry {
+                            error,
+                            retry_after,
+                            reload,
+                        } => {
+                            entry.failed(now, error, retry_after);
                             load |= reload;
                         }
                     }
@@ -1225,18 +1373,44 @@ mod tests {
     }
 
     #[test]
-    fn exhausted_http_backpressure_does_not_restart_the_whole_pin() {
-        let mut rows = Rows::default();
-        rows.put(pending_record("a").into());
+    fn exhausted_http_backpressure_waits_for_reconciliation_and_the_full_server_floor() {
         let now = Instant::now();
-        let busy = ApiError {
-            status: 429,
-            ..error("The server is temporarily busy.")
-        };
-        rows.entries.get_mut("a").unwrap().failed(now, busy);
-        assert_eq!(rows.ready(now), None);
-        assert_eq!(rows.due(), None);
-        assert_eq!(rows.entries["a"].status.phase, Phase::Retry);
+        for (status, wait, expected) in [
+            (429, None, 60),
+            (429, Some(3), 60),
+            (429, Some(3600), 3600),
+            (503, Some(3600), 3600),
+        ] {
+            let mut rows = Rows::default();
+            rows.put(pending_record("a").into());
+            let entry = rows.entries.get_mut("a").unwrap();
+            let source = Source {
+                revision: 1,
+                ready: true,
+                available: Some(1),
+            };
+            entry.observe(source);
+            entry.failed(
+                now,
+                ApiError {
+                    status,
+                    ..UNAVAILABLE
+                },
+                wait.map(Duration::from_secs),
+            );
+            entry.observe(Source {
+                revision: 2,
+                ..source
+            });
+            entry.resume_reconciliation();
+            rows.refresh_saved();
+            rows.replace(vec![pending_record("a").into()]);
+            let due = now + Duration::from_secs(expected);
+            assert_eq!(rows.due(), Some(due));
+            assert_eq!(rows.ready(due - Duration::from_millis(1)), None);
+            assert_eq!(rows.entries["a"].status.phase, Phase::Retry);
+            assert_eq!(rows.ready(due).as_deref(), Some("a"));
+        }
     }
 
     #[test]
@@ -1251,7 +1425,10 @@ mod tests {
             status: 503,
             ..UNAVAILABLE
         };
-        rows.entries.get_mut("a").unwrap().failed(now, temporary);
+        rows.entries
+            .get_mut("a")
+            .unwrap()
+            .failed(now, temporary, None);
         assert_eq!(rows.ready(now).as_deref(), Some("b"));
         rows.entries.get_mut("b").unwrap().status.phase = Phase::Saved;
         let first = now + Duration::from_secs(2);
@@ -1262,18 +1439,34 @@ mod tests {
         rows.entries.get_mut("b").unwrap().status.phase = Phase::Saved;
         assert_eq!(rows.ready(now), None);
         assert_eq!(rows.ready(first).as_deref(), Some("a"));
-        rows.entries.get_mut("a").unwrap().failed(first, temporary);
+        rows.entries
+            .get_mut("a")
+            .unwrap()
+            .failed(first, temporary, None);
         let second = first + Duration::from_secs(4);
         assert_eq!(rows.due(), Some(second));
         assert_eq!(rows.ready(second).as_deref(), Some("a"));
-        rows.entries.get_mut("a").unwrap().failed(second, temporary);
-        assert_eq!(rows.due(), None);
-        assert_eq!(rows.ready(second + Duration::from_secs(1000)), None);
-        assert_eq!(rows.entries["a"].status.phase, Phase::Retry);
+        let mut now = second;
+        for pause in [60, 120, 240, 480, 900, 900] {
+            for delay in [pause, 2, 4] {
+                rows.entries
+                    .get_mut("a")
+                    .unwrap()
+                    .failed(now, temporary, None);
+                assert_eq!(rows.entries["a"].status.phase, Phase::Retry);
+                assert!(rows.entries["a"].status.wanted);
+                now += Duration::from_secs(delay);
+                rows.refresh_saved();
+                rows.entries.get_mut("b").unwrap().status.phase = Phase::Saved;
+                assert_eq!(rows.due(), Some(now));
+                assert_eq!(rows.ready(now - Duration::from_millis(1)), None);
+                assert_eq!(rows.ready(now).as_deref(), Some("a"));
+            }
+        }
     }
 
     #[test]
-    fn permanent_failure_stops_until_a_new_intent() {
+    fn permanent_failure_stops_until_a_new_intent_or_relevant_source_change() {
         let now = Instant::now();
         let mut rows = Rows::default();
         let mut intent = pending_record("a");
@@ -1282,7 +1475,10 @@ mod tests {
             status: 404,
             ..UNAVAILABLE
         };
-        rows.entries.get_mut("a").unwrap().failed(now, missing);
+        rows.entries
+            .get_mut("a")
+            .unwrap()
+            .failed(now, missing, None);
         assert_eq!(rows.ready(now), None);
         assert_eq!(rows.due(), None);
         rows.interrupt();
@@ -1290,6 +1486,45 @@ mod tests {
         rows.replace(vec![intent.clone().into()]);
         rows.put(intent.clone().into());
         assert_eq!(rows.ready(now), None);
+        let entry = rows.entries.get_mut("a").unwrap();
+        let same = Source {
+            revision: 3,
+            ready: true,
+            available: Some(1),
+        };
+        entry.observe(same);
+        entry.observe(same);
+        entry.observe(Source {
+            revision: 2,
+            ..same
+        });
+        entry.observe(Source {
+            revision: 4,
+            ready: false,
+            ..same
+        });
+        assert!(!entry.scheduled());
+        entry.observe(Source {
+            revision: 4,
+            ..same
+        });
+        assert!(entry.scheduled());
+        for status in [401, 403, 0] {
+            entry.failed(
+                now,
+                ApiError {
+                    status,
+                    ..UNAVAILABLE
+                },
+                None,
+            );
+            entry.observe(Source {
+                revision: 5,
+                ..same
+            });
+            entry.resume_reconciliation();
+            assert!(!entry.scheduled());
+        }
         intent.token = "repinned".into();
         rows.put(intent.into());
         assert_eq!(rows.ready(now).as_deref(), Some("a"));
@@ -1310,7 +1545,7 @@ mod tests {
         status.hint = Some("The library is temporarily unavailable.");
         assert_eq!(
             status.detail_feedback(),
-            "The library is temporarily unavailable."
+            "Download interrupted · The library is temporarily unavailable."
         );
         status.has_committed = true;
         status.phase = Phase::Saved;
@@ -1362,12 +1597,18 @@ mod tests {
         rows.project(Some(3), &tx);
         assert_eq!(view.borrow().revision, revision);
         let a = rows.entries.get_mut("a").unwrap();
-        (a.status.phase, a.status.hint) =
-            retry_feedback(error("A track is not saved on this device."), true);
+        a.failed(
+            Instant::now(),
+            ApiError {
+                status: 503,
+                ..UNAVAILABLE
+            },
+            None,
+        );
         rows.project(Some(3), &tx);
         assert_eq!(
             view.borrow().records["a"].label(),
-            "Saved · A track is not saved on this device."
+            "Saved · Refresh interrupted · Will resume automatically"
         );
         assert!(view.borrow().records["a"].has_committed);
         assert_eq!(view.borrow().revision, revision);
@@ -1403,6 +1644,214 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn manifest_cooldown_survives_reconnect_then_only_relevant_source_changes_rearm_absence()
+    {
+        use crate::{
+            api::tests::Wire,
+            personal::{PersonalUpdate, Snapshot},
+            personal_bridge::PersonalHub,
+        };
+        let root = Fixture::new();
+        let wire = Wire::new(vec![
+            b"HTTP/1.1 429 Busy\r\nRetry-After: 3600\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 404 Missing\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 403 Denied\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ]);
+        let api = Arc::new(wire.api());
+        let hub = PersonalHub::default();
+        let online = Access {
+            epoch: 7,
+            session: api.test_session(),
+            api,
+            offline: false,
+            personal: hub.access(),
+        };
+        let playlist = |revision| {
+            serde_json::from_value(serde_json::json!({
+                "id":"mix", "name":"Mix", "description":"", "kind":"manual", "countState":"exact",
+                "trackCount":1,"availableCount":1,"capabilities":{"editMetadata":true,"editEntries":true,
+                "editDefinition":false,"play":true,"copyToManual":false,"delete":true,"addTracks":true},
+                "revision":revision,"createdAt":"2026-08-03T00:00:00Z","updatedAt":"2026-08-03T00:00:00Z"
+            })).unwrap()
+        };
+        let ready = |generation, revision| {
+            hub.begin(online.epoch, generation);
+            hub.receive(
+                online.epoch,
+                generation,
+                PersonalUpdate::Snapshot(Snapshot {
+                    playlists: vec![playlist(revision)],
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        };
+        ready(1, 1);
+        let (_access, rx) = watch::channel(Some(online.clone()));
+        let path = root.0.clone();
+        let open: Open = Arc::new(move |access| Store::open(&path, access));
+        let (controller, mut view) =
+            start_with(rx, Arc::new(online.epoch.into()), open, Arc::new(transfer));
+        controller.set(&online, target("mix"), true).await.unwrap();
+        let interrupted = |v: &View| {
+            v.records
+                .values()
+                .any(|s| s.wanted && s.phase == Phase::Retry)
+        };
+        timeout(Duration::from_secs(3), view.wait_for(interrupted))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wire.request_count(), 1);
+        tokio::time::pause();
+        ready(2, 2);
+        tokio::time::advance(Duration::from_secs(3599)).await;
+        tokio::task::yield_now().await;
+        assert!(!view.has_changed().unwrap());
+        assert_eq!(wire.request_count(), 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        timeout(
+            Duration::from_secs(3),
+            view.wait_for(|v| {
+                v.records
+                    .values()
+                    .any(|s| s.label().contains("no longer available"))
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(wire.request_count(), 2);
+        ready(3, 2);
+        tokio::task::yield_now().await;
+        assert!(!view.has_changed().unwrap());
+        hub.receive(
+            online.epoch,
+            3,
+            PersonalUpdate::Change(crate::personal::Change {
+                playlist: Some(playlist(3)),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        timeout(
+            Duration::from_secs(3),
+            view.wait_for(|v| interrupted(v) && v.records.values().all(|s| s.hint.is_none())),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(wire.request_count(), 3);
+        ready(5, 4);
+        tokio::task::yield_now().await;
+        assert!(!view.has_changed().unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn subscription_recovers_after_exhaustion_and_sleeps_offline_until_reconnected() {
+        let root = Fixture::new();
+        let api = Arc::new(Api::new(Origin::parse("https://music.invalid").unwrap()).unwrap());
+        let online = Access {
+            epoch: 7,
+            session: api.test_session(),
+            api,
+            offline: false,
+            personal: Default::default(),
+        };
+        let (access, rx) = watch::channel(Some(online.clone()));
+        let path = root.0.clone();
+        let open: Open = Arc::new(move |access| Store::open(&path, access));
+        let store = open(&online).unwrap();
+        let (started, mut attempts) = mpsc::unbounded_channel();
+        let fake: Transfer = Arc::new(move |_, target, _, live| {
+            let started = started.clone();
+            Box::pin(async move {
+                live()?;
+                let (finish, result) = oneshot::channel();
+                assert!(started.send((target.id, finish)).is_ok());
+                result.await.unwrap()
+            })
+        });
+        let (controller, mut view) = start_with(rx, Arc::new(online.epoch.into()), open, fake);
+        let pin = target("mix");
+        let key = collections::pin_key(&online, pin.kind, &pin.id).unwrap();
+        let phase = |phase| {
+            let key = &key;
+            move |v: &View| v.records.get(key).is_some_and(|s| s.phase == phase)
+        };
+        controller.set(&online, pin.clone(), true).await.unwrap();
+        let temporary = ApiError {
+            status: 503,
+            ..UNAVAILABLE
+        };
+        for delay in [2, 4, 60, 2, 4] {
+            let (id, finish) = attempts.recv().await.unwrap();
+            assert_eq!(id, pin.id);
+            assert!(finish.send(Err(temporary)).is_ok());
+            view.wait_for(phase(Phase::Retry)).await.unwrap();
+            assert!(
+                view.borrow().records[&key].wanted && !view.borrow().records[&key].has_committed
+            );
+            tokio::time::advance(Duration::from_secs(delay) - Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+            assert!(attempts.try_recv().is_err());
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        let (_, finish) = attempts.recv().await.unwrap();
+        assert!(finish.send(Err(temporary)).is_ok());
+        view.wait_for(phase(Phase::Retry)).await.unwrap();
+        online.session.set_offline(true);
+        access.send_replace(Some(Access {
+            offline: true,
+            ..online.clone()
+        }));
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        tokio::task::yield_now().await;
+        assert!(attempts.try_recv().is_err());
+        online.session.set_offline(false);
+        access.send_replace(Some(online.clone()));
+        let (_, finish) = timeout(Duration::from_secs(1), attempts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let membership = Membership {
+            title: "Recovered".into(),
+            tracks: vec![],
+            provenance: Some(Provenance {
+                revision: 1,
+                occurrence_ids: vec![],
+            }),
+        };
+        assert!(
+            finish
+                .send(Ok(collections::PinSave {
+                    membership: membership.clone(),
+                    verified_ids: vec![]
+                }))
+                .is_ok()
+        );
+        view.wait_for(phase(Phase::Saved)).await.unwrap();
+        assert_eq!(
+            store.get(&online, &key).unwrap().unwrap().committed,
+            Some(membership)
+        );
+
+        let other = target("cancel");
+        controller.set(&online, other.clone(), true).await.unwrap();
+        let (id, finish) = attempts.recv().await.unwrap();
+        assert_eq!(id, other.id);
+        assert!(finish.send(Err(temporary)).is_ok());
+        view.wait_for(|v| v.records.values().any(|s| s.phase == Phase::Retry))
+            .await
+            .unwrap();
+        controller.set(&online, other, false).await.unwrap();
+        tokio::time::advance(MAX_RECONCILE * 2).await;
+        tokio::task::yield_now().await;
+        assert!(attempts.try_recv().is_err());
     }
 
     #[tokio::test]

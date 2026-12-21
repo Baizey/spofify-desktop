@@ -1309,7 +1309,7 @@ fn playlist_list_offline(status: Option<&playlist_pins::Status>) -> PlaylistList
         _ if status.has_committed => (PlaylistOfflineMark::Saved, String::new()),
         Phase::Saved => (PlaylistOfflineMark::Saved, String::new()),
         Phase::Pending => (PlaylistOfflineMark::Pending, String::new()),
-        Phase::Retry => (PlaylistOfflineMark::None, String::new()),
+        Phase::Retry => (PlaylistOfflineMark::Interrupted, String::new()),
         Phase::Downloading { verified, total } => (
             PlaylistOfflineMark::Downloading,
             if total == 0 {
@@ -1319,20 +1319,10 @@ fn playlist_list_offline(status: Option<&playlist_pins::Status>) -> PlaylistList
             },
         ),
     };
-    let description = match status.phase {
-        Phase::Retry if status.has_committed => {
-            format!(
-                "Saved · Offline refresh interrupted: {}",
-                status.detail_feedback()
-            )
-        }
-        Phase::Retry => format!("Offline download interrupted: {}", status.detail_feedback()),
-        _ => status.label(),
-    };
     PlaylistListOffline {
         mark,
         percent: percent.into(),
-        description: description.into(),
+        description: status.label().into(),
     }
 }
 
@@ -1346,22 +1336,27 @@ fn playlist_detail_offline(
     let saved_snapshot = matches!(route, Route::SavedCollection(_))
         && page.kind == "saved-collection"
         && page.total.is_some();
+    // A durable Saved page can load before the worker's first projection.
+    let waiting = matches!(route, Route::SavedCollection(_))
+        && page.saved_pin.is_some()
+        && !saved_snapshot
+        && page.snapshot_undo.is_none()
+        && pin.is_none();
+    let indicator = if waiting {
+        PlaylistListOffline {
+            mark: PlaylistOfflineMark::Pending,
+            description: "Waiting to download".into(),
+            ..Default::default()
+        }
+    } else {
+        playlist_list_offline(pin)
+    };
     PlaylistOfflineState {
-        indicator: playlist_list_offline(pin),
         saved: page.snapshot_undo.is_none()
             && PinState::of(pin) != PinState::Undo
             && (saved_snapshot || pin.is_some_and(|status| status.has_committed)),
         feedback: pin.map_or_else(
-            || {
-                if matches!(route, Route::SavedCollection(_))
-                    && page.saved_pin.is_some()
-                    && !saved_snapshot
-                {
-                    "Waiting to download".into()
-                } else {
-                    Default::default()
-                }
-            },
+            || indicator.description.clone(),
             |status| {
                 if matches!(route, Route::Album(_) | Route::Artist(_))
                     && status.phase != playlist_pins::Phase::Retry
@@ -1372,6 +1367,7 @@ fn playlist_detail_offline(
                 }
             },
         ),
+        indicator,
     }
 }
 
@@ -2040,7 +2036,7 @@ impl Browser {
                                 PinState::of(status),
                             )),
                             occurrence_key: playlist_occurrence_key(r, &route).as_ref().into(),
-                            playlist_pinned: PinState::of(status) == PinState::Pinned,
+                            offline_mark: playlist_list_offline(status),
                             can_open: if matches!(route, Route::Picker(_)) {
                                 !offline && personal_actions
                             } else {
@@ -2200,15 +2196,17 @@ impl Browser {
                 .filter_map(|(i, row)| {
                     let (old, new) = (prev.row(row), next.row(row));
                     let actions = (PinState::of(old) != PinState::of(new)).then(|| {
-                        let pinned = PinState::of(new);
-                        (
-                            row_actions(&self.page, row, offline, personal_actions, pinned),
-                            pinned,
+                        row_actions(
+                            &self.page,
+                            row,
+                            offline,
+                            personal_actions,
+                            PinState::of(new),
                         )
                     });
                     let copy = pin_subtitle(row, new);
                     (actions.is_some() || pin_subtitle(row, old) != copy)
-                        .then_some((i, copy, actions))
+                        .then(|| (i, copy, playlist_list_offline(new), actions))
                 })
                 .collect()
         } else {
@@ -2223,12 +2221,12 @@ impl Browser {
                     return;
                 }
                 let rows = ui.get_browse_rows();
-                for (index, subtitle, actions) in changes {
+                for (index, subtitle, offline_mark, actions) in changes {
                     if let Some(mut row) = rows.row_data(index) {
                         row.subtitle = subtitle;
-                        if let Some((actions, pinned)) = actions {
+                        row.offline_mark = offline_mark;
+                        if let Some(actions) = actions {
                             row.actions = strings(actions);
-                            row.playlist_pinned = pinned == PinState::Pinned;
                         }
                         rows.set_row_data(index, row);
                     }
@@ -4630,7 +4628,12 @@ mod tests {
                 committed,
                 Some("A track is not saved on this device."),
             );
-            assert_eq!(interrupted.mark, expected(PlaylistOfflineMark::None));
+            assert_eq!(interrupted.mark, expected(PlaylistOfflineMark::Interrupted));
+            assert!(interrupted.description.contains(if committed {
+                "Refresh interrupted"
+            } else {
+                "Download interrupted"
+            }));
             assert!(interrupted.percent.is_empty());
             assert!(interrupted.description.contains("A track is not saved"));
             assert_ne!(interrupted.description, saved.description);
@@ -5481,7 +5484,7 @@ mod tests {
         assert!(row_actions(&p, &r, true, true, PinState::Absent).is_empty());
     }
 
-    fn editable_playlist() -> crate::api::library::PlaylistSummary {
+    pub(super) fn editable_playlist() -> crate::api::library::PlaylistSummary {
         use crate::api::library::{
             CountState, EvaluationState, PlaylistCapabilities, PlaylistKind, PlaylistSummary,
         };
@@ -6512,7 +6515,9 @@ mod tests {
         };
         let pending = playlist_detail_offline(&route, &page, None);
         assert!(!pending.saved);
+        assert_eq!(pending.indicator.mark, PlaylistOfflineMark::Pending);
         assert_eq!(pending.feedback, "Waiting to download");
+        assert_eq!(pending.indicator.description, pending.feedback);
         assert_eq!(pages::playlist_detail_copy(&page).0, "Rule playlist");
         page.total = Some(3);
         page.subtitle = "Rule playlist · 2 of 3 songs".into();

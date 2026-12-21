@@ -545,13 +545,18 @@ class Review(View):
         try:
             self.window.click("Save offline")
             wait("held " + kind, lambda: self.wire.matches("catalog-held", kind=kind + "s"), 4)
+            toggle = self.find("Remove offline save")
+            check(toggle.get("accessibleCheckable") and toggle.get("accessibleChecked")
+                  and toggle.get("accessibleDescription", "").startswith(("Waiting to download", "Downloading")),
+                  f"{kind} must be selected but not saved while its first manifest is held")
             self.nav("History")
             self.wire.record("navigated-during-save", kind=kind)
         finally:
             self.wire.release_catalog.set()
         self.open_detail(title, saved=True)
         wait("committed " + kind, lambda: any(self.window.matches(e, "Remove offline save") and
-             e.get("accessibleChecked") for e in self.window.elements()), 10)
+             e.get("accessibleChecked") and e.get("accessibleDescription") == "Saved on this device"
+             for e in self.window.elements()), 10)
         self.frame(kind + "-committed")
 
     def offline_undo(self, title, tag):
@@ -567,7 +572,8 @@ class Review(View):
         self.song_face(1, TITLES[0])
         self.window.click("Undo removal")
         wait("restored " + title, lambda: any(self.window.matches(e, "Remove offline save") and
-             e.get("accessibleChecked") for e in self.window.elements()), 4)
+             e.get("accessibleChecked") and e.get("accessibleDescription") == "Saved on this device"
+             for e in self.window.elements()), 4)
         self.song_face(1, TITLES[0])
         self.frame(tag + "-restored")
 

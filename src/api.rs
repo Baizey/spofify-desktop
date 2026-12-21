@@ -7,7 +7,7 @@ use std::{
     fmt,
     future::Future,
     net::IpAddr,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -84,8 +84,8 @@ impl ApiError {
     }
 
     pub(crate) fn can_retry_offline_read(self) -> bool {
-        // Authenticated GET already retries 429 at request scope. A returned
-        // 429 can mean Retry-After exceeded its budget; don't start it again.
+        // 429 already exhausted the authenticated GET budget. Only the pin
+        // scheduler may reconcile later, respecting the server's wait floor.
         !self.expired && self.can_retry_restore()
     }
 
@@ -240,9 +240,19 @@ pub struct Session {
     pub username: String,
     pub role: String,
     secrets: Arc<SessionSecrets>,
+    retry_after: Option<Arc<OnceLock<Duration>>>,
 }
 
 impl Session {
+    /// Observe the first terminal backpressure response only on this transfer's
+    /// private clone. Nested manifest, bundle and audio reads share the slot,
+    /// but other operations on the same credentials cannot overwrite it.
+    pub(crate) fn observe_backpressure(&mut self) -> Arc<OnceLock<Duration>> {
+        let slot = Arc::new(OnceLock::new());
+        self.retry_after = Some(slot.clone());
+        slot
+    }
+
     /// Whether the network credential is past its deadline or has been revoked.
     /// Local playback and storage must use `can_access_local` instead.
     pub fn is_expired(&self) -> bool {
@@ -646,6 +656,7 @@ impl Api {
             account_id: account_id.into(),
             username: "synthetic".into(),
             role: "admin".into(),
+            retry_after: None,
             secrets: Arc::new(SessionSecrets {
                 owner: self.identity.clone(),
                 account_id: account_id.into(),
@@ -1569,21 +1580,28 @@ impl Api {
                 let wake = tokio::time::Instant::now() + delay;
                 if offline_headers
                     .as_ref()
-                    .is_some_and(|headers| wake > headers.deadline)
+                    .is_none_or(|headers| wake <= headers.deadline)
                 {
-                    return Err(Self::response_error(status.as_u16(), login));
+                    // Do not drain an untrusted error body, or hold the response across the wait.
+                    drop(response);
+                    tokio::select! {
+                        biased;
+                        error = fence.changed() => return Err(error),
+                        _ = tokio::time::sleep_until(wake) => (),
+                    }
+                    request = next;
+                    remaining -= delay;
+                    attempt += 1;
+                    continue;
                 }
-                // Do not drain an untrusted error body, or hold the response across the wait.
-                drop(response);
-                tokio::select! {
-                    biased;
-                    error = fence.changed() => return Err(error),
-                    _ = tokio::time::sleep_until(wake) => (),
-                }
-                request = next;
-                remaining -= delay;
-                attempt += 1;
-                continue;
+            }
+            if matches!(status.as_u16(), 429 | 503)
+                && let Some(slot) = session.and_then(|s| s.retry_after.as_ref())
+                && let Some(delay) =
+                    crate::api_transport::retry_after(response.headers(), OffsetDateTime::now_utc())
+                && !delay.is_zero()
+            {
+                let _ = slot.set(delay);
             }
             return Err(Self::response_error(status.as_u16(), login));
         }
@@ -2865,7 +2883,15 @@ pub(crate) mod tests {
         let session = api.test_session();
         for retryable in [true, false] {
             let error = failure(api.offline_manifest(&session, "track").await);
+            assert_eq!(error.status, 0);
             assert_eq!(error.can_retry_offline_read(), retryable);
+            assert_eq!(
+                matches!(
+                    crate::collections::pin_failure(error),
+                    crate::collections::PinFailure::Transient
+                ),
+                retryable
+            );
         }
         assert_eq!(wire.recorded().len(), 2);
     }
@@ -3223,7 +3249,11 @@ pub(crate) mod tests {
             "Sign-in is temporarily unavailable."
         );
         assert_eq!(failure(api.account_upgrade(&session).await).status, 429);
-        let busy = failure(api.offline_manifest(&session, "track").await);
+        let mut transfer = session.clone();
+        let wait = transfer.observe_backpressure();
+        let busy = failure(api.offline_manifest(&transfer, "track").await);
+        assert_eq!(wait.get(), Some(&Duration::from_secs(60)));
+        assert!(session.retry_after.is_none());
         assert_eq!(busy.status, 429);
         assert_eq!(busy.message, "The server is temporarily busy.");
         let requests = wire.recorded();

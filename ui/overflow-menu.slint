@@ -1,4 +1,5 @@
 import { Action, Theme } from "theme.slint";
+import { PlaylistListIndicator, PlaylistListOffline, PlaylistOfflineMark } from "playlist-list-offline.slint";
 
 export global ActionCopy {
     public pure function label(action: string) -> string {
@@ -14,7 +15,7 @@ export global ActionCopy {
             : action == "order" ? "Edit order" : action == "reorder" ? "Reorder" : action == "undo-layout" ? "Undo sidebar change" : action;
     }
     public pure function mark(action: string) -> string {
-        return action == "undo-pin" ? "undo" : action == "play" ? "▶" : action == "queue" ? "≡" : action == "add" ? "+" : action == "save" || self.offline-toggle(action) ? "↓"
+        return action == "undo-pin" ? "undo" : action == "unpin-playlist" ? "−" : action == "play" ? "▶" : action == "queue" ? "≡" : action == "add" ? "+" : action == "save" || self.offline-toggle(action) ? "↓"
             : action == "new-folder" || action == "subfolder" ? "folder"
             : action == "reorder" || action == "order" ? "≡" : action == "rename-folder" || action == "rename" ? "rename" : action == "undo-layout" ? "←"
             : action == "remove" || action == "delete" || action == "dissolve" ? "−"
@@ -33,6 +34,7 @@ export component OverflowMenu inherits Rectangle {
     in property <[string]> actions;
     in property <string> text;
     in property <string> checked-action;
+    in property <PlaylistListOffline> offline-mark;
     in property <bool> accent;
     in property <string> label: "More actions";
     in property <string> open-label: label;
@@ -73,7 +75,7 @@ export component OverflowMenu inherits Rectangle {
     horizontal-stretch: 0;
     vertical-stretch: 0;
     forward-focus: trigger;
-    property <length> menu-width: 244px;
+    property <length> menu-width: root.offline-mark.mark == PlaylistOfflineMark.None ? 244px : 256px;
     property <length> item-height: 37px;
     property <length> anchor-y: self.absolute-position.y;
     property <bool> wheel-scroll: scroll-window-width > 0px && window-height > 0px;
@@ -159,18 +161,24 @@ export component OverflowMenu inherits Rectangle {
                         y: parent.height - self.height; width: parent.width;
                         height: root.item-height; min-width: 0px;
                         text: ActionCopy.label(op); icon: ActionCopy.mark(op);
+                        label-end-inset: op == "unpin-playlist" ? 40px : 4px;
                         leading: true; quiet: true;
                         keyboard-focusable: false;
                         selected: menu.highlighted == i;
                         border-width: self.selected && keys.has-focus ? 2px : 0px;
                         border-color: Theme.tertiary;
                         accessible-label: self.text + (root.item-context == "" ? "" : " · " + root.item-context);
+                        accessible-description: op == "unpin-playlist" ? root.offline-mark.description : "";
                         accessible-checkable: root.checked-action != "" || (ActionCopy.offline-toggle(op) && op != "undo-pin");
                         accessible-checked: op == root.checked-action || op == "unpin-playlist";
                         changed has-hover => { if self.has-hover { menu.highlighted = i; } }
                         clicked => { menu.choose(op); }
                     }
-                    if op == root.checked-action || op == "unpin-playlist": Text {
+                    if op == "unpin-playlist": PlaylistListIndicator {
+                        x: parent.width - self.width - 4px; y: parent.height - self.height;
+                        width: 36px; height: root.item-height; status: root.offline-mark;
+                    }
+                    if op == root.checked-action: Text {
                         x: parent.width - 27px; y: parent.height - root.item-height;
                         width: 20px; height: root.item-height;
                         text: "✓"; color: Theme.primary; vertical-alignment: center;

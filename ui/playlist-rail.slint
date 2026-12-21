@@ -250,6 +250,7 @@ component PlaylistLeaf inherits TouchArea {
         width: root.dense ? 26px : 32px; height: self.width; beside-row: true;
         reveal-trigger: root.has-hover || root.focused-by-key || play.has-focus;
         label: "Actions for " + root.entry.title; item-context: root.entry.title;
+        offline-mark: root.entry.offline;
         context-key: root.identity; actions: root.enabled && !root.organizing ? root.entry.actions : [];
         window-height: root.window-height;
         focused => { root.focused(); }
