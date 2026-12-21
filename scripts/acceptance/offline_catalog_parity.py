@@ -18,13 +18,14 @@ button lives. To test a currently focused playlist and Search too, build
 import argparse
 from collections import Counter
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 from pathlib import Path
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, gettempdir
@@ -64,6 +65,7 @@ def name_filter(label):
 class Frame:
     png: bytes
     geometry: dict
+    raster: tuple[bytes, int, int] | None = field(default=None, init=False, repr=False, compare=False)
 
 
 class StaleNativeElement(RuntimeError):
@@ -331,8 +333,24 @@ class Review(View):
         self.event(frame=tag, sha256=sha256(png).hexdigest(), boxes=geometry)
         return Frame(png, geometry)
 
+    def crop(self, frame, box):
+        # A comparison measures many labels and glyphs on the same captured
+        # PNG. Decode it once, never sharing pixels across captures.
+        scale = self.window.properties["scaleFactor"]
+        x, y, right, bottom = (round(value * scale) for value in box)
+        check(right > x and bottom > y, f"invalid screenshot crop {box}")
+        if frame.raster is None:
+            check(len(frame.png) >= 24 and frame.png[12:16] == b"IHDR", "missing screenshot dimensions")
+            width, height = struct.unpack_from("!II", frame.png, 16)
+            frame.raster = self.rgb(frame.png, (0, 0, width / scale, height / scale))
+        rgb, width, height = frame.raster
+        check(0 <= x < right <= width and 0 <= y < bottom <= height, f"incorrect crop dimensions for {box}")
+        pixels = b"".join(rgb[3 * (row * width + x):3 * (row * width + right)] for row in range(y, bottom))
+        check(len(pixels) == (right - x) * (bottom - y) * 3, f"incorrect crop dimensions for {box}")
+        return pixels, right - x, bottom - y
+
     def ink(self, frame, box):
-        rgb, width, height = self.rgb(frame.png, box)
+        rgb, width, height = self.crop(frame, box)
         points = [(i % width, i // width) for i in range(width * height)
                   if max(rgb[3*i:3*i+3]) > 158 and sum(rgb[3*i:3*i+3]) > 345]
         if not points:
@@ -342,7 +360,7 @@ class Review(View):
         return (x + min(xs), y + min(ys), x + max(xs), y + max(ys))
 
     def optical_center(self, frame, box):
-        rgb, width, height = self.rgb(frame.png, box)
+        rgb, width, height = self.crop(frame, box)
         pixels = [rgb[i:i+3] for i in range(0, len(rgb), 3)]
         background = Counter(pixels).most_common(1)[0][0]
         marks = [(i % width, i // width) for i, color in enumerate(pixels)
