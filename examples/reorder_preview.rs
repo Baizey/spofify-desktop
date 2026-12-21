@@ -2,13 +2,13 @@
 //! dispatch on an owned display, but no network, audio, login or user data.
 use slint::platform::{Key, PointerEventButton::Left, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model, ModelRc, SharedString, Timer};
+use spofify_ui::*;
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
 };
-slint::include_modules!();
 
 #[path = "../src/playlist_view.rs"]
 mod playlist_view;

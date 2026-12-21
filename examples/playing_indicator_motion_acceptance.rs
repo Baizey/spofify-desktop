@@ -17,7 +17,7 @@ use slint::{
 };
 use std::{cell::RefCell, os::unix::fs::DirBuilderExt, rc::Rc, time::Duration};
 
-slint::include_modules!();
+use spofify_ui::*;
 #[path = "../src/spotlight.rs"]
 mod spotlight;
 

@@ -5,7 +5,7 @@ use slint::{
 };
 use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
 
-slint::include_modules!();
+use spofify_ui::*;
 #[path = "../src/history_picker.rs"]
 mod history_picker;
 

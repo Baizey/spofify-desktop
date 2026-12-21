@@ -3,7 +3,7 @@ use std::{path::Path, time::Duration};
 
 use slint::{ModelRc, Timer, TimerMode, VecModel};
 
-slint::include_modules!();
+use spofify_ui::*;
 
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;

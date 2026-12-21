@@ -501,7 +501,7 @@ def offline_receipt(port):
             receipt.record("connection")  # No read, reply, or sensitive request logging.
 
     with TCPServer(("127.0.0.1", port), CountConnection) as listener:
-        thread = Thread(target=listener.serve_forever, name="cold-offline-receipt")
+        thread = Thread(target=listener.serve_forever, kwargs={"poll_interval": 0.05}, name="cold-offline-receipt")
         thread.start()
         try:
             yield f"http://127.0.0.1:{listener.server_address[1]}", receipt
@@ -676,7 +676,7 @@ def opt_out_login_fixture(port):
             self.send_error(503)
 
     with http_server.ThreadingHTTPServer(("127.0.0.1", port), Handler) as listener:
-        thread = Thread(target=listener.serve_forever, name="opt-out-login-fixture")
+        thread = Thread(target=listener.serve_forever, kwargs={"poll_interval": 0.05}, name="opt-out-login-fixture")
         thread.start()
         try:
             yield f"http://127.0.0.1:{listener.server_address[1]}", receipt

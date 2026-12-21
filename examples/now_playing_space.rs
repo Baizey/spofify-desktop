@@ -40,7 +40,7 @@ use image::{ImageFormat, RgbaImage};
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model, ModelRc, SharedString, Timer, VecModel};
 
-slint::include_modules!();
+use spofify_ui::*;
 
 const TIMED: &str = "The Last Train Out of the City Before the Snow Came";
 const PLAIN: &str = "The Harbour at Four";

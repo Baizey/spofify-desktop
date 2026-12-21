@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-slint::include_modules!();
+use spofify_ui::*;
 #[path = "../src/queue_view.rs"]
 mod queue_view;
 

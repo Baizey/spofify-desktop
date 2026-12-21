@@ -466,7 +466,8 @@ def wire_fixture():
     # Per-run ephemeral listener, no state copied from Go or any actual account.
     with Server(("127.0.0.1", 0), Handler) as server:
         ready["origin"] = f"http://127.0.0.1:{server.server_port}"
-        worker = Thread(target=server.serve_forever, name="synthetic-ui-wire-fixture")
+        # Only the idle shutdown poll changes; server_close still joins handlers.
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, name="synthetic-ui-wire-fixture")
         worker.start()
         try:
             yield ready

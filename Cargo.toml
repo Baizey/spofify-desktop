@@ -5,6 +5,14 @@ edition = "2024"
 rust-version = "1.92"
 publish = false
 
+# Generated bindings only. The binary's test harness and the previews use the
+# same library as the app; don't build a second, empty harness for the bindings.
+[lib]
+name = "spofify_ui"
+path = "src/generated_ui.rs"
+test = false
+doctest = false
+
 [dependencies]
 slint = { version = "=1.18.1", default-features = false, features = ["std", "backend-winit", "unstable-winit-030", "renderer-software", "accessibility", "compat-1-18"] }
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }

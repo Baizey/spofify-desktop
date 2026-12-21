@@ -21,7 +21,7 @@ mod queue_view;
 #[path = "../src/seekbar.rs"]
 mod seekbar;
 
-slint::include_modules!();
+use spofify_ui::*;
 
 type Crop = [u32; 4]; // left, top, right, bottom (exclusive)
 // The seek lane is centered below transport at this fixture's standard size.

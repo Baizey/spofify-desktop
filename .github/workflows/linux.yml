@@ -29,7 +29,7 @@ jobs:
           cache-bin: "false"
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Test the locked application
-        # Each native preview compiles the full generated Slint window. Bound peak runner memory.
+        # The previews share the Slint bindings but still link separately. Bound peak runner memory.
         run: cargo +stable test --locked --jobs 1
       - name: Exercise OS media keys on a private bus
         run: dbus-run-session -- cargo +stable test --locked mpris::tests::desktop_controller_round_trip -- --ignored
