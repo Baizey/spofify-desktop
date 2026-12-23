@@ -131,9 +131,9 @@ async fn desktop_history_row_play() {
             assert_eq!(
                 desc.expected_queue_track_ids,
                 [
+                    &desc.expected_track_ids[0],
                     &desc.expected_track_ids[2],
-                    &desc.expected_track_ids[3],
-                    &desc.expected_track_ids[0]
+                    &desc.expected_track_ids[3]
                 ]
                 .map(|id| id.as_str())
             );
@@ -176,7 +176,13 @@ async fn desktop_history_row_play() {
         panic!("expected Desk Play")
     };
     let action = action.wire().unwrap();
-    assert!(serde_json::to_value(&action).unwrap()["selection"]["orderedTrackIds"].is_array());
+    let sent = serde_json::to_value(&action).unwrap();
+    let order = &sent["selection"]["orderedTrackIds"];
+    assert!(order.is_array());
+    if ordered {
+        assert_eq!(*order, serde_json::json!(expected));
+    }
+    let selected_position = queue.iter().position(|id| id == &selected).unwrap();
 
     let (mut owner, _, mut owner_room) = open(&access, "fixture-owner", true, ordered).await;
     let (mut controller, generation, mut room) =
@@ -211,6 +217,7 @@ async fn desktop_history_row_play() {
             queue
         );
         assert_eq!(state.current().unwrap().id, selected);
+        assert_eq!(state.cursor.key, state.queue[selected_position].key);
         assert_eq!(state.collection_first, 0);
         assert!(state.queue.iter().all(|r| r.playback_context.is_none()
             && r.entry_id.is_none()
@@ -269,7 +276,7 @@ async fn desktop_history_row_play() {
             assert!(top.bounds.is_some());
             assert!(all.total >= top.total);
             // Tie order is authoritative: compute the expected traversal from the displayed response.
-            let mut expected = top
+            let expected = top
                 .items
                 .iter()
                 .filter(|rank| rank.item.as_ref().is_some_and(|item| item.has_audio))
@@ -277,7 +284,6 @@ async fn desktop_history_row_play() {
                 .collect::<Vec<_>>();
             assert!(top.items.len() >= 3 && expected.len() >= 2);
             let offset = expected.iter().position(|id| id == &selected).unwrap();
-            expected.rotate_left(offset);
             let play = top_fixture_play(top, &selected).wire().unwrap();
             let basis = room.basis(&play).unwrap();
             let id = controller
@@ -296,6 +302,7 @@ async fn desktop_history_row_play() {
                         .collect::<Vec<_>>(),
                     expected
                 );
+                assert_eq!(state.cursor.key, state.queue[offset].key);
                 assert_eq!(state.collection_first, 0);
             }
         }
@@ -344,6 +351,8 @@ async fn desktop_history_row_play() {
                 .collect::<Vec<_>>(),
             queue
         );
+        assert_eq!(local_queue.position, Some(selected_position));
+        assert_eq!(local_queue.current().unwrap().track.id, selected);
         crate::saved::remove(&offline, &page.rows[selected_index])
             .await
             .unwrap();

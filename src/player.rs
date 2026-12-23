@@ -391,18 +391,17 @@ impl LocalQueue {
         let Some(mut entries) = self.allocate(tracks, 0) else {
             return Change::Invalid;
         };
-        if shuffle {
+        let position = if shuffle {
             shuffle_entries(&mut entries);
+            0
         } else {
-            entries.rotate_left(selected);
-            for (i, entry) in entries.iter_mut().enumerate() {
-                entry.order = i;
-            }
-        }
+            // Earlier occurrences belong in Played, not at the end of Up next.
+            selected
+        };
         self.entries = entries;
         self.shuffle = shuffle;
         self.pinned = false;
-        self.select(0)
+        self.select(position)
     }
     /// Append only. In an idle queue there is no selected track, no audio
     /// operation, and no implied playback owner until an explicit transport action.
@@ -721,24 +720,55 @@ mod tests {
         assert!(Action::Jump(1 << 52).wire().is_none());
     }
     #[test]
-    fn duplicate_occurrences_rotate_without_history_and_repeat_one_only_on_end() {
+    fn selecting_a_middle_row_keeps_source_order_and_repeat_boundaries() {
         let mut q = LocalQueue::default();
+        let tracks = ["A", "B", "C", "D"].map(track);
+        assert_eq!(q.replace(tracks.into(), 2, false), Change::Start);
         assert_eq!(
-            q.replace(vec![track("same"), track("mid"), track("same")], 2, false),
-            Change::Start
+            q.entries
+                .iter()
+                .map(|e| e.track.id.as_str())
+                .collect::<Vec<_>>(),
+            ["A", "B", "C", "D"]
         );
-        assert_eq!(q.position, Some(0));
+        assert_eq!(q.position, Some(2));
+        assert_eq!(q.upcoming_start(), 3);
+        assert_eq!(q.current().unwrap().track.id, "C");
+        assert_eq!(q.crossfade_successor().unwrap().track.id, "D");
+        assert_eq!(q.action(Action::Previous), Change::Start);
+        assert_eq!(q.current().unwrap().track.id, "B");
+        assert_eq!(q.action(Action::Next), Change::Start);
+        assert_eq!(q.advance(true), Change::Start);
+        assert_eq!(q.current().unwrap().track.id, "D");
+        assert!(q.crossfade_successor().is_none());
+        assert_eq!(q.advance(true), Change::Stop);
+        assert_eq!(q.current().unwrap().track.id, "D");
+        assert!(!q.desired);
+        q.action(Action::Repeat(Repeat::All));
+        q.action(Action::Resume);
+        assert_eq!(q.crossfade_successor().unwrap().track.id, "A");
+        assert_eq!(q.advance(true), Change::Start);
+        assert_eq!(q.current().unwrap().track.id, "A");
+    }
+    #[test]
+    fn duplicate_occurrences_keep_the_selected_key_and_repeat_one_only_on_end() {
+        let mut q = LocalQueue::default();
+        let tracks = ["same", "mid", "same", "next", "tail"].map(track);
+        assert_eq!(q.replace(tracks.into(), 2, false), Change::Start);
         let initial = q.current().unwrap().key;
-        assert_eq!(q.entries[1].track.id, "same");
-        assert_ne!(initial, q.entries[1].key);
+        assert_eq!(initial, q.entries[2].key);
+        assert_eq!(q.entries[0].track.id, "same");
+        assert_ne!(initial, q.entries[0].key);
+        assert_eq!(q.action(Action::Remove(q.entries[0].key)), Change::Invalid);
         q.action(Action::Repeat(Repeat::One));
-        q.advance(true);
+        let visit = q.occurrence.clone();
+        assert_eq!(q.advance(true), Change::Start);
         assert_eq!(q.current().unwrap().key, initial);
-        q.advance(false);
-        assert_eq!(q.position, Some(1));
-        let old = q.entries[2].key;
+        assert_ne!(q.occurrence, visit);
+        assert_eq!(q.advance(false), Change::Start);
+        assert_eq!(q.position, Some(3));
         assert_eq!(q.action(Action::Remove(initial)), Change::Invalid);
-        assert_eq!(q.action(Action::Remove(old)), Change::Edit);
+        assert_eq!(q.action(Action::Remove(q.entries[4].key)), Change::Edit);
         q.action(Action::Close);
         q.replace(vec![track("new")], 0, false);
         assert!(q.current().unwrap().key > initial);
@@ -752,8 +782,9 @@ mod tests {
         assert_eq!(q.replace(tracks, 1160, false), Change::Start);
         assert_eq!(q.entries.len(), 1161);
         assert_eq!(q.current().unwrap().track.id, "last");
-        assert_eq!(q.advance(true), Change::Start);
-        assert_eq!(q.current().unwrap().track.id, "repeat");
+        assert_eq!(q.position, Some(1160));
+        assert_eq!(q.advance(true), Change::Stop);
+        assert_eq!(q.current().unwrap().track.id, "last");
         assert_ne!(q.entries[1].key, q.entries[2].key);
     }
     #[test]
@@ -825,9 +856,24 @@ mod tests {
             key: keys[3],
             after: None,
         });
-        assert_eq!(q.entries[1].key, keys[3]);
-        assert_eq!(q.current().unwrap().key, keys[0]);
+        assert_eq!(q.entries[0].key, keys[0]);
+        assert_eq!(q.current().unwrap().key, keys[1]);
+        assert_eq!(q.entries[2].key, keys[3]);
         assert_eq!(q.elapsed, 12.0);
+    }
+    #[test]
+    fn shuffled_replacement_starts_at_the_head_and_retains_source_order_for_unshuffle() {
+        let mut q = LocalQueue::default();
+        let tracks = ["a", "b", "a", "d"].map(track);
+        assert_eq!(q.replace(tracks.into(), 2, true), Change::Start);
+        assert_eq!(q.position, Some(0));
+        let selected = q.current().unwrap().key;
+        q.action(Action::Shuffle(false));
+        assert_eq!(q.current().unwrap().key, selected);
+        assert_eq!(
+            q.entries[1..].iter().map(|e| e.key).collect::<Vec<_>>(),
+            (1..=4).filter(|key| *key != selected).collect::<Vec<_>>()
+        );
     }
     #[test]
     fn derived_occurrence_is_preserved_without_sending_browse_credentials() {

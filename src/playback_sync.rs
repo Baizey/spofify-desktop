@@ -738,20 +738,24 @@ fn index(state: &State, key: u64) -> Option<usize> {
     state.queue.iter().position(|row| row.key == key)
 }
 
-/// Manual traversal ignores repeat-one; natural EOF repeats the same row.
-/// Zero denotes exhaustion, not a new cursor to be sent to the server.
-pub(crate) fn successor_key(state: &State, natural: bool) -> u64 {
-    let Some(pos) = index(state, state.cursor.key) else {
-        return 0;
-    };
-    if natural && state.repeat == Repeat::One {
-        return state.cursor.key;
-    }
-    state
-        .queue
-        .get(pos + 1)
-        .or_else(|| (state.repeat == Repeat::All).then(|| &state.queue[0]))
-        .map_or(0, |r| r.key)
+/// A native visit can be ahead of the confirmed cursor. Traverse from that
+/// exact key in queue order, never from the start of the collection or by ID.
+/// None means the key is absent; zero denotes exhaustion.
+pub(crate) fn successor(state: &State, key: u64, natural: bool) -> Option<u64> {
+    let pos = index(state, key)?;
+    Some(if natural && state.repeat == Repeat::One {
+        key
+    } else if let Some(row) = state.queue.get(pos + 1) {
+        row.key
+    } else if state.repeat == Repeat::All {
+        state.queue[0].key
+    } else {
+        0
+    })
+}
+
+fn successor_key(state: &State, natural: bool) -> u64 {
+    successor(state, state.cursor.key, natural).unwrap_or(0)
 }
 
 /// A provisional source commits only to the exact selected occurrence, not
@@ -1090,11 +1094,11 @@ mod tests {
             .remove("orderedTrackIds");
         let delta = json!({
             "queue":{"kind":"replace", "rows":[
-                {"id":"B", "key":4, "order":1, "intent":"low"},
-                {"id":"C", "key":5, "order":2, "intent":"low"},
-                {"id":"A", "key":6, "order":3, "intent":"low"}
+                {"id":"A", "key":4, "order":1, "intent":"low"},
+                {"id":"B", "key":5, "order":2, "intent":"low"},
+                {"id":"C", "key":6, "order":3, "intent":"low"}
             ]},
-            "cursor":cursor(4, "visit-history-b", 0, true)
+            "cursor":cursor(5, "visit-history-b", 0, true)
         });
         for room in [&mut controller, &mut follower] {
             assert_eq!(
@@ -1108,9 +1112,10 @@ mod tests {
                     .iter()
                     .map(|row| row.id.as_str())
                     .collect::<Vec<_>>(),
-                ["B", "C", "A"]
+                ["A", "B", "C"]
             );
-            assert_eq!(state.cursor.key, 4);
+            assert_eq!(state.cursor.key, 5);
+            assert_eq!(state.current().unwrap().id, "B");
             assert_eq!(state.collection_first, 0);
         }
         assert!(
@@ -1126,26 +1131,46 @@ mod tests {
         assert!(result(&mut controller, 2, "applied", 11));
         assert!(controller.pending.is_empty());
         let next = register(&mut controller, 3, Action::Next);
-        assert_eq!(next["basis"]["successorKey"], 5);
+        assert_eq!(next["basis"]["successorKey"], 6);
     }
 
     #[test]
-    fn replacement_installs_the_received_queue_without_copying_rows() {
+    fn replacement_keeps_the_collection_head_and_selects_the_exact_duplicate() {
         let mut room = room();
         let frame: StateUpdate = decode(json!({
             "type": "state", "generation": 1, "revision": 11,
             "delta": {
-                "queue": {"kind": "replace", "rows": [
-                    {"id": "new", "key": 5, "order": 5, "intent": "low"}
+                "queue": {"kind": "replace", "collectionFirst": 4, "rows": [
+                    {"id": "song", "entryId": "first", "key": 4, "order": 1, "intent": "low"},
+                    {"id": "mid", "entryId": "middle", "key": 5, "order": 2, "intent": "low"},
+                    {"id": "song", "entryId": "second", "key": 6, "order": 3, "intent": "low"},
+                    {"id": "tail", "entryId": "last", "key": 7, "order": 4, "intent": "low"}
                 ]},
-                "cursor": cursor(5, "visit-new", 0, true)
+                "cursor": cursor(6, "visit-new", 0, true)
             }
         }));
         let incoming = frame.delta.queue.as_ref().unwrap().rows.as_ptr();
         assert_eq!(room.apply_state(frame), Apply::Applied);
         let state = room.confirmed().unwrap();
         assert_eq!(state.queue.as_ptr(), incoming);
-        assert_eq!(state.current().unwrap().id, "new");
+        assert_eq!(state.collection_first, state.queue[0].key);
+        assert_eq!(state.current().unwrap().entry_id.as_deref(), Some("second"));
+        assert_eq!(successor_key(state, true), 7);
+        assert_eq!(successor(state, 7, true), Some(0));
+        assert_eq!(room.basis(&Action::Next).unwrap().successor_key, Some(7));
+        assert_eq!(
+            update(&mut room, 12, json!({"repeat":"one"}), None),
+            Apply::Applied
+        );
+        assert_eq!(successor_key(room.confirmed().unwrap(), true), 6);
+        assert_eq!(room.basis(&Action::Next).unwrap().successor_key, Some(7));
+        assert_eq!(
+            update(&mut room, 13, json!({"repeat":"all"}), None),
+            Apply::Applied
+        );
+        assert_eq!(successor(room.confirmed().unwrap(), 7, true), Some(4));
+        register(&mut room, 1, Action::Previous);
+        assert_eq!(shown(&room).key, 5);
     }
 
     #[test]

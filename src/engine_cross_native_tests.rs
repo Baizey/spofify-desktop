@@ -265,16 +265,28 @@ async fn desktop_plays_manual_playlist_audio_before_go_commits_the_queue() {
         .create_new(true)
         .open(&pick.release_file)
         .unwrap();
+    let committed = |d: &mut Desktop| {
+        let state = d.engine.online.projection.confirmed()?;
+        let current = state.current()?;
+        assert_eq!(current.entry_id.as_ref(), Some(&pick.entry_id));
+        assert_eq!(current.id, pick.track_id);
+        assert!(state.queue.len() > 2);
+        assert_eq!(state.queue[0].id, current.id);
+        assert_ne!(state.queue[0].entry_id, current.entry_id);
+        assert_eq!(state.collection_first, state.queue[0].key);
+        assert_eq!(state.queue[1].key, state.cursor.key);
+        let view = d.view();
+        assert!(!view.queue[0].current && !view.queue[0].upcoming);
+        assert!(view.queue[1].current && !view.queue[1].upcoming);
+        assert!(view.queue[2..].iter().all(|row| row.upcoming));
+        Some(())
+    };
     owner
         .until(
             8,
             "the exact occurrence and full queue commit without restarting PCM",
             |d| {
-                let state = d.engine.online.projection.confirmed()?;
-                let current = state.current()?;
-                assert_eq!(current.entry_id.as_ref(), Some(&pick.entry_id));
-                assert_eq!(current.id, pick.track_id);
-                assert!(state.queue.len() > 2);
+                committed(d)?;
                 assert_eq!(d.engine.audio.as_ref()?.run_identity(), Some(first));
                 assert!(d.engine.online.native.trial_id().is_none());
                 Some(())
@@ -282,14 +294,7 @@ async fn desktop_plays_manual_playlist_audio_before_go_commits_the_queue() {
         )
         .await;
     remote
-        .until(8, "the controller receives the full queue", |d| {
-            d.engine
-                .online
-                .projection
-                .confirmed()?
-                .current()
-                .map(|_| ())
-        })
+        .until(8, "the controller receives the full queue", committed)
         .await;
     remote.assert_silent();
 }

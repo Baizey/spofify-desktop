@@ -12,6 +12,8 @@ The sidebar projects the complete personal playlist list through its account lay
 
 `spofify-rail-v1` keeps sort (default Custom order) and expansion by origin and immutable account ID. A customized legacy preorder can be imported only after a full current server snapshot at revision zero. Desktop durably marks the attempt before sending, rechecks the same connection and snapshot, and omits unavailable playlists. An initialized server layout always wins. The sidebar cover and detail banner use the account’s cached custom artwork with the stable playlist-ID palette as fallback. Back retraces drill-downs within a root, including searches and Settings → Saved offline → saved collection. The bottom player is present only while there is a current track, including a paused one.
 
+Without shuffle, Play keeps the collection in source order and selects the clicked occurrence, even when the same recording appears twice. History uses the displayed top-to-bottom order, including any Recent day filter. Unavailable rows are skipped, but an unavailable selection never starts a different song. For A, B, C, D, choosing C puts A and B in **Played** and only D in **Up next**. Repeat Off stops after D, All wraps to A, and One repeats C on natural completion. Manual Next still moves from C to D.
+
 Queue keeps the current recording and its linked credits above **Up next** and **Played**. The number on an upcoming row reveals Play. Drag a grip directly, or focus it and use Enter or Space to lift, arrows or Home/End to choose the destination, and Enter or Space to place. Escape cancels. **Edit order** provides a separate full-list view. Both paths use the same occurrence keys and queue revision checks; the current and played entries cannot be moved.
 
 ## Data ownership

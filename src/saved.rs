@@ -420,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn history_play_rotates_verified_rows_without_substituting_a_missing_selection() {
+    fn history_play_selects_in_verified_order_without_substituting_a_missing_selection() {
         use crate::player::{Change, LocalQueue};
         let mut missing = row("missing", true);
         missing.local_recording = None;
@@ -455,8 +455,10 @@ mod tests {
                 .iter()
                 .map(|e| e.track.id.as_str())
                 .collect::<Vec<_>>(),
-            ["B", "C", "A"]
+            ["A", "B", "C"]
         );
+        assert_eq!(local.position, Some(1));
+        assert_eq!(local.current().unwrap().track.id, "B");
         assert!(
             local
                 .entries
