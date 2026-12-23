@@ -7,7 +7,7 @@ output device, and does not test the Mobile app. Default Desktop CI does not
 require access to the private Go repository.
 
 Use a trusted Go `cmd/offline-fixture` binary built from clean main revision
-`5e8f4b16819215874e3499ffad3708758ee29408`, with its `sourceRevision` build
+`e2dc51479d3d123bbf59928db86a9e10508d21ee`, with its `sourceRevision` build
 stamp (see Go's `docs/native-offline-collections.md`). From the Desktop checkout:
 
 ```sh
