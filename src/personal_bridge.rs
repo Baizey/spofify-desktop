@@ -435,7 +435,9 @@ impl PersonalAccess {
         if state.status.epoch != epoch || !state.cache_binding.as_ref()?.local(epoch) {
             return None;
         }
-        state.cache.projection(route)
+        state
+            .cache
+            .projection(route, state.cache_binding.as_ref()?.plays.offline())
     }
 
     pub(crate) fn admits_playlist_play(&self, observed: Status, id: &str, revision: u64) -> bool {
@@ -559,6 +561,7 @@ impl PersonalAccess {
         {
             return;
         }
+        state.confirm_plays();
         state
             .cache_binding
             .as_ref()
@@ -984,7 +987,7 @@ impl PersonalAccess {
             .cache_binding
             .as_ref()
             .filter(|b| current && b.local(epoch))
-            .and_then(|_| state.cache.projection(route));
+            .and_then(|binding| state.cache.projection(route, binding.plays.offline()));
         let detail_live = match route {
             crate::pages::Route::Playlist(id) => state.replica.current_detail(id).is_some(),
             _ => false,
@@ -1256,9 +1259,10 @@ impl PersonalHub {
             current_epoch: current_epoch.clone(),
             mode: None,
         });
+        state.confirm_plays();
     }
 
-    // Synthetic projection tests also cover legacy plays without evidence.
+    // Synthetic projection tests can stage an overlay without a network write.
     #[cfg(test)]
     pub(crate) fn record_local(&self, epoch: u64, event: crate::api::library::HistoryEntry) {
         let _publication = PUBLICATION_GATE.lock().unwrap();
@@ -1268,7 +1272,7 @@ impl PersonalHub {
         {
             return;
         }
-        if state.cache.record(event) {
+        if state.cache.record_pending(event) {
             state.history_revision = state.history_revision.wrapping_add(1);
             state
                 .cache_binding
@@ -1612,6 +1616,9 @@ impl PersonalHub {
                             binding.writer.publish(cache);
                         }
                     }
+                }
+                if snapshot || recent_delta {
+                    state.confirm_plays();
                 }
                 if state.quick.searching()
                     && state.quick.watched() != state.replica.watched_playlist()
@@ -2073,10 +2080,14 @@ mod tests {
         let durable: Cache =
             serde_json::from_slice(&serde_json::to_vec(&state.cache).unwrap()).unwrap();
         assert_eq!(
-            durable.projection(&Route::Playlists).unwrap().rows.len(),
+            durable
+                .projection(&Route::Playlists, true)
+                .unwrap()
+                .rows
+                .len(),
             100
         );
-        assert!(durable.projection(&route).is_none());
+        assert!(durable.projection(&route, true).is_none());
         assert!(!durable.details.contains_key(&known.id));
     }
 
@@ -2181,12 +2192,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .cache
-                .projection(&route)
+                .projection(&route, true)
                 .is_some()
         );
         assert_eq!(send(4, 7, "mix", 11), None);
         let state = hub.0.state.lock().unwrap();
-        assert!(state.cache.projection(&route).is_none());
+        assert!(state.cache.projection(&route, true).is_none());
         assert!(!state.replica.accepts_sync(&read));
         assert!(state.replica.playlist_unavailable());
         assert_eq!(state.status.link, Link::Ready);

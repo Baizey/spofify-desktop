@@ -60,6 +60,45 @@ async fn until(mut condition: impl FnMut() -> bool) {
 }
 
 #[tokio::test]
+async fn a_full_recent_window_does_not_limit_the_durable_play_queue() {
+    let wire = Wire::new(vec![]);
+    let hub = PersonalHub::default();
+    let local = account(&wire, &hub, "many-plays", true);
+    let epoch = Arc::new(1.into());
+    hub.bind_cache(Some(&local), &epoch);
+    let scope = Scope::new(&local).unwrap();
+    let mut track = play("source", 1_776_000_000_000).track;
+    for index in 0..110 {
+        track.id = format!("song-{}", index % 105);
+        hub.record_play(
+            1,
+            Pending::new(
+                format!("visit-{index}"),
+                PlayOrigin::Offline,
+                Qualification {
+                    occurred_at_ms: 1_776_000_000_000 + 60_000 * index,
+                    progressed_ms: 31_250,
+                },
+                track.clone(),
+            ),
+        );
+    }
+    hub.bind_cache(None, &epoch);
+    hub.bind_cache(Some(&local), &epoch);
+    let rows = local.personal.cached_page(1, &Route::History).unwrap().rows;
+    assert_eq!(rows.len(), 100);
+    assert_eq!(rows[0].id, "song-4");
+    let pending = scope.pending();
+    assert_eq!(pending.len(), 110);
+    assert_eq!(pending[0].receipt.event_id, "visit-0");
+    assert_eq!(wire.request_count(), 0);
+    let root = Scope::play_directory().unwrap();
+    for item in pending {
+        scope.unlink_play(&root, &item.receipt).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn restart_retries_lost_ack_retains_repeats_and_retires_overlay_without_a_socket_edit() {
     let wire = Wire::new(vec![Vec::new(), ack("first", true), ack("repeat", false)]);
     let epoch = Arc::new(1.into());
@@ -120,6 +159,72 @@ async fn restart_retries_lost_ack_retains_repeats_and_retires_overlay_without_a_
     let cold = account(&wire, &hub, "plays", true);
     hub.bind_cache(Some(&cold), &epoch);
     assert!(cold.personal.cached_page(1, &Route::History).is_none());
+}
+
+#[tokio::test]
+async fn confirmed_then_cleared_play_never_resurfaces_while_waiting_for_a_duplicate_ack() {
+    for confirmed_by_rest in [false, true] {
+        let wire = Wire::new(vec![ack("unrelated", false), ack("visit", true)]);
+        let hub = PersonalHub::default();
+        let online = account(&wire, &hub, "plays", false);
+        let epoch = Arc::new(1.into());
+        let scope = Scope::new(&online).unwrap();
+        hub.bind_cache(Some(&online), &epoch);
+        hub.begin(1, 1);
+        let evidence = play("visit", 1_776_000_000_000);
+        hub.record_play(1, evidence.clone());
+        until(|| wire.request_count() == 1).await;
+        let tail = if confirmed_by_rest {
+            "another"
+        } else {
+            "visit"
+        };
+        hub.receive(1, 1, serde_json::from_value(serde_json::json!({"snapshot": {
+            "playlists":[], "recent":[{"id":tail,"origin":"offline","playedAt":"2026-06-10T10:00:00Z",
+                "track":{"kind":"track","id":"song","name":"Song","hasAudio":true,
+                "coverage":{"tracks":1,"inLibrary":1,"albums":0}}}]
+        }})).unwrap()).unwrap();
+        if confirmed_by_rest {
+            online
+                .personal
+                .publish_history(&online, 0, None, vec![evidence.split().1]);
+        }
+        assert!(scope.pending()[0].confirmed);
+        hub.receive(
+            1,
+            1,
+            serde_json::from_value(serde_json::json!({"change":{"recent":{
+                "removed":[{"id":tail,"origin":"offline"}]
+            }}}))
+            .unwrap(),
+        )
+        .unwrap();
+        hub.flush_cache().await;
+        hub.bind_cache(None, &epoch);
+        let cold = account(&wire, &hub, "plays", true);
+        hub.bind_cache(Some(&cold), &epoch);
+        assert!(
+            cold.personal
+                .cached_page(1, &Route::History)
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        assert_eq!(scope.pending().len(), 1);
+        let fresh = account(&wire, &hub, "plays", false);
+        hub.bind_cache(Some(&fresh), &epoch);
+        until(|| scope.pending().is_empty()).await;
+        let sent = wire.recorded();
+        assert_eq!(sent[0].body, sent[1].body);
+        assert!(
+            fresh
+                .personal
+                .cached_page(1, &Route::History)
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+    }
 }
 
 #[tokio::test]

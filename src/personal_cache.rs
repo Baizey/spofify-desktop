@@ -57,7 +57,7 @@ pub(crate) struct Listening {
     listened_ms: u64,
     local_progress: bool,
     qualified: Option<receipts::Qualification>,
-    credited: bool,
+    submitted: bool,
 }
 
 impl Listening {
@@ -93,8 +93,10 @@ impl Listening {
                 progressed_ms: self.listened_ms,
             });
         }
-        if (local || self.local_progress) && self.qualified.is_some() && !self.credited {
-            self.credited = true;
+        if (local || self.local_progress) && self.qualified.is_some() && !self.submitted {
+            // Ownership transfers once; the outbox retains the evidence for
+            // local write retries even after playback advances to another visit.
+            self.submitted = true;
             return self.qualified;
         }
         None
@@ -156,16 +158,16 @@ impl Cache {
                 .is_some_and(|elapsed| elapsed < ttl.as_millis() as u64)
     }
 
-    pub fn projection(&self, route: &Route) -> Option<Page> {
+    pub fn projection(&self, route: &Route, offline: bool) -> Option<Page> {
         match route {
             Route::History
                 if self.history_recent.items.is_some()
                     || self.snapshot.is_some()
-                    || !self.local_recent.is_empty()
+                    || offline && !self.local_recent.is_empty()
                     || !self.pending_recent.is_empty() =>
             {
                 let mut local = self.pending_recent.clone();
-                if !self.local_recent.is_empty() {
+                if offline && !self.local_recent.is_empty() {
                     Arc::make_mut(&mut local).extend_from_slice(&self.local_recent);
                 }
                 Some(pages::recent(&history_recent::rows(
@@ -292,15 +294,11 @@ impl Cache {
         }
     }
 
-    /// A complete result supersedes pre-outbox local rows, which have no
-    /// uploadable evidence. Keep unconfirmed, durably queued plays visible.
+    /// Reconcile exact event identities only. Unmatched legacy rows remain
+    /// available offline but never overlay an online account projection.
     pub fn accept_history_recent(&mut self, items: Vec<HistoryEntry>) -> bool {
-        let legacy = !self.local_recent.is_empty();
-        if legacy {
-            self.local_recent = Arc::default();
-        }
         let unmatched = |local: &HistoryEntry| !contains_history_event(&items, local);
-        let reconciled = self.retain_local(unmatched) || legacy;
+        let reconciled = self.retain_local(unmatched);
         if self.history_recent.items.as_deref() == Some(&items) {
             return reconciled;
         }
@@ -347,8 +345,8 @@ impl Cache {
         self.record_entry(play, false)
     }
 
-    pub fn record_pending(&mut self, play: HistoryEntry) {
-        self.record_entry(play, true);
+    pub fn record_pending(&mut self, play: HistoryEntry) -> bool {
+        self.record_entry(play, true)
     }
 
     fn record_entry(&mut self, play: HistoryEntry, pending: bool) -> bool {
@@ -679,6 +677,26 @@ mod tests {
                 .observe("other", Some((2, 51_000)), false)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn legacy_rows_are_retained_only_for_offline_display_after_refresh() {
+        let mut cache = Cache::default();
+        let mut old = play("old", "2026-06-10T10:00:00Z");
+        old.origin = Some("offline".into());
+        assert!(cache.record(old.clone()));
+        assert!(cache.accept_history_recent(vec![]));
+        assert!(
+            cache
+                .projection(&Route::History, false)
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        let offline = cache.projection(&Route::History, true).unwrap();
+        assert_eq!(offline.rows.len(), 1);
+        assert!(cache.accept_history_recent(vec![old]));
+        assert!(cache.local_recent.is_empty());
     }
 
     #[test]

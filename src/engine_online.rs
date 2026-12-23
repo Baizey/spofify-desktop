@@ -590,14 +590,15 @@ impl Engine {
         self.stop();
         self.online.detached_owner = false;
         self.online.detached = false;
-        if let (Some(state), Some(position_ms), Some(audio)) = (
+        if let (Some(session), Some(state), Some(position_ms), Some(audio)) = (
+            self.online.projection.session_id(),
             self.online.projection.confirmed(),
             self.online.projection.confirmed_position_ms(),
             &mut self.audio,
         ) {
             self.online
                 .native
-                .isolate_follower(state, position_ms, audio);
+                .isolate_follower(session, state, position_ms, audio);
             self.online.detached = true;
             self.online.gap = false; // repair only applies to the retired binding
         }
@@ -4220,6 +4221,38 @@ mod tests {
         assert_eq!(e.player_view().output, "phone");
         assert!(next_command(&mut peer).is_none());
         assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+    }
+
+    #[tokio::test]
+    async fn follower_visit_retains_its_original_room_across_an_unrelated_opening_snapshot() {
+        let (mut e, peer, _pcm) = start_fixture();
+        let room = roster_snapshot(&e, Some("phone"), 2);
+        peer.set_opening_snapshot(&room, false);
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(room.clone()))));
+        peer.link.send_replace(Link::Disconnected);
+        e.tick();
+        e.detached_action(Action::CycleRepeat);
+        assert!(e.online.detached_owner);
+        assert_eq!(e.online.native.listening_session_id(), Some("room"));
+        assert!(
+            e.online.native.session_id().is_none(),
+            "not an execution grant"
+        );
+        let mut other = room;
+        other.session_id = "new-room".into();
+        other.connection_id = "new-binding".into();
+        let generation = START_TRANSPORT + 1;
+        let session = e.account.as_ref().unwrap().session.clone();
+        let (socket, peer) = socket::Socket::test_peer(session, generation);
+        peer.set_opening_snapshot(&other, false);
+        e.socket = Some(socket);
+        e.tick_with_event(Some(Event {
+            generation,
+            kind: EventKind::Snapshot(other),
+            personal_stamp: None,
+        }));
+        assert_eq!(e.online.projection.session_id(), Some("new-room"));
+        assert_eq!(e.online.native.listening_session_id(), Some("room"));
     }
 
     #[tokio::test]

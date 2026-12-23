@@ -1,7 +1,8 @@
 //! A single ordered drain per online grant. Reconnect starts with the entire
 //! outstanding set; changing mode, grant, or account retires the old drain.
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
+    io,
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
@@ -26,6 +27,7 @@ use crate::{
 #[derive(Default)]
 pub(super) struct Outbox {
     pending: BTreeMap<(u64, String), Receipt>,
+    unconfirmed: HashMap<String, &'static str>,
     upload: Option<Upload>,
 }
 
@@ -52,13 +54,22 @@ impl Outbox {
     }
 
     fn add(&mut self, play: Pending, cache: &mut Cache) {
+        let confirmed = play.confirmed;
         let (receipt, entry) = play.split();
-        cache.record_pending(entry);
+        if !confirmed {
+            self.unconfirmed
+                .insert(receipt.event_id.clone(), receipt.key().0);
+            cache.record_pending(entry);
+        }
         self.pending
             .insert((receipt.occurred_at_ms, receipt.event_id.clone()), receipt);
         if let Some(upload) = &self.upload {
             upload.wake.notify_one();
         }
+    }
+
+    pub(super) fn offline(&self) -> bool {
+        self.upload.is_none()
     }
 
     pub(super) fn disconnect(&mut self) {
@@ -102,6 +113,47 @@ impl Outbox {
     }
 }
 
+impl State {
+    /// Persist exact server matches independently of both the rolling Recent
+    /// cache and HTTP ACKs, including pending repeats outside the display cap.
+    pub(super) fn confirm_plays(&mut self) {
+        let Some(binding) = &mut self.cache_binding else {
+            return;
+        };
+        let unseen = &mut binding.plays.unconfirmed;
+        if unseen.is_empty() {
+            return;
+        }
+        let events: HashSet<_> = self
+            .cache
+            .snapshot
+            .iter()
+            .flat_map(|s| &s.recent)
+            .chain(
+                self.cache
+                    .history_recent
+                    .items
+                    .iter()
+                    .flat_map(|items| items.iter()),
+            )
+            .filter_map(|entry| {
+                let (origin, id) = crate::history_recent::event_key(entry);
+                (unseen.get(id) == Some(&origin)).then_some(id)
+            })
+            .collect();
+        if events.is_empty() {
+            return;
+        }
+        if let Err(error) = binding.scope.confirm_plays(events.iter().copied()) {
+            eprintln!("Unable to persist play confirmations: {error}");
+            return;
+        }
+        for id in events {
+            unseen.remove(id);
+        }
+    }
+}
+
 impl PersonalHub {
     /// Called by the engine actor, never the PCM callback. Stage and sync the
     /// evidence without holding a reducer/UI lock and before offering it to HTTP.
@@ -126,35 +178,148 @@ impl PersonalHub {
             }
             binding.scope.clone()
         };
+        // Hold the original qualification even across EOF or a track change.
+        let hub = PersonalHub(self.access());
+        persist_with_retry(move || hub.persist_play(epoch, &scope, &play));
+    }
+
+    fn persist_play(&self, epoch: u64, scope: &Scope, play: &Pending) -> io::Result<()> {
         let live = |state: &State| {
             state.status.epoch == epoch
                 && state
                     .cache_binding
                     .as_ref()
-                    .is_some_and(|binding| binding.scope == scope && binding.local(epoch))
+                    .is_some_and(|binding| &binding.scope == scope && binding.local(epoch))
         };
-        if let Err(error) = scope.enqueue(&play, || {
-            live(&self.0.state.lock().expect("personal state"))
-        }) {
-            if error.kind() != std::io::ErrorKind::AlreadyExists {
-                eprintln!("Unable to persist a play: {error}");
-            }
-            return;
+        if !live(&self.0.state.lock().expect("personal state")) {
+            return Ok(());
         }
+        scope.enqueue(play, || live(&self.0.state.lock().expect("personal state")))?;
         let _publication = PUBLICATION_GATE.lock().unwrap();
         let mut state = self.0.state.lock().expect("personal state");
         if !live(&state) {
-            return;
+            return Ok(());
         }
         let State {
             cache,
             cache_binding,
             ..
         } = &mut *state;
-        cache_binding.as_mut().unwrap().plays.add(play, cache);
+        cache_binding
+            .as_mut()
+            .unwrap()
+            .plays
+            .add(play.clone(), cache);
+        state.confirm_plays();
         state.history_revision = state.history_revision.wrapping_add(1);
         self.0.signal();
+        Ok(())
     }
+}
+
+fn persist_with_retry(write: impl Fn() -> io::Result<()> + Send + Sync + 'static) {
+    let Err(error) = write() else { return };
+    if !retry_write(error) {
+        return;
+    }
+    let write = Arc::new(write);
+    tokio::spawn(async move {
+        for delay in [250, 1_000, 4_000] {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            let write = write.clone();
+            let Ok(Err(error)) = tokio::task::spawn_blocking(move || write()).await else {
+                return;
+            };
+            if !retry_write(error) {
+                return;
+            }
+        }
+    });
+}
+
+fn retry_write(error: io::Error) -> bool {
+    use io::ErrorKind::*;
+    if error.kind() == AlreadyExists {
+        return false;
+    }
+    eprintln!("Unable to persist a play: {error}");
+    !matches!(
+        error.kind(),
+        PermissionDenied
+            | InvalidInput
+            | InvalidData
+            | Unsupported
+            | ReadOnlyFilesystem
+            | NotADirectory
+            | IsADirectory
+    )
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn interrupted_write_retries_the_original_evidence_without_another_sample() {
+    use crate::personal_cache::receipts::{Origin, Qualification};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let wire = crate::api::tests::Wire::new(vec![]);
+    let api = Arc::new(wire.api());
+    let hub = PersonalHub::default();
+    let session = api.test_session();
+    session.set_offline(true);
+    let access = Access {
+        api,
+        session,
+        epoch: 1,
+        offline: true,
+        personal: hub.access(),
+    };
+    hub.bind_cache(Some(&access), &Arc::new(1.into()));
+    let scope = Scope::new(&access).unwrap();
+    let track = serde_json::from_value::<crate::api::library::WireHistory>(serde_json::json!({
+        "id":"source", "playedAt":"2026-06-10T10:00:00Z",
+        "track":{"kind":"track","id":"song","name":"Song","hasAudio":true,
+        "coverage":{"tracks":1,"inLibrary":1,"albums":0}},
+    }))
+    .unwrap()
+    .project()
+    .unwrap()
+    .track;
+    let play = Pending::new(
+        "event".into(),
+        Origin::Offline,
+        Qualification {
+            occurred_at_ms: 1_776_000_000_000,
+            progressed_ms: 31_250,
+        },
+        track,
+    );
+    let receipt = play.receipt.clone();
+    let destination = scope.clone();
+    let first = AtomicBool::new(true);
+    persist_with_retry(move || {
+        if first.swap(false, Ordering::SeqCst) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        hub.persist_play(1, &destination, &play)
+    });
+    assert!(scope.pending().is_empty());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while access
+            .personal
+            .cached_page(1, &crate::pages::Route::History)
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let pending = scope.pending();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].receipt == receipt);
+    assert_eq!(wire.request_count(), 0);
+    scope
+        .unlink_play(&Scope::play_directory().unwrap(), &receipt)
+        .unwrap();
 }
 
 #[derive(Clone)]
@@ -170,33 +335,30 @@ struct Worker {
 }
 
 impl Worker {
-    fn current(&self, state: &State, receipt: &Receipt) -> bool {
-        state.status.epoch == self.epoch
+    fn active<'a>(&self, state: &'a State) -> Option<&'a Outbox> {
+        let binding = state.cache_binding.as_ref()?;
+        let upload = binding.plays.upload.as_ref()?;
+        (state.status.epoch == self.epoch
+            && binding.local(self.epoch)
+            && binding.session.same_grant(&self.session)
             && !self.session.is_expired()
             && *self.session.network_changes().borrow() == self.mode
-            && state.cache_binding.as_ref().is_some_and(|binding| {
-                binding.local(self.epoch)
-                    && binding.session.same_grant(&self.session)
-                    && binding
-                        .plays
-                        .upload
-                        .as_ref()
-                        .is_some_and(|upload| Arc::ptr_eq(&upload.wake, &self.wake))
-                    && binding
-                        .plays
-                        .pending
-                        .get(&(receipt.occurred_at_ms, receipt.event_id.clone()))
-                        == Some(receipt)
-            })
+            && Arc::ptr_eq(&upload.wake, &self.wake))
+        .then_some(&binding.plays)
+    }
+
+    fn current(&self, state: &State, receipt: &Receipt) -> bool {
+        self.active(state).and_then(|plays| {
+            plays
+                .pending
+                .get(&(receipt.occurred_at_ms, receipt.event_id.clone()))
+        }) == Some(receipt)
     }
 
     fn next(&self, declined: &HashSet<String>) -> Option<Receipt> {
         let state = self.state.upgrade()?;
         let state = state.lock().expect("personal state");
-        state
-            .cache_binding
-            .as_ref()?
-            .plays
+        self.active(&state)?
             .pending
             .values()
             .find(|receipt| !declined.contains(&receipt.event_id))
@@ -275,6 +437,7 @@ impl Worker {
             let removed = root
                 .as_ref()
                 .is_ok_and(|root| binding.scope.unlink_play(root, &receipt).is_ok());
+            binding.plays.unconfirmed.remove(&receipt.event_id);
             binding
                 .plays
                 .pending

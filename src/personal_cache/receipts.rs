@@ -39,7 +39,7 @@ pub(crate) struct Receipt {
 }
 
 impl Receipt {
-    pub fn key(&self) -> (&str, &str) {
+    pub fn key(&self) -> (&'static str, &str) {
         let origin = match self.origin {
             Origin::Offline => "offline",
             Origin::Online => "online",
@@ -71,10 +71,13 @@ impl Receipt {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Pending {
     pub receipt: Receipt,
     pub track: CatalogItem,
+    // The durable filename, not the immutable payload, tracks visibility.
+    #[serde(skip)]
+    pub confirmed: bool,
 }
 
 impl Pending {
@@ -94,6 +97,7 @@ impl Pending {
                 progressed_ms: evidence.progressed_ms,
             },
             track,
+            confirmed: false,
         }
     }
 
@@ -117,8 +121,8 @@ impl Pending {
 }
 
 impl Scope {
-    fn play_name(&self, receipt: &Receipt) -> String {
-        let digest = ring::digest::digest(&ring::digest::SHA256, receipt.event_id.as_bytes());
+    fn play_name(&self, event: &str) -> String {
+        let digest = ring::digest::digest(&ring::digest::SHA256, event.as_bytes());
         format!("{}.play.{}", self.0, storage::hex(digest.as_ref()))
     }
 
@@ -147,11 +151,18 @@ impl Scope {
             let Ok(name) = file.file_name().to_str() else {
                 continue;
             };
-            if !name.strip_prefix(&prefix).is_some_and(storage::hex_digest) {
+            let unconfirmed = name.strip_suffix(".seen").unwrap_or(name);
+            if !unconfirmed
+                .strip_prefix(&prefix)
+                .is_some_and(storage::hex_digest)
+            {
                 continue;
             }
             match Self::read_value::<Pending>(root, name) {
-                Ok(play) if play.valid() && self.play_name(&play.receipt) == name => {
+                Ok(mut play)
+                    if play.valid() && self.play_name(&play.receipt.event_id) == unconfirmed =>
+                {
+                    play.confirmed = name != unconfirmed;
                     plays.push(play)
                 }
                 _ => eprintln!("Unable to read a pending play"),
@@ -174,22 +185,52 @@ impl Scope {
         if !play.valid() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Self::write_value(root, play, |stage| {
+        let name = self.play_name(&play.receipt.event_id);
+        let result = Self::write_value(root, play, |stage| {
             let _publication = super::PUBLICATION_GATE.lock().unwrap();
             if !live() {
-                return Err(io::ErrorKind::Interrupted.into());
+                return Err(io::ErrorKind::PermissionDenied.into());
             }
             // Never replace an earlier qualification, even after a restart.
-            fs::linkat(
-                root,
-                stage,
-                root,
-                self.play_name(&play.receipt),
-                AtFlags::empty(),
-            )?;
+            match fs::statat(root, format!("{name}.seen"), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+                Err(rustix::io::Errno::NOENT) => (),
+                Err(error) => return Err(error.into()),
+            }
+            fs::linkat(root, stage, root, &name, AtFlags::empty())?;
             fs::unlinkat(root, stage, AtFlags::empty())?;
             Ok(())
-        })
+        });
+        if matches!(&result, Err(error) if error.kind() == io::ErrorKind::AlreadyExists)
+            && Self::read_value::<Pending>(root, &name)
+                .is_ok_and(|stored| stored.receipt == play.receipt)
+        {
+            // A transient error could have occurred in the directory sync
+            // *after* publication. Accept only the exact original payload.
+            return Ok(fs::fsync(root)?);
+        }
+        result
+    }
+
+    /// Server confirmation retires the display overlay even if the POST ACK
+    /// was lost. Keep the original file for idempotent retry under a new name.
+    /// A later durable clear fence also syncs these preceding renames.
+    pub fn confirm_plays<'a>(&self, mut events: impl Iterator<Item = &'a str>) -> io::Result<()> {
+        let root = Self::play_directory()?;
+        let result = events.try_for_each(|id| {
+            let name = self.play_name(id);
+            match fs::renameat(&root, &name, &root, format!("{name}.seen")) {
+                // A concurrent drain may already have confirmed or retired it.
+                Err(rustix::io::Errno::NOENT) => Ok(()),
+                result => result,
+            }
+        });
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = fs::fsync(root) {
+                eprintln!("Unable to sync play confirmations: {error}");
+            }
+        });
+        Ok(result?)
     }
 
     pub fn play_directory() -> io::Result<OwnedFd> {
@@ -199,10 +240,14 @@ impl Scope {
     /// Check the current grant and epoch under PUBLICATION_GATE for the unlink
     /// only; sync the directory outside all reader and publication locks.
     pub fn unlink_play(&self, root: &OwnedFd, receipt: &Receipt) -> io::Result<()> {
-        Ok(fs::unlinkat(
-            root,
-            self.play_name(receipt),
-            AtFlags::empty(),
-        )?)
+        let name = self.play_name(&receipt.event_id);
+        match fs::unlinkat(root, &name, AtFlags::empty()) {
+            Err(rustix::io::Errno::NOENT) => Ok(fs::unlinkat(
+                root,
+                format!("{name}.seen"),
+                AtFlags::empty(),
+            )?),
+            result => Ok(result?),
+        }
     }
 }

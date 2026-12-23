@@ -1356,12 +1356,9 @@ impl Engine {
                 };
                 // Match the server event for the same already-shared visit.
                 let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-                let session_id = self
-                    .online
-                    .native
-                    .session_id()
-                    .or_else(|| self.online.projection.session_id());
-                let Some(session_id) = session_id else { return };
+                let Some(session_id) = self.online.native.listening_session_id() else {
+                    return;
+                };
                 hash.update(session_id.as_bytes());
                 hash.update(b"\0");
                 hash.update(visit.as_bytes());
