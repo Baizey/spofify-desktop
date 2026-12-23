@@ -31,6 +31,9 @@ use crate::{
     storage,
 };
 
+#[path = "personal_cache/receipts.rs"]
+pub(crate) mod receipts;
+
 const ROOT: &str = "spofify-personal-v2";
 const FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
 const FLAGS: OFlags = OFlags::NOFOLLOW
@@ -52,13 +55,20 @@ pub(crate) struct Listening {
     event: String,
     prior: Option<(u64, u64)>,
     listened_ms: u64,
+    local_progress: bool,
+    qualified: Option<receipts::Qualification>,
     credited: bool,
 }
 
 impl Listening {
     /// Collect progress online too, but publish a local event only if the
     /// visit needs offline credit. Go is responsible for fully online visits.
-    pub fn observe(&mut self, event: &str, sample: Option<(u64, u64)>, local: bool) -> bool {
+    pub fn observe(
+        &mut self,
+        event: &str,
+        sample: Option<(u64, u64)>,
+        local: bool,
+    ) -> Option<receipts::Qualification> {
         if self.event != event {
             *self = Self {
                 event: event.into(),
@@ -68,14 +78,26 @@ impl Listening {
         if let (Some((old_run, before)), Some((run, now))) = (self.prior, sample)
             && old_run == run
         {
-            self.listened_ms = self.listened_ms.saturating_add(now.saturating_sub(before));
+            let progress = now.saturating_sub(before);
+            self.listened_ms = self.listened_ms.saturating_add(progress);
+            // Go cannot see detached progress even if qualification happens
+            // after this same shared visit has rejoined the account room.
+            self.local_progress |= local && progress != 0;
         }
         self.prior = sample;
-        if local && self.listened_ms > 30_000 && !self.credited {
-            self.credited = true;
-            return true;
+        // A shared visit may detach well after crossing the threshold. Neither
+        // that transition nor an eventual upload may move the occurrence.
+        if self.listened_ms > 30_000 && self.qualified.is_none() {
+            self.qualified = Some(receipts::Qualification {
+                occurred_at_ms: now_ms(),
+                progressed_ms: self.listened_ms,
+            });
         }
-        false
+        if (local || self.local_progress) && self.qualified.is_some() && !self.credited {
+            self.credited = true;
+            return self.qualified;
+        }
+        None
     }
 
     pub fn suspend(&mut self) {
@@ -99,11 +121,11 @@ pub(crate) struct Cache {
     pub snapshot: Option<Arc<Snapshot>>,
     pub snapshot_at: u64,
     pub details: HashMap<String, Detail>,
+    // Older local entries contain no progress evidence. Keep them display-only.
     pub local_recent: Arc<Vec<HistoryEntry>>,
-    // Reconciliation can shorten the retained tail without restoring events
-    // it previously evicted. Keep the latest omitted instant, not the event.
-    #[serde(default)]
-    pub local_omitted_at: Option<i64>,
+    // Rebuilt from the outbox, never from a possibly pre-ACK cache write.
+    #[serde(skip)]
+    pending_recent: Arc<Vec<HistoryEntry>>,
     #[serde(default)]
     pub history_recent: history_recent::Retained,
 }
@@ -139,12 +161,17 @@ impl Cache {
             Route::History
                 if self.history_recent.items.is_some()
                     || self.snapshot.is_some()
-                    || !self.local_recent.is_empty() =>
+                    || !self.local_recent.is_empty()
+                    || !self.pending_recent.is_empty() =>
             {
+                let mut local = self.pending_recent.clone();
+                if !self.local_recent.is_empty() {
+                    Arc::make_mut(&mut local).extend_from_slice(&self.local_recent);
+                }
                 Some(pages::recent(&history_recent::rows(
                     self.history_recent.items.as_deref().map(Vec::as_slice),
                     self.snapshot.as_ref().map_or(&[], |s| s.recent.as_slice()),
-                    &self.local_recent,
+                    &local,
                 )))
             }
             Route::Playlists | Route::Picker(_) => Some(pages::personal_list(
@@ -256,25 +283,24 @@ impl Cache {
 
     pub fn sync_recent(&mut self, recent: &[HistoryEntry]) {
         let unmatched = |local: &HistoryEntry| !recent.iter().any(|entry| same_event(entry, local));
-        if self.local_recent.iter().any(|local| !unmatched(local)) {
-            // Once Go has this visit, subsequent retention and deletion are
-            // authoritative. Keep only local events it hasn't observed.
-            Arc::make_mut(&mut self.local_recent).retain(unmatched);
-        }
+        // Confirmation retires an overlay, not the pending upload. Only the
+        // matching receipt ACK can retire durable evidence.
+        self.retain_local(unmatched);
         let snapshot = self.snapshot_mut();
         if snapshot.recent != recent {
             snapshot.recent = recent.to_vec();
         }
     }
 
-    /// An admitted, complete REST result confirms only the exact events it
-    /// contains. Persist that reconciliation together with the new window.
+    /// A complete result supersedes pre-outbox local rows, which have no
+    /// uploadable evidence. Keep unconfirmed, durably queued plays visible.
     pub fn accept_history_recent(&mut self, items: Vec<HistoryEntry>) -> bool {
-        let unmatched = |local: &HistoryEntry| !contains_history_event(&items, local);
-        let reconciled = self.local_recent.iter().any(|local| !unmatched(local));
-        if reconciled {
-            Arc::make_mut(&mut self.local_recent).retain(unmatched);
+        let legacy = !self.local_recent.is_empty();
+        if legacy {
+            self.local_recent = Arc::default();
         }
+        let unmatched = |local: &HistoryEntry| !contains_history_event(&items, local);
+        let reconciled = self.retain_local(unmatched) || legacy;
         if self.history_recent.items.as_deref() == Some(&items) {
             return reconciled;
         }
@@ -301,9 +327,33 @@ impl Cache {
         });
     }
 
+    fn retain_local(&mut self, keep: impl Fn(&HistoryEntry) -> bool) -> bool {
+        let mut changed = false;
+        for items in [&mut self.local_recent, &mut self.pending_recent] {
+            if items.iter().any(|item| !keep(item)) {
+                Arc::make_mut(items).retain(&keep);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn acknowledge(&mut self, receipt: &receipts::Receipt) {
+        self.retain_local(|item| history_recent::event_key(item) != receipt.key());
+    }
+
+    #[cfg(test)]
     pub fn record(&mut self, play: HistoryEntry) -> bool {
+        self.record_entry(play, false)
+    }
+
+    pub fn record_pending(&mut self, play: HistoryEntry) {
+        self.record_entry(play, true);
+    }
+
+    fn record_entry(&mut self, play: HistoryEntry, pending: bool) -> bool {
         let matches_play = |p: &HistoryEntry| same_event(p, &play);
-        if self.local_recent.iter().any(matches_play)
+        if self.local_recent.iter().chain(self.pending_recent.iter()).any(matches_play)
             || self
                 .snapshot
                 .as_ref()
@@ -314,14 +364,17 @@ impl Cache {
         {
             return false;
         }
-        let events = Arc::make_mut(&mut self.local_recent);
+        let events = if pending {
+            let events = Arc::make_mut(&mut self.pending_recent);
+            // Only the latest occurrence per track can appear in Recent.
+            // This limit does not apply to the independently stored receipts.
+            events.retain(|entry| entry.track.id != play.track.id);
+            events
+        } else {
+            Arc::make_mut(&mut self.local_recent)
+        };
         events.insert(0, play);
-        if let Some(lost) = events.get(crate::personal::MAX_RECENT)
-            && let Ok(at) = chrono::DateTime::parse_from_rfc3339(&lost.played_at)
-        {
-            self.local_omitted_at = self.local_omitted_at.max(Some(at.timestamp()));
-        }
-        events.truncate(crate::personal::MAX_RECENT);
+        events.truncate(history_recent::LIMIT);
         true
     }
 
@@ -585,14 +638,47 @@ mod tests {
     #[test]
     fn qualification_counts_only_movement_within_one_decoder_run() {
         let mut progress = Listening::default();
-        assert!(!progress.observe("one", Some((1, 1_000)), false));
-        assert!(!progress.observe("one", Some((1, 11_000)), false));
+        assert!(progress.observe("one", Some((1, 1_000)), false).is_none());
+        assert!(progress.observe("one", Some((1, 11_000)), false).is_none());
         progress.suspend();
-        assert!(!progress.observe("one", Some((2, 90_000)), true));
-        assert!(!progress.observe("one", Some((2, 110_000)), true));
-        assert!(progress.observe("one", Some((2, 110_001)), true));
-        assert!(!progress.observe("one", Some((2, 120_000)), true));
-        assert!(!progress.observe("two", Some((2, 120_010)), true));
+        assert!(progress.observe("one", Some((2, 90_000)), true).is_none());
+        assert!(progress.observe("one", Some((2, 110_000)), true).is_none());
+        let evidence = progress.observe("one", Some((2, 110_001)), true).unwrap();
+        assert_eq!(evidence.progressed_ms, 30_001);
+        assert!(progress.observe("one", Some((2, 120_000)), true).is_none());
+        assert!(progress.observe("two", Some((2, 120_010)), true).is_none());
+        assert!(progress.observe("two", Some((2, 151_010)), false).is_none());
+        let first = progress.qualified.unwrap();
+        assert_eq!(first.progressed_ms, 31_000);
+        assert_eq!(
+            progress.observe("two", Some((2, 199_000)), true),
+            Some(first)
+        );
+    }
+
+    #[test]
+    fn detached_progress_can_qualify_after_reattaching_the_same_visit() {
+        let mut progress = Listening::default();
+        assert!(progress.observe("visit", Some((1, 0)), false).is_none());
+        assert!(
+            progress
+                .observe("visit", Some((1, 10_000)), false)
+                .is_none()
+        );
+        assert!(progress.observe("visit", Some((1, 25_000)), true).is_none());
+        let evidence = progress.observe("visit", Some((1, 35_000)), false).unwrap();
+        assert_eq!(evidence.progressed_ms, 35_000);
+        assert!(
+            progress
+                .observe("visit", Some((1, 45_000)), false)
+                .is_none()
+        );
+        assert!(progress.observe("other", Some((2, 0)), false).is_none());
+        assert!(
+            progress
+                .observe("other", Some((2, 51_000)), false)
+                .is_none()
+        );
     }
 
     #[test]

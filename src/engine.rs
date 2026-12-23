@@ -1284,23 +1284,23 @@ impl Engine {
     }
 
     fn record_local_listening(&mut self) {
-        use crate::api::{
-            catalog::{CatalogItem, CatalogKind, Coverage},
-            library::HistoryEntry,
+        use crate::{
+            api::catalog::{CatalogItem, CatalogKind, Coverage},
+            personal_cache::receipts::{Origin, Pending},
         };
         let Some(audio) = &self.audio else { return };
-        let elapsed_ms = (audio.facts().elapsed * 1_000.0) as u64;
-        let (event_id, origin, id, title, album_id, album_name, artists, album_artist, duration) =
+        let rendered_ms = audio.rendered_ms();
+        let (qualified_play, id, title, album_id, album_name, artists, album_artist, duration) =
             if self.local_store.is_some() {
                 let (Some(entry), Some(visit)) =
                     (self.local.current(), self.local.occurrence.as_ref())
                 else {
                     return;
                 };
-                let sample = audio.run_identity().map(|run| (run, elapsed_ms));
-                if !self.listening.observe(visit, sample, true) {
+                let sample = audio.run_identity().map(|run| (run, rendered_ms));
+                let Some(evidence) = self.listening.observe(visit, sample, true) else {
                     return;
-                }
+                };
                 let track = &entry.track;
                 let artists = track
                     .music
@@ -1324,8 +1324,7 @@ impl Engine {
                     })
                     .unwrap_or_default();
                 (
-                    visit.clone(),
-                    "offline",
+                    (visit.clone(), Origin::Offline, evidence),
                     track.id.clone(),
                     track.title.clone(),
                     album_id,
@@ -1377,13 +1376,13 @@ impl Engine {
                     .online
                     .native
                     .listening_run(audio)
-                    .map(|run| (run, elapsed_ms));
-                if !self
-                    .listening
-                    .observe(&event_id, sample, self.online.detached)
-                {
+                    .map(|run| (run, rendered_ms));
+                let Some(evidence) =
+                    self.listening
+                        .observe(&event_id, sample, self.online.detached_owner)
+                else {
                     return;
-                }
+                };
                 let artists = track
                     .artists
                     .iter()
@@ -1393,8 +1392,7 @@ impl Engine {
                     })
                     .collect();
                 (
-                    event_id,
-                    "online",
+                    (event_id, Origin::Online, evidence),
                     track.id.clone(),
                     track.name.clone(),
                     track.album_id.clone(),
@@ -1410,17 +1408,14 @@ impl Engine {
                     track.duration,
                 )
             };
-        self.personal.record_local(
+        let (event_id, origin, evidence) = qualified_play;
+        self.personal.record_play(
             self.epoch,
-            HistoryEntry {
-                id: event_id,
-                played_at: time::OffsetDateTime::now_utc()
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .expect("UTC timestamp"),
-                origin: Some(origin.into()),
-                received_at: None,
-                metadata_missing: false,
-                track: CatalogItem {
+            Pending::new(
+                event_id,
+                origin,
+                evidence,
+                CatalogItem {
                     kind: CatalogKind::Track,
                     id,
                     name: title,
@@ -1438,7 +1433,7 @@ impl Engine {
                     has_audio: true,
                     coverage: Coverage::default(),
                 },
-            },
+            ),
         );
     }
 

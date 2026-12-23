@@ -19,6 +19,9 @@ use std::{
 };
 use tokio::{sync::watch, time::Instant};
 
+#[path = "personal_bridge/play_upload.rs"]
+mod play_upload;
+
 #[derive(Clone, Debug)]
 pub struct Mutation {
     pub command: PersonalCommand,
@@ -118,6 +121,7 @@ struct CacheBinding {
     current_epoch: Arc<AtomicU64>,
     mode: Option<u64>,
     writer: personal_cache::Writer,
+    plays: play_upload::Outbox,
 }
 
 impl CacheBinding {
@@ -502,29 +506,6 @@ impl PersonalAccess {
                 basis.summary.artwork_revision = current.summary.artwork_revision;
                 current == &basis
             })
-    }
-
-    /// Capture the three retained play windows together. Parse timestamps and
-    /// group events outside the reducer lock, including in Work offline.
-    pub(crate) fn history_plays(&self, access: &Access) -> Option<HistoryPlays> {
-        let state = self.state.lock().expect("personal state");
-        let binding = state.cache_binding.as_ref()?;
-        if state.status.epoch != access.epoch
-            || !binding.local(access.epoch)
-            || !binding.session.same_grant(&access.session)
-        {
-            return None;
-        }
-        Some(HistoryPlays {
-            version: *self.changed.borrow(),
-            live: !access.offline
-                && state.status.link == Link::Ready
-                && binding.network(access.epoch),
-            snapshot: state.cache.snapshot.clone(),
-            recent: state.cache.history_recent.items.clone(),
-            local: state.cache.local_recent.clone(),
-            local_omitted_at: state.cache.local_omitted_at,
-        })
     }
 
     /// Observe the same known-clear marker as Recent, including Work offline.
@@ -1196,16 +1177,6 @@ impl PersonalAccess {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct HistoryPlays {
-    pub version: u64,
-    pub live: bool,
-    pub snapshot: Option<Arc<crate::personal::Snapshot>>,
-    pub recent: Option<Arc<Vec<crate::api::library::HistoryEntry>>>,
-    pub local: Arc<Vec<crate::api::library::HistoryEntry>>,
-    pub local_omitted_at: Option<i64>,
-}
-
 pub(crate) struct BrowseView {
     pub status: Status,
     pub layout: crate::personal::PlaylistLayout,
@@ -1249,6 +1220,7 @@ impl PersonalHub {
                 if let Some(binding) = state.cache_binding.as_mut().filter(|b| b.scope == *scope) {
                     binding.session = access.session.clone();
                     binding.writer.rebind(access.session.clone());
+                    binding.plays.bind(access, &self.0);
                     return;
                 }
             }
@@ -1257,7 +1229,8 @@ impl PersonalHub {
         let Some((access, scope)) = admitted else {
             return;
         };
-        let cache = scope.load(); // No publication or reader lock across disk I/O.
+        let mut cache = scope.load(); // No publication or reader lock across disk I/O.
+        let mut plays = play_upload::Outbox::load(&scope, &mut cache);
         let _publication = PUBLICATION_GATE.lock().unwrap();
         let mut state = self.0.state.lock().expect("personal state");
         if access.epoch != state.status.epoch
@@ -1269,7 +1242,9 @@ impl PersonalHub {
         }
         state.cache = cache;
         state.publish_artwork();
+        plays.bind(access, &self.0);
         state.cache_binding = Some(CacheBinding {
+            plays,
             writer: personal_cache::Writer::start(
                 scope.clone(),
                 access.epoch,
@@ -1283,24 +1258,15 @@ impl PersonalHub {
         });
     }
 
-    pub(crate) fn record_local(&self, epoch: u64, mut event: crate::api::library::HistoryEntry) {
+    // Synthetic projection tests also cover legacy plays without evidence.
+    #[cfg(test)]
+    pub(crate) fn record_local(&self, epoch: u64, event: crate::api::library::HistoryEntry) {
         let _publication = PUBLICATION_GATE.lock().unwrap();
         let mut state = self.0.state.lock().expect("personal state");
         if state.status.epoch != epoch
             || !state.cache_binding.as_ref().is_some_and(|b| b.local(epoch))
         {
             return;
-        }
-        // Prefer complete catalog metadata where a saved projection has it.
-        if let Some(track) = state
-            .cache
-            .details
-            .values()
-            .flat_map(|d| d.playlist.rows.iter())
-            .find(|row| row.track.id == event.track.id)
-            .map(|row| row.track.clone())
-        {
-            event.track = track;
         }
         if state.cache.record(event) {
             state.history_revision = state.history_revision.wrapping_add(1);
@@ -1372,6 +1338,11 @@ impl PersonalHub {
             && !(state.status.link == Link::Disconnected && link == Link::Gap)
         {
             state.status.link = link;
+            if link == Link::Disconnected
+                && let Some(binding) = state.cache_binding.as_mut()
+            {
+                binding.plays.disconnect();
+            }
             state.status.interruption = state.status.interruption.wrapping_add(1);
             state.interrupt();
             state.observations.clear();
@@ -1618,14 +1589,9 @@ impl PersonalHub {
                     state.cache.history_recent.clear = Some(clear);
                     state.cache.history_recent.items = None;
                 }
-                if snapshot
-                    || recent_delta
-                        && state
-                            .replica
-                            .snapshot()
-                            .zip(state.cache.snapshot.as_ref())
-                            .is_some_and(|(current, cached)| current.recent != cached.recent)
-                {
+                // Even an empty edit invalidates all history reads. It signals
+                // a commit outside the bounded tail, never a clear.
+                if snapshot || recent_delta {
                     state.history_revision = state.history_revision.wrapping_add(1);
                 }
                 if cache_changed {

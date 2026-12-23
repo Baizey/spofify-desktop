@@ -3827,19 +3827,19 @@ mod tests {
     async fn automatic_cutover_on_exact_pcm_eof_credits_the_same_visit() {
         use crate::{desk::Access, pages::Route};
         let mut e = crate::engine::tests::engine();
-        let api = Arc::new(connection("http://127.0.0.1:19431").unwrap());
+        let wire = crate::api::tests::Wire::new(vec![]);
+        let api = Arc::new(wire.api());
         let session = api.test_session();
         let personal = e.personal.access();
-        e.personal.bind_cache(
-            Some(&Access {
-                epoch: e.epoch,
-                api: api.clone(),
-                session: session.clone(),
-                offline: false,
-                personal: personal.clone(),
-            }),
-            &e.shared_epoch,
-        );
+        let access = Access {
+            epoch: e.epoch,
+            api: api.clone(),
+            session: session.clone(),
+            offline: false,
+            personal: personal.clone(),
+        };
+        let scope = crate::personal_cache::Scope::new(&access).unwrap();
+        e.personal.bind_cache(Some(&access), &e.shared_epoch);
         let (mixer, mut samples) = rodio::mixer::mixer(1, 8000);
         let mut audio = Audio::new_account_scoped(
             session.clone(),
@@ -3915,6 +3915,17 @@ mod tests {
             page.rows[0].key,
             crate::pages::RowKey::HistoryEvent(format!("online:v3:{id}"))
         );
+        let pending = scope.pending();
+        assert_eq!(pending.len(), 1);
+        let payload = serde_json::to_value(&pending[0].receipt).unwrap();
+        assert_eq!(payload["eventId"], format!("v3:{id}"));
+        assert_eq!(payload["origin"], "online");
+        assert_eq!(payload["trackId"], "song");
+        assert_eq!(payload["progressedMs"], payload["elapsedMs"]);
+        assert!((30_001..=31_000).contains(&payload["progressedMs"].as_u64().unwrap()));
+        assert_eq!(wire.request_count(), 0);
+        let root = crate::personal_cache::Scope::play_directory().unwrap();
+        scope.unlink_play(&root, &pending[0].receipt).unwrap();
     }
 
     #[tokio::test]
