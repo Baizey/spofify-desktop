@@ -102,6 +102,18 @@ impl Listening {
         None
     }
 
+    // Once Go has published this visit, a later disconnect cannot turn it
+    // back into pending local history, even after a clear or tail eviction.
+    pub fn confirmed(&mut self, recent: &[HistoryEntry]) {
+        if self.event.starts_with("v3:")
+            && recent
+                .iter()
+                .any(|entry| history_recent::event_key(entry) == ("online", self.event.as_str()))
+        {
+            self.submitted = true;
+        }
+    }
+
     pub fn suspend(&mut self) {
         self.prior = None;
     }
@@ -651,6 +663,28 @@ mod tests {
         assert_eq!(
             progress.observe("two", Some((2, 199_000)), true),
             Some(first)
+        );
+    }
+
+    #[test]
+    fn late_detach_after_clear_does_not_restage_an_observed_visit() {
+        let event = "v3:attached";
+        let mut listening = Listening::default();
+        assert!(listening.observe(event, Some((1, 0)), false).is_none());
+        assert!(listening.observe(event, Some((1, 31_000)), false).is_none());
+        let mut row = play(event, "2026-03-01T00:00:00Z");
+        row.origin = Some("offline".into());
+        listening.confirmed(std::slice::from_ref(&row));
+        assert!(!listening.submitted);
+        row.origin = None;
+        listening.confirmed(&[row]);
+        listening.confirmed(&[]);
+        assert!(listening.observe(event, Some((1, 35_000)), true).is_none());
+        assert!(listening.observe("v3:repeat", Some((1, 0)), true).is_none());
+        assert!(
+            listening
+                .observe("v3:repeat", Some((1, 31_000)), true)
+                .is_some()
         );
     }
 

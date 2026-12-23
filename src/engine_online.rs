@@ -933,12 +933,24 @@ impl Engine {
                     self.repair(generation);
                     return;
                 };
+                let history = matches!(&update, PersonalUpdate::Snapshot(_))
+                    || matches!(&update, PersonalUpdate::Change(change) if change.recent.is_some());
                 match self
                     .personal
                     .receive_stamped(self.epoch, generation, update, stamp)
                 {
-                    Ok(Some(command)) => self.send_personal(self.epoch, generation, &command),
-                    Ok(None) => {}
+                    Ok(command) => {
+                        if history {
+                            self.personal.access().read(|_, replica| {
+                                if let Some(snapshot) = replica.snapshot() {
+                                    self.listening.confirmed(&snapshot.recent);
+                                }
+                            });
+                        }
+                        if let Some(command) = command {
+                            self.send_personal(self.epoch, generation, &command);
+                        }
+                    }
                     Err(_) => self.repair(generation),
                 }
             }
