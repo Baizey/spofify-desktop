@@ -10,7 +10,7 @@ import tempfile
 from fixture import Failure, fixture, private_env
 
 
-GO_REVISION = "5e8f4b16819215874e3499ffad3708758ee29408"
+GO_REVISION = "e2dc51479d3d123bbf59928db86a9e10508d21ee"
 MIX_REVISION = "fee7e065dd57f4e7e7cfdf115a8971042024163a"
 
 

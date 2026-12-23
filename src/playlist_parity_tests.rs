@@ -743,9 +743,16 @@ async fn real_go_playlist_parity() {
                     if state.delta.queue.is_some() && state.delta.cursor.is_some() =>
                 {
                     let selected = state.delta.cursor.unwrap().key;
-                    let rows = state.delta.queue.unwrap().rows;
-                    let track = rows.iter().find(|r| r.key == selected).unwrap();
-                    assert_eq!(track.entry_id.as_deref(), Some(second_entry.as_str()));
+                    let edit = state.delta.queue.unwrap();
+                    let rows = &edit.rows;
+                    assert!(rows.iter().map(|r| &r.id).eq(ids));
+                    assert!(
+                        rows.iter()
+                            .map(|r| r.entry_id.as_ref())
+                            .eq(part.rows.iter().map(|r| Some(&r.id)))
+                    );
+                    assert_eq!(edit.collection_first, rows[0].key);
+                    assert_eq!(selected, rows[1].key);
                     break;
                 }
                 EventKind::Result(result)
@@ -862,6 +869,10 @@ async fn real_go_playlist_parity() {
         queue[index].source.as_ref().unwrap().entry_id.as_deref(),
         Some(second_entry.as_str())
     );
+    let mut local = player::LocalQueue::default();
+    assert_eq!(local.replace(queue, index, false), player::Change::Start);
+    assert_eq!(local.position, Some(1));
+    assert!(local.entries.iter().map(|e| &e.track.id).eq(ids));
     assert!(
         Store::open_default(&other)
             .unwrap()

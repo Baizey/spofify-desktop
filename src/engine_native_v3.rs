@@ -4,7 +4,7 @@
 use crate::{
     audio::{Audio, Facts},
     audio_input::AudioInput,
-    playback_sync::{interrupts_play, matches_play_selection},
+    playback_sync::{interrupts_play, matches_play_selection, successor},
     player::Authority,
     socket::{
         Action, Advance, Command, Cursor, Intent, Observation, ObservationStatus, Repeat, Report,
@@ -1827,19 +1827,6 @@ fn compatible_position(facts: Facts, row: Option<&Track>) -> u64 {
 fn bounded_position(ms: u64, row: Option<&Track>) -> u64 {
     row.filter(|r| r.duration > 0.0)
         .map_or(ms, |r| ms.min((r.duration * 1000.0).round() as u64))
-}
-
-fn successor(state: &State, key: u64, natural: bool) -> Option<u64> {
-    let i = state.queue.iter().position(|r| r.key == key)?;
-    Some(if natural && state.repeat == Repeat::One {
-        key
-    } else if let Some(row) = state.queue.get(i + 1) {
-        row.key
-    } else if state.repeat == Repeat::All {
-        state.queue[0].key
-    } else {
-        0
-    })
 }
 
 #[cfg(test)]
