@@ -41,7 +41,7 @@ def main():
             env["SPOFIFY_HISTORY_RECENT_SYNTHETIC"] = "1"
             return run_test(desktop, root, env, "api::tests::synthetic_history_recent_reader")
         go = args.fixture_binary.resolve(strict=True)
-        with fixture(go, root, env, args.fixture_revision, extra_args=("--history-recent",)) as ready:
+        with fixture(go, root, env, args.fixture_revision, extra_args=("--history-recent", "--history-sync")) as ready:
             if "historyRecent" not in ready:
                 raise Failure("Go readiness descriptor does not contain historyRecent")
             env["SPOFIFY_HISTORY_RECENT_FIXTURE"] = json.dumps(ready)

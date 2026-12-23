@@ -590,14 +590,15 @@ impl Engine {
         self.stop();
         self.online.detached_owner = false;
         self.online.detached = false;
-        if let (Some(state), Some(position_ms), Some(audio)) = (
+        if let (Some(session), Some(state), Some(position_ms), Some(audio)) = (
+            self.online.projection.session_id(),
             self.online.projection.confirmed(),
             self.online.projection.confirmed_position_ms(),
             &mut self.audio,
         ) {
             self.online
                 .native
-                .isolate_follower(state, position_ms, audio);
+                .isolate_follower(session, state, position_ms, audio);
             self.online.detached = true;
             self.online.gap = false; // repair only applies to the retired binding
         }
@@ -932,12 +933,24 @@ impl Engine {
                     self.repair(generation);
                     return;
                 };
+                let history = matches!(&update, PersonalUpdate::Snapshot(_))
+                    || matches!(&update, PersonalUpdate::Change(change) if change.recent.is_some());
                 match self
                     .personal
                     .receive_stamped(self.epoch, generation, update, stamp)
                 {
-                    Ok(Some(command)) => self.send_personal(self.epoch, generation, &command),
-                    Ok(None) => {}
+                    Ok(command) => {
+                        if history {
+                            self.personal.access().read(|_, replica| {
+                                if let Some(snapshot) = replica.snapshot() {
+                                    self.listening.confirmed(&snapshot.recent);
+                                }
+                            });
+                        }
+                        if let Some(command) = command {
+                            self.send_personal(self.epoch, generation, &command);
+                        }
+                    }
                     Err(_) => self.repair(generation),
                 }
             }
@@ -3827,19 +3840,19 @@ mod tests {
     async fn automatic_cutover_on_exact_pcm_eof_credits_the_same_visit() {
         use crate::{desk::Access, pages::Route};
         let mut e = crate::engine::tests::engine();
-        let api = Arc::new(connection("http://127.0.0.1:19431").unwrap());
+        let wire = crate::api::tests::Wire::new(vec![]);
+        let api = Arc::new(wire.api());
         let session = api.test_session();
         let personal = e.personal.access();
-        e.personal.bind_cache(
-            Some(&Access {
-                epoch: e.epoch,
-                api: api.clone(),
-                session: session.clone(),
-                offline: false,
-                personal: personal.clone(),
-            }),
-            &e.shared_epoch,
-        );
+        let access = Access {
+            epoch: e.epoch,
+            api: api.clone(),
+            session: session.clone(),
+            offline: false,
+            personal: personal.clone(),
+        };
+        let scope = crate::personal_cache::Scope::new(&access).unwrap();
+        e.personal.bind_cache(Some(&access), &e.shared_epoch);
         let (mixer, mut samples) = rodio::mixer::mixer(1, 8000);
         let mut audio = Audio::new_account_scoped(
             session.clone(),
@@ -3915,6 +3928,17 @@ mod tests {
             page.rows[0].key,
             crate::pages::RowKey::HistoryEvent(format!("online:v3:{id}"))
         );
+        let pending = scope.pending();
+        assert_eq!(pending.len(), 1);
+        let payload = serde_json::to_value(&pending[0].receipt).unwrap();
+        assert_eq!(payload["eventId"], format!("v3:{id}"));
+        assert_eq!(payload["origin"], "online");
+        assert_eq!(payload["trackId"], "song");
+        assert_eq!(payload["progressedMs"], payload["elapsedMs"]);
+        assert!((30_001..=31_000).contains(&payload["progressedMs"].as_u64().unwrap()));
+        assert_eq!(wire.request_count(), 0);
+        let root = crate::personal_cache::Scope::play_directory().unwrap();
+        scope.unlink_play(&root, &pending[0].receipt).unwrap();
     }
 
     #[tokio::test]
@@ -4209,6 +4233,38 @@ mod tests {
         assert_eq!(e.player_view().output, "phone");
         assert!(next_command(&mut peer).is_none());
         assert!(pcm.by_ref().take(80).all(|s| s == 0.0));
+    }
+
+    #[tokio::test]
+    async fn follower_visit_retains_its_original_room_across_an_unrelated_opening_snapshot() {
+        let (mut e, peer, _pcm) = start_fixture();
+        let room = roster_snapshot(&e, Some("phone"), 2);
+        peer.set_opening_snapshot(&room, false);
+        e.tick_with_event(Some(start_event(EventKind::Snapshot(room.clone()))));
+        peer.link.send_replace(Link::Disconnected);
+        e.tick();
+        e.detached_action(Action::CycleRepeat);
+        assert!(e.online.detached_owner);
+        assert_eq!(e.online.native.listening_session_id(), Some("room"));
+        assert!(
+            e.online.native.session_id().is_none(),
+            "not an execution grant"
+        );
+        let mut other = room;
+        other.session_id = "new-room".into();
+        other.connection_id = "new-binding".into();
+        let generation = START_TRANSPORT + 1;
+        let session = e.account.as_ref().unwrap().session.clone();
+        let (socket, peer) = socket::Socket::test_peer(session, generation);
+        peer.set_opening_snapshot(&other, false);
+        e.socket = Some(socket);
+        e.tick_with_event(Some(Event {
+            generation,
+            kind: EventKind::Snapshot(other),
+            personal_stamp: None,
+        }));
+        assert_eq!(e.online.projection.session_id(), Some("new-room"));
+        assert_eq!(e.online.native.listening_session_id(), Some("room"));
     }
 
     #[tokio::test]

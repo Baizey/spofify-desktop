@@ -19,6 +19,9 @@ use std::{
 };
 use tokio::{sync::watch, time::Instant};
 
+#[path = "personal_bridge/play_upload.rs"]
+mod play_upload;
+
 #[derive(Clone, Debug)]
 pub struct Mutation {
     pub command: PersonalCommand,
@@ -118,6 +121,7 @@ struct CacheBinding {
     current_epoch: Arc<AtomicU64>,
     mode: Option<u64>,
     writer: personal_cache::Writer,
+    plays: play_upload::Outbox,
 }
 
 impl CacheBinding {
@@ -431,7 +435,9 @@ impl PersonalAccess {
         if state.status.epoch != epoch || !state.cache_binding.as_ref()?.local(epoch) {
             return None;
         }
-        state.cache.projection(route)
+        state
+            .cache
+            .projection(route, state.cache_binding.as_ref()?.plays.offline())
     }
 
     pub(crate) fn admits_playlist_play(&self, observed: Status, id: &str, revision: u64) -> bool {
@@ -504,29 +510,6 @@ impl PersonalAccess {
             })
     }
 
-    /// Capture the three retained play windows together. Parse timestamps and
-    /// group events outside the reducer lock, including in Work offline.
-    pub(crate) fn history_plays(&self, access: &Access) -> Option<HistoryPlays> {
-        let state = self.state.lock().expect("personal state");
-        let binding = state.cache_binding.as_ref()?;
-        if state.status.epoch != access.epoch
-            || !binding.local(access.epoch)
-            || !binding.session.same_grant(&access.session)
-        {
-            return None;
-        }
-        Some(HistoryPlays {
-            version: *self.changed.borrow(),
-            live: !access.offline
-                && state.status.link == Link::Ready
-                && binding.network(access.epoch),
-            snapshot: state.cache.snapshot.clone(),
-            recent: state.cache.history_recent.items.clone(),
-            local: state.cache.local_recent.clone(),
-            local_omitted_at: state.cache.local_omitted_at,
-        })
-    }
-
     /// Observe the same known-clear marker as Recent, including Work offline.
     /// No new socket fields or durable Top data are needed.
     pub(crate) fn history_calendar_stamp(
@@ -578,6 +561,7 @@ impl PersonalAccess {
         {
             return;
         }
+        state.confirm_plays();
         state
             .cache_binding
             .as_ref()
@@ -1003,7 +987,7 @@ impl PersonalAccess {
             .cache_binding
             .as_ref()
             .filter(|b| current && b.local(epoch))
-            .and_then(|_| state.cache.projection(route));
+            .and_then(|binding| state.cache.projection(route, binding.plays.offline()));
         let detail_live = match route {
             crate::pages::Route::Playlist(id) => state.replica.current_detail(id).is_some(),
             _ => false,
@@ -1196,16 +1180,6 @@ impl PersonalAccess {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct HistoryPlays {
-    pub version: u64,
-    pub live: bool,
-    pub snapshot: Option<Arc<crate::personal::Snapshot>>,
-    pub recent: Option<Arc<Vec<crate::api::library::HistoryEntry>>>,
-    pub local: Arc<Vec<crate::api::library::HistoryEntry>>,
-    pub local_omitted_at: Option<i64>,
-}
-
 pub(crate) struct BrowseView {
     pub status: Status,
     pub layout: crate::personal::PlaylistLayout,
@@ -1249,6 +1223,7 @@ impl PersonalHub {
                 if let Some(binding) = state.cache_binding.as_mut().filter(|b| b.scope == *scope) {
                     binding.session = access.session.clone();
                     binding.writer.rebind(access.session.clone());
+                    binding.plays.bind(access, &self.0);
                     return;
                 }
             }
@@ -1257,7 +1232,8 @@ impl PersonalHub {
         let Some((access, scope)) = admitted else {
             return;
         };
-        let cache = scope.load(); // No publication or reader lock across disk I/O.
+        let mut cache = scope.load(); // No publication or reader lock across disk I/O.
+        let mut plays = play_upload::Outbox::load(&scope, &mut cache);
         let _publication = PUBLICATION_GATE.lock().unwrap();
         let mut state = self.0.state.lock().expect("personal state");
         if access.epoch != state.status.epoch
@@ -1269,7 +1245,9 @@ impl PersonalHub {
         }
         state.cache = cache;
         state.publish_artwork();
+        plays.bind(access, &self.0);
         state.cache_binding = Some(CacheBinding {
+            plays,
             writer: personal_cache::Writer::start(
                 scope.clone(),
                 access.epoch,
@@ -1281,9 +1259,12 @@ impl PersonalHub {
             current_epoch: current_epoch.clone(),
             mode: None,
         });
+        state.confirm_plays();
     }
 
-    pub(crate) fn record_local(&self, epoch: u64, mut event: crate::api::library::HistoryEntry) {
+    // Synthetic projection tests can stage an overlay without a network write.
+    #[cfg(test)]
+    pub(crate) fn record_local(&self, epoch: u64, event: crate::api::library::HistoryEntry) {
         let _publication = PUBLICATION_GATE.lock().unwrap();
         let mut state = self.0.state.lock().expect("personal state");
         if state.status.epoch != epoch
@@ -1291,18 +1272,7 @@ impl PersonalHub {
         {
             return;
         }
-        // Prefer complete catalog metadata where a saved projection has it.
-        if let Some(track) = state
-            .cache
-            .details
-            .values()
-            .flat_map(|d| d.playlist.rows.iter())
-            .find(|row| row.track.id == event.track.id)
-            .map(|row| row.track.clone())
-        {
-            event.track = track;
-        }
-        if state.cache.record(event) {
+        if state.cache.record_pending(event) {
             state.history_revision = state.history_revision.wrapping_add(1);
             state
                 .cache_binding
@@ -1372,6 +1342,11 @@ impl PersonalHub {
             && !(state.status.link == Link::Disconnected && link == Link::Gap)
         {
             state.status.link = link;
+            if link == Link::Disconnected
+                && let Some(binding) = state.cache_binding.as_mut()
+            {
+                binding.plays.disconnect();
+            }
             state.status.interruption = state.status.interruption.wrapping_add(1);
             state.interrupt();
             state.observations.clear();
@@ -1618,14 +1593,9 @@ impl PersonalHub {
                     state.cache.history_recent.clear = Some(clear);
                     state.cache.history_recent.items = None;
                 }
-                if snapshot
-                    || recent_delta
-                        && state
-                            .replica
-                            .snapshot()
-                            .zip(state.cache.snapshot.as_ref())
-                            .is_some_and(|(current, cached)| current.recent != cached.recent)
-                {
+                // Even an empty edit invalidates all history reads. It signals
+                // a commit outside the bounded tail, never a clear.
+                if snapshot || recent_delta {
                     state.history_revision = state.history_revision.wrapping_add(1);
                 }
                 if cache_changed {
@@ -1646,6 +1616,9 @@ impl PersonalHub {
                             binding.writer.publish(cache);
                         }
                     }
+                }
+                if snapshot || recent_delta {
+                    state.confirm_plays();
                 }
                 if state.quick.searching()
                     && state.quick.watched() != state.replica.watched_playlist()
@@ -2107,10 +2080,14 @@ mod tests {
         let durable: Cache =
             serde_json::from_slice(&serde_json::to_vec(&state.cache).unwrap()).unwrap();
         assert_eq!(
-            durable.projection(&Route::Playlists).unwrap().rows.len(),
+            durable
+                .projection(&Route::Playlists, true)
+                .unwrap()
+                .rows
+                .len(),
             100
         );
-        assert!(durable.projection(&route).is_none());
+        assert!(durable.projection(&route, true).is_none());
         assert!(!durable.details.contains_key(&known.id));
     }
 
@@ -2215,12 +2192,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .cache
-                .projection(&route)
+                .projection(&route, true)
                 .is_some()
         );
         assert_eq!(send(4, 7, "mix", 11), None);
         let state = hub.0.state.lock().unwrap();
-        assert!(state.cache.projection(&route).is_none());
+        assert!(state.cache.projection(&route, true).is_none());
         assert!(!state.replica.accepts_sync(&read));
         assert!(state.replica.playlist_unavailable());
         assert_eq!(state.status.link, Link::Ready);

@@ -242,6 +242,13 @@ impl Audio {
         self.primary.as_ref().map(|run| run.identity)
     }
 
+    /// Only rendered PCM, never a seek offset or a display duration at EOF.
+    pub(crate) fn rendered_ms(&self) -> u64 {
+        self.primary
+            .as_ref()
+            .map_or(0, |run| run.pcm.position().as_millis() as u64)
+    }
+
     pub(crate) fn saved_playback(
         &self,
         id: &str,

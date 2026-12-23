@@ -7540,11 +7540,10 @@ pub fn start(
             let mut top_local = TopLocalPlayback::default();
             let mut scan_top = false;
             let mut zone = history_calendar::Zone::device();
-            let mut week = rail_history::Week::default();
+            let mut week = None;
             let mut active_playlist = None;
             loop {
                 b.resume_search();
-                week.sync(&b, &zone);
                 let selected = b.rail_selection();
                 if selected != active_playlist.as_deref() {
                     active_playlist = selected.map(str::to_owned);
@@ -7554,6 +7553,11 @@ pub fn start(
                 let top = leaf.is_some();
                 recent.update(b.access.as_ref().filter(|_| b.route == Route::History));
                 let next_top = calendar.sync(b.access.as_ref(), leaf, &zone);
+                if week != calendar.weekly {
+                    week.clone_from(&calendar.weekly);
+                    let snapshot = week.clone();
+                    b.scoped_ui(move |ui| ui.set_rail_week(snapshot.as_deref().map(rail_history::chart).unwrap_or_default()));
+                }
                 let top_access = b.access.as_ref().filter(|_| top);
                 let mode = top_access.map(top_mode);
                 top_local.sync(top_local_binding(top_access, &next_top.scope, b.epoch.load(Ordering::SeqCst)));
@@ -7588,7 +7592,7 @@ pub fn start(
                     result=TrackSave::wait(&mut b.track_save)=>b.track_saved(result),
                     Ok(())=top_visibility.changed()=>{},
                     result=b.layout.wait()=>b.layout_changed(result),
-                    result=calendar.wait()=>calendar.complete(result),
+                    _=calendar.wait()=>{},
                     records=top_downloads.wait()=>top_downloads.complete(records),
                     result=top_local.wait()=>{
                         // A UI leaf change can arrive after this select polled the visibility

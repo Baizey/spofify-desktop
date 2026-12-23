@@ -28,6 +28,21 @@ fn project(value: Value, period: &str, zone: &Zone) -> Option<Snapshot> {
 }
 
 #[test]
+fn week_requires_seven_counts_and_a_real_date_without_overflow() {
+    let project = |value| serde_json::from_value::<WireWeek>(value).ok()?.project();
+    for counts in [
+        json!([1, 2]),
+        json!([0, 0, 0, 0, 0, 0, -1]),
+        json!([u64::MAX, 0, 0, 0, 0, 0, 1]),
+    ] {
+        assert!(project(json!({"today":"2026-01-01","counts":counts})).is_none());
+    }
+    assert!(project(json!({"today":"2026-02-29","counts":[0,0,0,0,0,0,0]})).is_none());
+    let zero = project(json!({"today":"2026-01-01","counts":[0,0,0,0,0,0,0]})).unwrap();
+    assert_eq!(zero.total, 0);
+}
+
+#[test]
 fn exact_zone_and_all_time_envelope_preserve_rank_order() {
     let utc = Zone::parse("UTC").unwrap();
     let fixed = Zone::parse("+05:45").unwrap();
@@ -150,19 +165,26 @@ async fn timezone_change_discards_a_ready_obsolete_fetch_and_does_not_read_its_c
     let instant = now("2026-03-01T04:30:00Z");
     let mut cal = Calendar::default();
     let before = cal.sync_at(None, Some(Leaf::Month), &utc, instant);
-    let obsolete = cal.key.clone().unwrap();
-    cal.task = Some((obsolete.clone(), 1, tokio::spawn(std::future::pending())));
-    cal.complete(Some(Ok(project(
-        envelope("2026-03", "UTC"),
-        "2026-03",
-        &utc,
-    )
-    .unwrap())));
+    cal.week.task = Some((1, tokio::spawn(std::future::pending())));
+    cal.week.done = Some(Ok(WeekSnapshot {
+        today: utc.date(instant),
+        counts: [1; 7],
+        total: 7,
+    }));
+    cal.top.task = Some((1, tokio::spawn(std::future::pending())));
+    cal.top.done = Some(Ok(
+        project(envelope("2026-03", "UTC"), "2026-03", &utc).unwrap()
+    ));
     let after = cal.sync_at(None, Some(Leaf::Month), &west, instant);
     assert_eq!(after.period_key, "2026-02");
     assert_ne!(before.scope, after.scope);
-    assert!(cal.cache.get(&obsolete).is_none());
-    assert!(cal.task.is_none() && cal.done.is_none());
+    assert!(cal.top.cache.is_empty());
+    assert!(cal.top.task.is_none() && cal.top.done.is_none());
+    assert!(cal.week.cache.is_empty() && cal.week.task.is_none() && cal.week.done.is_none());
+    assert_eq!(cal.week.key, Some((west.clone(), west.date(instant))));
+    let tomorrow = instant + chrono::Days::new(1);
+    cal.sync_at(None, None, &west, tomorrow);
+    assert_eq!(cal.week.key, Some((west.clone(), west.date(tomorrow))));
 }
 
 #[derive(Deserialize)]

@@ -879,6 +879,38 @@ impl Api {
         Ok((self.origin.as_str(), &session.secrets.account_id))
     }
 
+    /// One attempt only. The durable outbox, not the HTTP transport, owns retries.
+    pub(crate) async fn post_play_receipt(
+        &self,
+        session: &Session,
+        receipt: &crate::personal_cache::receipts::Receipt,
+    ) -> Result<(), ApiError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Ack {
+            event_id: String,
+            received_at_ms: i64,
+            #[serde(rename = "duplicate")]
+            _duplicate: bool,
+        }
+        self.with_authenticated_network(session, async {
+            let request = self
+                .request_with_method(
+                    reqwest::Method::POST,
+                    self.origin.endpoint("/api/me/offline/v1/play-receipts"),
+                )?
+                .header(header::COOKIE, session.cookie()?.clone())
+                .header("X-CSRF-Token", session.csrf()?.clone())
+                .json(receipt);
+            let ack: Ack = self.personal_send_bounded(session, request, 2048).await?;
+            if ack.event_id != receipt.event_id || ack.received_at_ms < 0 {
+                return Err(INVALID_RESPONSE);
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub(crate) async fn history_recent(
         &self,
         session: &Session,
@@ -893,10 +925,30 @@ impl Api {
     }
 
     fn history_recent_request(&self, session: &Session) -> Result<RequestBuilder, ApiError> {
+        self.history_request(session, crate::history_recent::PATH)
+    }
+
+    fn history_request(&self, session: &Session, path: &str) -> Result<RequestBuilder, ApiError> {
         Ok(self
-            .request(self.origin.endpoint(crate::history_recent::PATH))?
+            .request(self.origin.endpoint(path))?
             .header(header::CACHE_CONTROL, "no-cache, no-store")
             .header(header::COOKIE, session.cookie()?.clone()))
+    }
+
+    pub(crate) async fn history_week(
+        &self,
+        session: &Session,
+        zone: &crate::history_calendar::Zone,
+    ) -> Result<crate::history_calendar::WeekSnapshot, ApiError> {
+        self.with_authenticated_network(session, async {
+            let request = self
+                .history_request(session, "/api/me/history/v1/week")?
+                .query(&[("timeZone", zone.as_str())]);
+            let wire: crate::history_calendar::WireWeek =
+                self.personal_send(session, request).await?;
+            wire.project().ok_or(INVALID_RESPONSE)
+        })
+        .await
     }
 
     pub(crate) async fn history_top(
@@ -951,21 +1003,27 @@ impl Api {
         if !valid_period(period) {
             return Err(INVALID_INPUT);
         }
-        Ok(self
-            .request(self.origin.endpoint(TOP_PATH))?
-            .header(header::CACHE_CONTROL, "no-cache, no-store")
-            .header(header::COOKIE, session.cookie()?.clone())
-            .query(&[
-                ("period", period),
-                ("kind", kind.as_str()),
-                ("timeZone", zone.as_str()),
-            ]))
+        Ok(self.history_request(session, TOP_PATH)?.query(&[
+            ("period", period),
+            ("kind", kind.as_str()),
+            ("timeZone", zone.as_str()),
+        ]))
     }
 
     async fn personal_send<T: serde::de::DeserializeOwned>(
         &self,
         session: &Session,
         request: RequestBuilder,
+    ) -> Result<T, ApiError> {
+        self.personal_send_bounded(session, request, catalog::CATALOG_BODY)
+            .await
+    }
+
+    async fn personal_send_bounded<T: serde::de::DeserializeOwned>(
+        &self,
+        session: &Session,
+        request: RequestBuilder,
+        bound: usize,
     ) -> Result<T, ApiError> {
         let transport = api_auth::auth_probe_transport;
         let response = self
@@ -974,12 +1032,9 @@ impl Api {
         if response.status() != 200 {
             return Err(INVALID_RESPONSE);
         }
-        tokio::time::timeout(
-            BODY_STALL,
-            decode_with(response, catalog::CATALOG_BODY, transport),
-        )
-        .await
-        .map_err(|_| api_auth::TRANSIENT_NETWORK)?
+        tokio::time::timeout(BODY_STALL, decode_with(response, bound, transport))
+            .await
+            .map_err(|_| api_auth::TRANSIENT_NETWORK)?
     }
 
     pub(crate) async fn track_resource(
@@ -1908,6 +1963,11 @@ pub(crate) mod tests {
         include!("api_auth_tests.rs");
     }
 
+    mod play_receipts {
+        use super::*;
+        include!("api_play_receipt_tests.rs");
+    }
+
     mod tokens_api {
         use super::*;
         include!("api_tokens_tests.rs");
@@ -2225,7 +2285,9 @@ pub(crate) mod tests {
             .unwrap();
         };
         let hub = PersonalHub::default();
-        let api = Arc::new(Api::new(Origin::parse("http://127.0.0.1:12345").unwrap()).unwrap());
+        // A clock refusal retains the real outbox row through every refresh.
+        let wire = Wire::new(vec![reply(422, &[], "")]);
+        let api = Arc::new(wire.api());
         let session = api.test_session();
         let access = Access {
             api,
@@ -2270,11 +2332,23 @@ pub(crate) mod tests {
                 .observed(before, &crate::personal_bridge::Effect::ClearHistory),
             None
         );
-        // Neither visit is in the socket tail. They share an event ID and
-        // timestamp, but distinct tracks ensure track dedup cannot conceal
-        // a resurrection. Only the online event is confirmed by REST.
+        // Neither visit is in the socket tail. Distinct tracks ensure track
+        // dedup cannot conceal a resurrection. REST supersedes the legacy
+        // row but must not remove pending evidence from another origin.
+        use crate::personal_cache::receipts::{Origin as PlayOrigin, Pending, Qualification};
         hub.record_local(1, detached.clone());
-        hub.record_local(1, local_only);
+        hub.record_play(
+            1,
+            Pending::new(
+                local_only.id,
+                PlayOrigin::Offline,
+                Qualification {
+                    occurred_at_ms: 1_781_085_600_000,
+                    progressed_ms: 30_001,
+                },
+                local_only.track,
+            ),
+        );
         let matched = crate::pages::RowKey::HistoryEvent("online:third".into());
         let surviving = crate::pages::RowKey::HistoryEvent("offline:third".into());
         let assert_both_visits = |page: &crate::pages::Page| {

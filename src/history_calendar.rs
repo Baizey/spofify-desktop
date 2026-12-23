@@ -1,4 +1,5 @@
-//! Device-zone History rankings, independent of Recent reads and playback.
+//! Server-calculated calendar history. Rankings and the weekly sidebar share
+//! account, clear, network and change fences, but not the Recent row cache.
 use std::{
     collections::{HashSet, VecDeque},
     sync::Arc,
@@ -309,19 +310,35 @@ struct Key {
     zone: Zone,
     kind: Kind,
 }
-#[derive(Default)]
-struct Cache(VecDeque<(Key, Arc<Snapshot>)>);
-impl Cache {
-    fn put(&mut self, key: Key, snapshot: Snapshot) {
-        self.0.retain(|(old, _)| *old != key);
-        self.0.push_front((key, Arc::new(snapshot)));
-        self.0.truncate(CACHE_BUCKETS);
-    }
-    fn get(&self, key: &Key) -> Option<Arc<Snapshot>> {
-        self.0
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, data)| data.clone())
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WireWeek {
+    today: String,
+    counts: [u64; 7],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WeekSnapshot {
+    pub today: NaiveDate,
+    pub counts: [u64; 7],
+    pub total: u64,
+}
+
+impl WireWeek {
+    pub(crate) fn project(self) -> Option<WeekSnapshot> {
+        let today = self.today.parse::<NaiveDate>().ok()?;
+        if today.to_string() != self.today || !(1..=9999).contains(&today.year()) {
+            return None;
+        }
+        Some(WeekSnapshot {
+            today,
+            total: self
+                .counts
+                .iter()
+                .copied()
+                .try_fold(0u64, u64::checked_add)?,
+            counts: self.counts,
+        })
     }
 }
 
@@ -343,11 +360,132 @@ pub(crate) struct View {
 #[derive(PartialEq, Eq)]
 struct Account(u64, String, String);
 struct Online(Session, u64);
-type Outcome = Result<Snapshot, ApiError>;
+type Wanted<'a> = Option<(&'a Access, u64, u64)>;
+
+// A read is scoped to one query and grant. Bursts of events (notably a
+// reconnect backlog) need at most one running read and one follow-up.
+struct Projection<K, T> {
+    online: Option<Online>,
+    key: Option<K>,
+    cache: VecDeque<(K, Arc<T>)>,
+    worked: Option<u64>,
+    task: Option<(u64, JoinHandle<Result<T, ApiError>>)>,
+    done: Option<Result<T, ApiError>>,
+    unavailable: bool,
+    failed: bool,
+}
+
+impl<K, T> Default for Projection<K, T> {
+    fn default() -> Self {
+        Self {
+            online: None,
+            key: None,
+            cache: VecDeque::new(),
+            worked: None,
+            task: None,
+            done: None,
+            unavailable: false,
+            failed: false,
+        }
+    }
+}
+
+impl<K, T> Drop for Projection<K, T> {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+impl<K, T> Projection<K, T> {
+    fn cancel(&mut self) {
+        if let Some((_, handle)) = self.task.take() {
+            handle.abort();
+        }
+        self.done = None;
+        self.worked = None;
+    }
+
+    async fn wait(&mut self) {
+        let Some((rev, handle)) = &mut self.task else {
+            return std::future::pending().await;
+        };
+        match handle.await {
+            Ok(result) => self.done = Some(result),
+            Err(_) => {
+                self.worked = Some(*rev);
+                self.task = None;
+                self.failed = true;
+            }
+        }
+    }
+}
+
+impl<K: Clone + Eq + Send + 'static, T: Send + 'static> Projection<K, T> {
+    fn sync<Fut>(
+        &mut self,
+        key: K,
+        wanted: Wanted<'_>,
+        fetch: impl Fn(Access, K) -> Fut + Send + 'static,
+    ) -> Option<Arc<T>>
+    where
+        Fut: Future<Output = Result<T, ApiError>> + Send,
+    {
+        if self.online.as_ref().is_some_and(|Online(session, stamp)| {
+            !wanted.is_some_and(|(a, mode, _)| mode == *stamp && a.session.same_grant(session))
+        }) {
+            self.cancel();
+            self.online = None;
+        }
+        if self.key.as_ref() != Some(&key) {
+            self.cancel();
+            self.key = Some(key.clone());
+            self.failed = false;
+        }
+        if let Some(result) = self.done.take()
+            && let Some((rev, _)) = self.task.take()
+        {
+            self.worked = Some(rev);
+            match result {
+                Ok(data) => {
+                    self.cache.retain(|(old, _)| *old != key);
+                    self.cache.push_front((key.clone(), Arc::new(data)));
+                    self.cache.truncate(CACHE_BUCKETS);
+                    self.failed = false;
+                }
+                Err(e) if e.status == 404 => self.unavailable = true,
+                Err(_) => self.failed = true,
+            }
+        }
+        if let Some((a, mode, revision)) = wanted
+            && !self.unavailable
+            && self.task.is_none()
+            && self.worked != Some(revision)
+        {
+            self.online = Some(Online(a.session.clone(), mode));
+            let (a, request) = (a.clone(), key.clone());
+            self.task = Some((
+                revision,
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    for delay in RETRIES {
+                        match fetch(a.clone(), request.clone()).await {
+                            Err(e) if e.can_retry_offline_read() => tokio::time::sleep(delay).await,
+                            result => return result,
+                        }
+                    }
+                    fetch(a, request).await
+                }),
+            ));
+        }
+        self.cache
+            .iter()
+            .find(|(k, _)| !self.unavailable && k == &key)
+            .map(|(_, data)| data.clone())
+    }
+}
 
 pub(crate) struct Calendar {
     account: Option<Account>,
-    online: Option<Online>,
     clear: Option<String>,
     leaf: Leaf,
     last_calendar: Option<Leaf>,
@@ -356,21 +494,15 @@ pub(crate) struct Calendar {
     kind: Kind,
     zone: Zone,
     locale: Locale,
-    cache: Cache,
-    key: Option<Key>,
-    worked: Option<(Key, u64)>,
-    task: Option<(Key, u64, JoinHandle<Outcome>)>,
-    done: Option<Outcome>,
-    unavailable: bool,
-    failed: bool,
+    top: Projection<Key, Snapshot>,
+    week: Projection<(Zone, NaiveDate), WeekSnapshot>,
+    pub(crate) weekly: Option<Arc<WeekSnapshot>>,
     serial: u64,
 }
 impl Default for Calendar {
     fn default() -> Self {
-        let locale = picker::locale();
         Self {
             account: None,
-            online: None,
             clear: None,
             leaf: Leaf::Top,
             last_calendar: None,
@@ -378,44 +510,16 @@ impl Default for Calendar {
             past_month: None,
             kind: Kind::Tracks,
             zone: Zone::parse("UTC").unwrap(),
-            locale,
-            cache: Cache::default(),
-            key: None,
-            worked: None,
-            task: None,
-            done: None,
-            unavailable: false,
-            failed: false,
+            locale: picker::locale(),
+            top: Projection::default(),
+            week: Projection::default(),
+            weekly: None,
             serial: 0,
         }
     }
 }
-impl Drop for Calendar {
-    fn drop(&mut self) {
-        self.cancel();
-    }
-}
-
-async fn read_bounded<F: std::future::Future<Output = Outcome>>(
-    mut fetch: impl FnMut() -> F,
-) -> Outcome {
-    for delay in RETRIES {
-        match fetch().await {
-            Err(e) if e.can_retry_offline_read() => tokio::time::sleep(delay).await,
-            result => return result,
-        }
-    }
-    fetch().await
-}
 
 impl Calendar {
-    fn cancel(&mut self) {
-        if let Some((_, _, handle)) = self.task.take() {
-            handle.abort();
-        }
-        self.done = None;
-    }
-
     fn period_at(&self, now: DateTime<Utc>) -> (i32, i32) {
         let current = self.leaf.current(self.zone.date(now));
         let past = if self.leaf == Leaf::Year {
@@ -491,25 +595,23 @@ impl Calendar {
             && *clear != self.clear
         {
             self.clear.clone_from(clear);
-            self.cancel();
-            self.cache.0.clear();
-            self.worked = None;
+            self.top = Projection::default();
+            self.week = Projection::default();
             self.serial = self.serial.wrapping_add(1);
         }
         let wanted = stamp
             .as_ref()
-            .and_then(|(a, mode, _, rev)| Some((*a, *mode, (*rev)?)))
-            .filter(|_| active.is_some());
-        if self.online.as_ref().is_some_and(|Online(session, stamp)| {
-            !wanted.is_some_and(|(a, mode, _)| mode == *stamp && a.session.same_grant(session))
-        }) {
-            self.cancel();
-            self.online = None;
-        }
-        if let Some((a, mode, _)) = wanted.filter(|_| self.online.is_none()) {
-            self.online = Some(Online(a.session.clone(), mode));
-            self.worked = None;
-        }
+            .and_then(|(a, mode, _, rev)| Some((*a, *mode, (*rev)?)));
+        // Device date triggers a refresh at midnight. The response, not the
+        // device clock, provides the seven dates displayed with those counts.
+        self.weekly = self
+            .week
+            .sync(
+                (zone.clone(), zone.date(now)),
+                wanted,
+                |a, (zone, _)| async move { a.api.history_week(&a.session, &zone).await },
+            )
+            .filter(|_| stamp.is_some());
         self.zone.clone_from(zone);
         if let Some(leaf) = active {
             self.switch_leaf(leaf, now);
@@ -523,52 +625,22 @@ impl Calendar {
             zone: zone.clone(),
             kind: self.kind,
         };
-        if self.key.as_ref() != Some(&key) {
-            self.cancel();
-            self.key = Some(key.clone());
-            self.failed = false;
+        if self.top.key.as_ref() != Some(&key) {
             self.serial = self.serial.wrapping_add(1);
         }
-        if let Some(result) = self.done.take()
-            && let Some((key, rev, _)) = self.task.take()
-        {
-            self.worked = Some((key.clone(), rev));
-            match result {
-                Ok(data) => {
-                    self.cache.put(key, data);
-                    self.failed = false;
-                }
-                Err(e) if e.status == 404 => self.unavailable = true,
-                Err(_) => self.failed = true,
-            }
-        }
-        if let Some((a, _, revision)) = wanted
-            && !self.unavailable
-            && self.task.is_none()
-            && self
-                .worked
-                .as_ref()
-                .is_none_or(|(old, r)| *old != key || *r != revision)
-        {
-            let (a, request) = (a.clone(), key.clone());
-            self.task = Some((
+        let data = self
+            .top
+            .sync(
                 key.clone(),
-                revision,
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    read_bounded(|| {
-                        a.api
-                            .history_top(&a.session, &request.period, request.kind, &request.zone)
-                    })
-                    .await
-                }),
-            ));
-        }
-        let data = stamp
-            .as_ref()
-            .filter(|_| !self.unavailable)
-            .and_then(|_| self.cache.get(&key));
-        let message = if self.unavailable {
+                wanted.filter(|_| active.is_some()),
+                |a, request| async move {
+                    a.api
+                        .history_top(&a.session, &request.period, request.kind, &request.zone)
+                        .await
+                },
+            )
+            .filter(|_| stamp.is_some());
+        let message = if self.top.unavailable {
             "Rankings unavailable"
         } else if let Some(data) = &data {
             if data.total == 0 {
@@ -582,7 +654,7 @@ impl Calendar {
             ""
         } else if access.is_some_and(|(a, _, _)| a.offline || a.session.is_offline()) {
             "Rankings aren’t saved offline"
-        } else if self.failed && self.task.is_none() {
+        } else if self.top.failed && self.top.task.is_none() {
             "Couldn’t load rankings"
         } else {
             "Loading…"
@@ -616,18 +688,11 @@ impl Calendar {
         }
     }
 
-    pub(crate) async fn wait(&mut self) -> Option<Outcome> {
-        match &mut self.task {
-            Some((_, _, handle)) => handle.await.ok(),
-            None => std::future::pending().await,
+    pub(crate) async fn wait(&mut self) {
+        tokio::select! {
+            _ = self.top.wait() => (),
+            _ = self.week.wait() => (),
         }
-    }
-    pub(crate) fn complete(&mut self, result: Option<Outcome>) {
-        if result.is_none() {
-            self.cancel();
-            self.failed = true;
-        }
-        self.done = result;
     }
     pub(crate) fn select(&mut self, op: &str, value: &str) {
         self.select_at(op, value, SystemTime::now().into());

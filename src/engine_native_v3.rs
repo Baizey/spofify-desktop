@@ -230,6 +230,9 @@ impl Trial {
 pub(crate) struct NativeV3 {
     binding: Option<String>,
     scope: Option<(String, u64)>,
+    // An isolated follower has no execution scope, but still needs the
+    // original room identity for historical receipts after reconnect.
+    isolated_session: Option<String>,
     confirmed: Option<State>,
     active: Option<Active>,
     trial: Option<Trial>,
@@ -839,6 +842,10 @@ impl NativeV3 {
         self.scope.as_ref().map(|(session, _)| session.as_str())
     }
 
+    pub(crate) fn listening_session_id(&self) -> Option<&str> {
+        self.session_id().or(self.isolated_session.as_deref())
+    }
+
     pub(crate) fn listening_run(&self, audio: &Audio) -> Option<u64> {
         let active = self.active.as_ref()?;
         (active.phase == Phase::Running && active.run == audio.run_identity())
@@ -1106,7 +1113,14 @@ impl NativeV3 {
 
     /// Adopt the last confirmed shared traversal when a follower loses the
     /// link. Its Playing observation never grants authority to start audio.
-    pub(crate) fn isolate_follower(&mut self, shared: &State, position_ms: u64, audio: &mut Audio) {
+    pub(crate) fn isolate_follower(
+        &mut self,
+        session_id: &str,
+        shared: &State,
+        position_ms: u64,
+        audio: &mut Audio,
+    ) {
+        self.isolated_session = Some(session_id.to_owned());
         let mut state = shared.clone();
         state.cursor.desired_playing = false;
         state.cursor.position_ms = position_ms;

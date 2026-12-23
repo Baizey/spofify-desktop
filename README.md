@@ -32,7 +32,7 @@ Online playback and search require a working [playback sync v3](docs/shared-stat
 
 ## Listen offline
 
-Click the weekly graph to open recent plays, or click **History** to switch between the graph and **Recent**, **Top**, **Year** and **Month**. A **+** after a count means more plays may be missing from the available history. A dash means the count is unknown.
+Click the weekly graph to open recent plays, or click **History** to switch between the graph and **Recent**, **Top**, **Year** and **Month**. The graph counts every play on your account, including repeats, for today and the previous six days in your time zone. **Recent** shows the latest play of each of the 100 most recently played tracks. A dash means no count is available.
 
 Click a sidebar playlist to open it. Double-click to play it. Use **+** to create a manual playlist, rules playlist or folder. Right-click a name or press **Shift+F10** for actions.
 
@@ -42,7 +42,7 @@ While connected, choose **Custom order** and clear all filters to rearrange. Dra
 
 While connected, choose **Save offline** on tracks, albums, artists, or playlists. Downloads continue while you browse. For albums, artists and playlists, the save button stays selected while you want a copy. A check means a copy is saved; a clock, percentage or alert shows a waiting, active or interrupted download. Temporary interruptions resume automatically while online. Open **Settings → Saved offline** to see saved music and pending downloads. Removing a collection leaves it playable for 10 minutes. Choose **Undo** to keep it, even offline. Streaming alone doesn't save a track.
 
-Choose **Settings → Saved offline → Work offline** to search and play downloaded music without connecting to the server. To reopen offline later, make sure **Keep me signed in** succeeds while online, finish your downloads, and switch to **Work offline** before quitting. The keyring must be unlocked when you reopen Spofify. Downloads stay on this computer and are tied to your account and server address. Lyrics are available offline only when included in the download. Offline listens aren't added to server history.
+Choose **Settings → Saved offline → Work offline** to search and play downloaded music without connecting to the server. To reopen offline later, make sure **Keep me signed in** succeeds while online, finish your downloads, and switch to **Work offline** before quitting. The keyring must be unlocked when you reopen Spofify. Downloads stay on this computer and are tied to your account and server address. Lyrics are available offline only when included in the download. When you reconnect, listens with more than 30 seconds of playback sync to your account history. Each repeat counts, on the day you listened.
 
 If the connection drops, Spofify keeps trying to reconnect in the background. **Work offline** stops those attempts. Choose **Go online** to leave manual offline mode and allow automatic reconnection again.
 
